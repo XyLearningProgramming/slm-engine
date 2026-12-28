@@ -28,7 +28,7 @@ impl Quant {
         })
     }
 
-    fn block_values(self) -> usize {
+    pub const fn block_values(self) -> usize {
         match self {
             Self::F32 => 1,
             Self::Q8_0 => 32,
@@ -36,7 +36,7 @@ impl Quant {
         }
     }
 
-    fn block_bytes(self) -> usize {
+    pub const fn block_bytes(self) -> usize {
         match self {
             Self::F32 => 4,
             Self::Q8_0 => 34,

@@ -1,8 +1,8 @@
 use crate::weights::{Quant, Tensor};
 use half::f16;
 
-const QK8_0: usize = 32;
 const QK_K: usize = 256;
+const QK8_0: usize = 32;
 
 pub fn matmul(out: &mut [f32], x: &[f32], weight: Tensor) {
     assert_eq!(
@@ -21,30 +21,35 @@ pub fn matmul(out: &mut [f32], x: &[f32], weight: Tensor) {
                 *o = dot_f32_bytes(x, row);
             }
         }
-        Quant::Q8_0 => {
-            let act = quantize_q8_0(x);
-            for (o, row) in out.iter_mut().zip(weight.rows()) {
-                *o = dot_q8_0(row, &act);
-            }
-        }
-        Quant::Q4K => {
-            let act = quantize_q8_k(x);
-            for (o, row) in out.iter_mut().zip(weight.rows()) {
-                *o = dot_q4_k(row, &act);
-            }
-        }
-        Quant::Q5K => {
-            let act = quantize_q8_k(x);
-            for (o, row) in out.iter_mut().zip(weight.rows()) {
-                *o = dot_q5_k(row, &act);
-            }
-        }
-        Quant::Q6K => {
-            let act = quantize_q8_k(x);
-            for (o, row) in out.iter_mut().zip(weight.rows()) {
-                *o = dot_q6_k(row, &act);
-            }
-        }
+        Quant::Q8_0 => matmul_quantized::<Q8_0>(out, x, weight),
+        Quant::Q4K => matmul_quantized::<Q4K>(out, x, weight),
+        Quant::Q5K => matmul_quantized::<Q5K>(out, x, weight),
+        Quant::Q6K => matmul_quantized::<Q6K>(out, x, weight),
+    }
+}
+
+trait Quantized {
+    const BLOCK_VALUES: usize;
+    const BLOCK_BYTES: usize;
+    type Activations;
+
+    fn activations(x: &[f32]) -> Self::Activations;
+    fn dot(row: &[u8], activations: &Self::Activations) -> f32;
+    fn dequantize_block(bytes: &[u8], out: &mut [f32]);
+}
+
+struct Q8_0;
+
+struct Q4K;
+
+struct Q5K;
+
+struct Q6K;
+
+fn matmul_quantized<Q: Quantized>(out: &mut [f32], x: &[f32], weight: Tensor) {
+    let activations = Q::activations(x);
+    for (o, row) in out.iter_mut().zip(weight.rows()) {
+        *o = Q::dot(row, &activations);
     }
 }
 
@@ -71,7 +76,7 @@ struct Q8K {
     bsums: Vec<i32>,
 }
 
-struct Q8_0 {
+struct Q8_0Activations {
     d: Vec<f16>,
     qs: Vec<i8>,
 }
@@ -118,10 +123,10 @@ fn quantize_q8_k(x: &[f32]) -> Q8K {
     out
 }
 
-fn quantize_q8_0(x: &[f32]) -> Q8_0 {
+fn quantize_q8_0(x: &[f32]) -> Q8_0Activations {
     assert_eq!(x.len() % QK8_0, 0);
     let nb = x.len() / QK8_0;
-    let mut out = Q8_0 {
+    let mut out = Q8_0Activations {
         d: vec![f16::ZERO; nb],
         qs: vec![0; x.len()],
     };
@@ -142,21 +147,6 @@ fn quantize_q8_0(x: &[f32]) -> Q8_0 {
 
 fn f16_at(b: &[u8], i: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[i], b[i + 1]])).to_f32()
-}
-
-fn dot_q8_0(row: &[u8], y: &Q8_0) -> f32 {
-    let nb = y.d.len();
-    let mut sumf = 0.0f32;
-    for ib in 0..nb {
-        let b = &row[ib * 34..(ib + 1) * 34];
-        let d = f16_at(b, 0) * y.d[ib].to_f32();
-        let mut sumi = 0i32;
-        for j in 0..QK8_0 {
-            sumi += (b[2 + j] as i8) as i32 * y.qs[ib * QK8_0 + j] as i32;
-        }
-        sumf += sumi as f32 * d;
-    }
-    sumf
 }
 
 fn scale_min_k4(scales: &[u8; 12], j: usize) -> (i32, i32) {
@@ -197,118 +187,242 @@ fn q6_int(ql: &[u8], qh: &[u8], v: usize) -> i32 {
     ((nib | (bits << 4)) as i32) - 32
 }
 
-fn dot_q4_k(row: &[u8], y: &Q8K) -> f32 {
-    let nb = y.d.len();
-    let mut sums = [0.0f32; 8];
-    let mut sumf = 0.0f32;
-    for ib in 0..nb {
-        let b = &row[ib * 144..(ib + 1) * 144];
-        let scales: &[u8; 12] = b[4..16].try_into().unwrap();
-        let qs = &b[16..144];
-        let yqs = &y.qs[ib * QK_K..][..QK_K];
-        let d = f16_at(b, 0) * y.d[ib];
-        let dmin = f16_at(b, 2) * y.d[ib];
-
-        let mut sumi = 0i32;
-        for j in 0..QK_K / 16 {
-            let (_, m) = scale_min_k4(scales, j / 2);
-            sumi += y.bsums[ib * QK_K / 16 + j] * m;
-        }
-
-        let mut aux32 = [0i32; 8];
-        for j in 0..8 {
-            let (scale, _) = scale_min_k4(scales, j);
-            for g in 0..4 {
-                let base = 32 * j + 8 * g;
-                for l in 0..8 {
-                    let product = yqs[base + l] as i32 * q4_nibble(qs, base + l);
-                    aux32[l] += scale * product;
-                }
-            }
-        }
-        for (s, &a) in sums.iter_mut().zip(&aux32) {
-            *s += d * a as f32;
-        }
-        sumf -= dmin * sumi as f32;
-    }
-    for &s in &sums {
-        sumf += s;
-    }
-    sumf
+fn k_scales_and_mins(scales: &[u8; 12], bsums: &[i32]) -> i32 {
+    bsums
+        .iter()
+        .enumerate()
+        .map(|(j, &sum)| sum * scale_min_k4(scales, j / 2).1)
+        .sum()
 }
 
-fn dot_q5_k(row: &[u8], y: &Q8K) -> f32 {
-    let nb = y.d.len();
-    let mut sums = [0.0f32; 8];
-    let mut sumf = 0.0f32;
-    for ib in 0..nb {
-        let b = &row[ib * 176..(ib + 1) * 176];
+impl Quantized for Q8_0 {
+    const BLOCK_VALUES: usize = Quant::Q8_0.block_values();
+    const BLOCK_BYTES: usize = Quant::Q8_0.block_bytes();
+
+    type Activations = Q8_0Activations;
+
+    fn activations(x: &[f32]) -> Self::Activations {
+        quantize_q8_0(x)
+    }
+
+    fn dot(row: &[u8], y: &Self::Activations) -> f32 {
+        let mut sumf = 0.0f32;
+        let blocks = y.d.len();
+        for ib in 0..blocks {
+            let b = &row[ib * Self::BLOCK_BYTES..][..Self::BLOCK_BYTES];
+            let d = f16_at(b, 0) * y.d[ib].to_f32();
+            let mut sumi = 0i32;
+            for j in 0..QK8_0 {
+                sumi += (b[2 + j] as i8) as i32 * y.qs[ib * QK8_0 + j] as i32;
+            }
+            sumf += sumi as f32 * d;
+        }
+        sumf
+    }
+
+    fn dequantize_block(b: &[u8], block: &mut [f32]) {
+        let d = f16_at(b, 0);
+        for (o, &q) in block.iter_mut().zip(&b[2..]) {
+            *o = d * q as i8 as f32;
+        }
+    }
+}
+
+impl Quantized for Q4K {
+    const BLOCK_VALUES: usize = Quant::Q4K.block_values();
+    const BLOCK_BYTES: usize = Quant::Q4K.block_bytes();
+
+    type Activations = Q8K;
+
+    fn activations(x: &[f32]) -> Self::Activations {
+        quantize_q8_k(x)
+    }
+
+    fn dot(row: &[u8], y: &Self::Activations) -> f32 {
+        let mut sums = [0.0f32; 8];
+        let mut sumf = 0.0f32;
+        let blocks = y.d.len();
+        for ib in 0..blocks {
+            let b = &row[ib * Self::BLOCK_BYTES..][..Self::BLOCK_BYTES];
+            let scales: &[u8; 12] = b[4..16].try_into().unwrap();
+            let qs = &b[16..];
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 0) * y.d[ib];
+            let dmin = f16_at(b, 2) * y.d[ib];
+
+            let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
+            let mut aux32 = [0i32; 8];
+            for j in 0..8 {
+                let (scale, _) = scale_min_k4(scales, j);
+                for g in 0..4 {
+                    let base = 32 * j + 8 * g;
+                    for l in 0..8 {
+                        let product = yqs[base + l] as i32 * q4_nibble(qs, base + l);
+                        aux32[l] += scale * product;
+                    }
+                }
+            }
+            for (s, &a) in sums.iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+            sumf -= dmin * k_scales_and_mins(scales, bsums) as f32;
+        }
+        for &s in &sums {
+            sumf += s;
+        }
+        sumf
+    }
+
+    fn dequantize_block(b: &[u8], block: &mut [f32]) {
+        let d = f16_at(b, 0);
+        let dmin = f16_at(b, 2);
+        let scales: &[u8; 12] = b[4..16].try_into().unwrap();
+        let qs = &b[16..];
+        for (p, pair) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let (s1, m1) = scale_min_k4(scales, 2 * p);
+            let (s2, m2) = scale_min_k4(scales, 2 * p + 1);
+            let (d1, d2) = (d * s1 as f32, d * s2 as f32);
+            let (min1, min2) = (dmin * m1 as f32, dmin * m2 as f32);
+            for l in 0..32 {
+                pair[l] = d1 * (qs[32 * p + l] & 0xF) as f32 - min1;
+                pair[32 + l] = d2 * (qs[32 * p + l] >> 4) as f32 - min2;
+            }
+        }
+    }
+}
+
+impl Quantized for Q5K {
+    const BLOCK_VALUES: usize = Quant::Q5K.block_values();
+    const BLOCK_BYTES: usize = Quant::Q5K.block_bytes();
+
+    type Activations = Q8K;
+
+    fn activations(x: &[f32]) -> Self::Activations {
+        quantize_q8_k(x)
+    }
+
+    fn dot(row: &[u8], y: &Self::Activations) -> f32 {
+        let mut sums = [0.0f32; 8];
+        let mut sumf = 0.0f32;
+        let blocks = y.d.len();
+        for ib in 0..blocks {
+            let b = &row[ib * Self::BLOCK_BYTES..][..Self::BLOCK_BYTES];
+            let scales: &[u8; 12] = b[4..16].try_into().unwrap();
+            let qh = &b[16..48];
+            let qs = &b[48..];
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 0) * y.d[ib];
+            let dmin = f16_at(b, 2) * y.d[ib];
+
+            let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
+            let mut aux32 = [0i32; 8];
+            for j in 0..8 {
+                let (scale, _) = scale_min_k4(scales, j);
+                for g in 0..4 {
+                    let base = 32 * j + 8 * g;
+                    for l in 0..8 {
+                        let product = yqs[base + l] as i32 * q5_value(qs, qh, base + l);
+                        aux32[l] += scale * product;
+                    }
+                }
+            }
+            for (s, &a) in sums.iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+            sumf -= dmin * k_scales_and_mins(scales, bsums) as f32;
+        }
+        for &s in &sums {
+            sumf += s;
+        }
+        sumf
+    }
+
+    fn dequantize_block(b: &[u8], block: &mut [f32]) {
+        let d = f16_at(b, 0);
+        let dmin = f16_at(b, 2);
         let scales: &[u8; 12] = b[4..16].try_into().unwrap();
         let qh = &b[16..48];
-        let qs = &b[48..176];
-        let yqs = &y.qs[ib * QK_K..][..QK_K];
-        let d = f16_at(b, 0) * y.d[ib];
-        let dmin = f16_at(b, 2) * y.d[ib];
-
-        let mut sumi = 0i32;
-        for j in 0..QK_K / 16 {
-            let (_, m) = scale_min_k4(scales, j / 2);
-            sumi += y.bsums[ib * QK_K / 16 + j] * m;
-        }
-
-        let mut aux32 = [0i32; 8];
-        for j in 0..8 {
-            let (scale, _) = scale_min_k4(scales, j);
-            for g in 0..4 {
-                let base = 32 * j + 8 * g;
-                for l in 0..8 {
-                    let product = yqs[base + l] as i32 * q5_value(qs, qh, base + l);
-                    aux32[l] += scale * product;
-                }
+        let qs = &b[48..];
+        for (p, pair) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let (s1, m1) = scale_min_k4(scales, 2 * p);
+            let (s2, m2) = scale_min_k4(scales, 2 * p + 1);
+            let (d1, d2) = (d * s1 as f32, d * s2 as f32);
+            let (min1, min2) = (dmin * m1 as f32, dmin * m2 as f32);
+            let (u1, u2) = (1 << (2 * p), 2 << (2 * p));
+            for l in 0..32 {
+                pair[l] = d1
+                    * ((qs[32 * p + l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 }) as f32
+                    - min1;
+                pair[32 + l] = d2
+                    * ((qs[32 * p + l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 }) as f32
+                    - min2;
             }
         }
-        for (s, &a) in sums.iter_mut().zip(&aux32) {
-            *s += d * a as f32;
-        }
-        sumf -= dmin * sumi as f32;
     }
-    for &s in &sums {
-        sumf += s;
-    }
-    sumf
 }
 
-fn dot_q6_k(row: &[u8], y: &Q8K) -> f32 {
-    let nb = y.d.len();
-    let mut sums = [0.0f32; 8];
-    let mut sumf = 0.0f32;
-    for ib in 0..nb {
-        let b = &row[ib * 210..(ib + 1) * 210];
-        let ql = &b[0..128];
-        let qh = &b[128..192];
-        let sc = &b[192..208];
-        let yqs = &y.qs[ib * QK_K..][..QK_K];
-        let d = f16_at(b, 208) * y.d[ib];
+impl Quantized for Q6K {
+    const BLOCK_VALUES: usize = Quant::Q6K.block_values();
+    const BLOCK_BYTES: usize = Quant::Q6K.block_bytes();
 
-        let mut aux32 = [0i32; 8];
-        for (j, &b) in sc.iter().enumerate() {
-            let scale = b as i8 as i32;
-            for g in 0..2 {
-                let base = 16 * j + 8 * g;
-                for l in 0..8 {
-                    let product = yqs[base + l] as i32 * q6_int(ql, qh, base + l);
-                    aux32[l] += scale * product;
+    type Activations = Q8K;
+
+    fn activations(x: &[f32]) -> Self::Activations {
+        quantize_q8_k(x)
+    }
+
+    fn dot(row: &[u8], y: &Self::Activations) -> f32 {
+        let mut sums = [0.0f32; 8];
+        let mut sumf = 0.0f32;
+        let blocks = y.d.len();
+        for ib in 0..blocks {
+            let b = &row[ib * Self::BLOCK_BYTES..][..Self::BLOCK_BYTES];
+            let ql = &b[0..128];
+            let qh = &b[128..192];
+            let sc = &b[192..208];
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 208) * y.d[ib];
+
+            let mut aux32 = [0i32; 8];
+            for (j, &scale) in sc.iter().enumerate() {
+                let g = 16 * j;
+                for l in 0..16 {
+                    let product = yqs[g + l] as i32 * q6_int(ql, qh, g + l);
+                    aux32[l % 8] += scale as i8 as i32 * product;
                 }
             }
+            for (s, &a) in sums.iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
         }
-        for (s, &a) in sums.iter_mut().zip(&aux32) {
-            *s += d * a as f32;
+        for &s in &sums {
+            sumf += s;
+        }
+        sumf
+    }
+
+    fn dequantize_block(b: &[u8], block: &mut [f32]) {
+        let d = f16_at(b, 208);
+        for (half, chunk) in block.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            let ql = &b[0..128];
+            let qh = &b[128..192];
+            let sc = &b[192..208];
+            for l in 0..32 {
+                let is = l / 16;
+                chunk[l] =
+                    d * sc[8 * half + is] as i8 as f32 * q6_int(ql, qh, half * 128 + l) as f32;
+                chunk[32 + l] = d
+                    * sc[8 * half + is + 2] as i8 as f32
+                    * q6_int(ql, qh, half * 128 + l + 32) as f32;
+                chunk[64 + l] = d
+                    * sc[8 * half + is + 4] as i8 as f32
+                    * q6_int(ql, qh, half * 128 + l + 64) as f32;
+                chunk[96 + l] = d
+                    * sc[8 * half + is + 6] as i8 as f32
+                    * q6_int(ql, qh, half * 128 + l + 96) as f32;
+            }
         }
     }
-    for &s in &sums {
-        sumf += s;
-    }
-    sumf
 }
 
 pub fn dequantize(bytes: &[u8], format: Quant, out: &mut [f32]) {
@@ -319,99 +433,20 @@ pub fn dequantize(bytes: &[u8], format: Quant, out: &mut [f32]) {
                 *o = f32::from_le_bytes(*b);
             }
         }
-        Quant::Q8_0 => {
-            assert_eq!(out.len() % QK8_0, 0);
-            assert_eq!(bytes.len(), out.len() / QK8_0 * 34);
-            for (ib, block) in out.as_chunks_mut::<QK8_0>().0.iter_mut().enumerate() {
-                let b = &bytes[ib * 34..(ib + 1) * 34];
-                let d = f16_at(b, 0);
-                for (o, &q) in block.iter_mut().zip(&b[2..34]) {
-                    *o = d * q as i8 as f32;
-                }
-            }
-        }
-        Quant::Q4K => {
-            assert_eq!(out.len() % QK_K, 0);
-            assert_eq!(bytes.len(), out.len() / QK_K * 144);
-            for (ib, block) in out.as_chunks_mut::<QK_K>().0.iter_mut().enumerate() {
-                let b = &bytes[ib * 144..(ib + 1) * 144];
-                let d = f16_at(b, 0);
-                let dmin = f16_at(b, 2);
-                let scales: &[u8; 12] = b[4..16].try_into().unwrap();
-                let qs = &b[16..144];
-                for (p, pair) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-                    let (s1, m1) = scale_min_k4(scales, 2 * p);
-                    let (s2, m2) = scale_min_k4(scales, 2 * p + 1);
-                    let d1 = d * s1 as f32;
-                    let d2 = d * s2 as f32;
-                    let min1 = dmin * m1 as f32;
-                    let min2 = dmin * m2 as f32;
-                    for l in 0..32 {
-                        pair[l] = d1 * (qs[32 * p + l] & 0xF) as f32 - min1;
-                        pair[32 + l] = d2 * (qs[32 * p + l] >> 4) as f32 - min2;
-                    }
-                }
-            }
-        }
-        Quant::Q5K => {
-            assert_eq!(out.len() % QK_K, 0);
-            assert_eq!(bytes.len(), out.len() / QK_K * 176);
-            for (ib, block) in out.as_chunks_mut::<QK_K>().0.iter_mut().enumerate() {
-                let b = &bytes[ib * 176..(ib + 1) * 176];
-                let d = f16_at(b, 0);
-                let dmin = f16_at(b, 2);
-                let scales: &[u8; 12] = b[4..16].try_into().unwrap();
-                let qh = &b[16..48];
-                let qs = &b[48..176];
-                for (p, pair) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-                    let (s1, m1) = scale_min_k4(scales, 2 * p);
-                    let (s2, m2) = scale_min_k4(scales, 2 * p + 1);
-                    let d1 = d * s1 as f32;
-                    let d2 = d * s2 as f32;
-                    let min1 = dmin * m1 as f32;
-                    let min2 = dmin * m2 as f32;
-                    let u1 = 1 << (2 * p);
-                    let u2 = 2 << (2 * p);
-                    for l in 0..32 {
-                        pair[l] = d1
-                            * ((qs[32 * p + l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 })
-                                as f32
-                            - min1;
-                        pair[32 + l] = d2
-                            * ((qs[32 * p + l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 }) as f32
-                            - min2;
-                    }
-                }
-            }
-        }
-        Quant::Q6K => {
-            assert_eq!(out.len() % QK_K, 0);
-            assert_eq!(bytes.len(), out.len() / QK_K * 210);
-            for (ib, block) in out.as_chunks_mut::<QK_K>().0.iter_mut().enumerate() {
-                let b = &bytes[ib * 210..(ib + 1) * 210];
-                let d = f16_at(b, 208);
-                for (half, chunk) in block.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-                    let ql = &b[0..128];
-                    let qh = &b[128..192];
-                    let sc = &b[192..208];
-                    for l in 0..32 {
-                        let is = l / 16;
-                        chunk[l] = d
-                            * sc[8 * half + is] as i8 as f32
-                            * q6_int(ql, qh, half * 128 + l) as f32;
-                        chunk[32 + l] = d
-                            * sc[8 * half + is + 2] as i8 as f32
-                            * q6_int(ql, qh, half * 128 + l + 32) as f32;
-                        chunk[64 + l] = d
-                            * sc[8 * half + is + 4] as i8 as f32
-                            * q6_int(ql, qh, half * 128 + l + 64) as f32;
-                        chunk[96 + l] = d
-                            * sc[8 * half + is + 6] as i8 as f32
-                            * q6_int(ql, qh, half * 128 + l + 96) as f32;
-                    }
-                }
-            }
-        }
+        Quant::Q8_0 => dequantize_blocks::<Q8_0>(bytes, out),
+        Quant::Q4K => dequantize_blocks::<Q4K>(bytes, out),
+        Quant::Q5K => dequantize_blocks::<Q5K>(bytes, out),
+        Quant::Q6K => dequantize_blocks::<Q6K>(bytes, out),
+    }
+}
+
+fn dequantize_blocks<Q: Quantized>(bytes: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % Q::BLOCK_VALUES, 0);
+    assert_eq!(bytes.len(), out.len() / Q::BLOCK_VALUES * Q::BLOCK_BYTES);
+    for ib in 0..out.len() / Q::BLOCK_VALUES {
+        let b = &bytes[ib * Q::BLOCK_BYTES..][..Q::BLOCK_BYTES];
+        let block = &mut out[ib * Q::BLOCK_VALUES..][..Q::BLOCK_VALUES];
+        Q::dequantize_block(b, block);
     }
 }
 
@@ -570,7 +605,7 @@ mod tests {
             .zip(&act)
             .map(|(&w, &a)| w as f64 * a as f64)
             .sum();
-        let got = dot_q4_k(&bytes, &q);
+        let got = Q4K::dot(&bytes, &q);
         assert!(
             (got as f64 - want).abs() < 1e-3 + 1e-5 * want.abs(),
             "got {got}, want {want}"
@@ -634,7 +669,7 @@ mod tests {
             .zip(&act)
             .map(|(&w, &a)| w as f64 * a as f64)
             .sum();
-        let got = dot_q5_k(&bytes, &q);
+        let got = Q5K::dot(&bytes, &q);
         assert!(
             (got as f64 - want).abs() < 1e-3 + 1e-5 * want.abs(),
             "got {got}, want {want}"
@@ -696,7 +731,7 @@ mod tests {
             .zip(&act)
             .map(|(&w, &a)| w as f64 * a as f64)
             .sum();
-        let got = dot_q6_k(&bytes, &q);
+        let got = Q6K::dot(&bytes, &q);
         assert!(
             (got as f64 - want).abs() < 1e-3 + 1e-5 * want.abs(),
             "got {got}, want {want}"
@@ -720,7 +755,7 @@ mod tests {
             .zip(&act)
             .map(|(&w, &a)| (d * w as f32) as f64 * a as f64)
             .sum();
-        let got = dot_q8_0(&bytes, &q);
+        let got = Q8_0::dot(&bytes, &q);
         assert!((got as f64 - want).abs() < 1e-3, "got {got}, want {want}");
     }
 
