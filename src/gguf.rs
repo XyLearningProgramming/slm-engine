@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -71,10 +71,12 @@ pub struct Gguf {
     metadata: HashMap<String, Value>,
     tensors: Vec<TensorInfo>,
     data_offset: u64,
+    path: PathBuf,
 }
 
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let file = std::fs::File::open(path)?;
         let mut r = BufReader::with_capacity(1 << 20, file);
 
@@ -120,12 +122,31 @@ impl Gguf {
             });
         }
 
-        let data_offset = r.stream_position()?;
+        let data_offset = {
+            let end = r.stream_position()?;
+            let alignment = match metadata.get("general.alignment") {
+                Some(value) => match value.as_u32() {
+                    Some(alignment) if alignment > 0 => alignment as u64,
+                    _ => {
+                        return Err(Error::Gguf(
+                            "`general.alignment` is not a positive integer".into(),
+                        ));
+                    }
+                },
+                None => 32,
+            };
+            end.div_ceil(alignment) * alignment
+        };
         Ok(Self {
             metadata,
             tensors,
             data_offset,
+            path: path.to_path_buf(),
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -282,7 +303,7 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, Write};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -305,6 +326,14 @@ mod tests {
     impl Drop for TempPath {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_sample(path: &Path, magic: &[u8; 4], version: u32) {
+        let mut f = std::fs::File::create(path).unwrap();
+        sample_gguf(&mut f, magic, version).unwrap();
+        while !f.stream_position().unwrap().is_multiple_of(32) {
+            f.write_all(&[0]).unwrap();
         }
     }
 
@@ -398,10 +427,7 @@ mod tests {
     #[test]
     fn reads_every_value_type_and_the_tensor_directory() {
         let path = TempPath::new("gguf");
-        {
-            let mut f = std::fs::File::create(&path.0).unwrap();
-            sample_gguf(&mut f, b"GGUF", 3).unwrap();
-        }
+        write_sample(&path.0, b"GGUF", 3);
 
         let gguf = Gguf::open(&path.0).unwrap();
 
@@ -440,30 +466,21 @@ mod tests {
     #[test]
     fn rejects_a_wrong_magic() {
         let path = TempPath::new("gguf");
-        {
-            let mut f = std::fs::File::create(&path.0).unwrap();
-            sample_gguf(&mut f, b"GGUX", 3).unwrap();
-        }
+        write_sample(&path.0, b"GGUX", 3);
         assert!(Gguf::open(&path.0).is_err());
     }
 
     #[test]
     fn rejects_a_wrong_version() {
         let path = TempPath::new("gguf");
-        {
-            let mut f = std::fs::File::create(&path.0).unwrap();
-            sample_gguf(&mut f, b"GGUF", 2).unwrap();
-        }
+        write_sample(&path.0, b"GGUF", 2);
         assert!(Gguf::open(&path.0).is_err());
     }
 
     #[test]
     fn reports_missing_and_mistyped_keys() {
         let path = TempPath::new("gguf");
-        {
-            let mut f = std::fs::File::create(&path.0).unwrap();
-            sample_gguf(&mut f, b"GGUF", 3).unwrap();
-        }
+        write_sample(&path.0, b"GGUF", 3);
         let gguf = Gguf::open(&path.0).unwrap();
         assert!(gguf.string("meta.no_such_key").is_err());
         assert!(gguf.string("meta.u32").is_err());

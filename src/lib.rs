@@ -3,7 +3,13 @@
 pub mod error;
 pub mod gguf;
 pub mod hub;
+#[allow(unsafe_code)]
+pub mod kernels;
+pub mod layers;
 pub mod models;
+pub mod sampling;
 pub mod tokenizer;
+#[allow(unsafe_code)]
+pub mod weights;
 
 pub use error::{Error, Result};
