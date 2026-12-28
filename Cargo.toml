@@ -1,0 +1,9 @@
+[package]
+name = "slm-engine"
+version = "0.1.0"
+edition = "2024"
+description = "CPU-only inference engine for small language models"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/XyLearningProgramming/slm-engine"
+keywords = ["llm", "inference", "cpu"]

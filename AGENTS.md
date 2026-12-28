@@ -69,6 +69,39 @@ Layout rules:
 - `metrics` defines and records metrics only; no HTTP endpoint.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `src/bin/slm.rs`.
 
+## Working process
+
+- Build one phase at a time, in the order below. A phase starts with a short design discussion about interfaces and abstractions, then implementation, then its gate must pass before the next phase starts.
+- vLLM v1 source is the reference for every shared mechanism: step loop, scheduler, block manager, prefix cache and metrics. Read it before designing; record where this engine differs and why.
+- Interfaces change when a later phase needs it; each change is discussed first.
+- Idiomatic Rust only. Few comments: the code reads by itself, as in vLLM and nano-vllm; a comment only where the code cannot say why. Command-line output is one short line per result.
+- The owner reviews every change before it is pushed; no push to `main` without explicit confirmation. Local commits are fine.
+- Decisions made during a phase are recorded in that phase's row.
+
+## Testing
+
+| Where | Runs |
+|---|---|
+| Mac (arm64), `cargo test` | Scalar path; AVX2 tests skip when the CPU lacks AVX2 |
+| Mac, `cargo check --target x86_64-unknown-linux-gnu` | AVX2 code compiles |
+| CI, x86_64 Ubuntu | Full tests; AVX2 tests run when the runner has AVX2 with FMA |
+| Mac, x86_64 Linux container (`docker run --platform linux/amd64`) | AVX2 runs: AVX2 and FMA are present and execute (C probe, 2026-12-28); the Rust build for this container is set up in Phase 5 |
+
+- Speed numbers come from short runs on the target node only; CI and local runs check correctness.
+
+## Phases
+
+| # | Builds | Gate | Status | Decisions |
+|---|---|---|---|---|
+| 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | in progress | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
+| 1 | GGUF reader, tokenizer, model config | Tokenizer matches llama.cpp on fixed prompts | pending | The tokenizer wraps the `tokenizers` crate and reads the GGUF file |
+| 2 | Scalar Qwen3 forward: weights, layers, kernels, sampler, CLI | Same temperature-0 answers as llama.cpp on a small prompt set; memory measured | pending | |
+| 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
+| 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | |
+| 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node |
+| 6 | Python binding for slm_server and release pipeline | slm_server runs on the engine; the crate release is published | pending | The release credential stays outside the repository; how it reaches CI is decided in this phase |
+| 7 | Qwen3.5-0.8B | Compared against llama.cpp | pending | |
+
 ## Requirements
 
 | # | Requirement | How we check it |
