@@ -28,4 +28,4 @@ jobs:
           key: huggingface-hub
 
       - name: Test
-        run: cargo test
+        run: cargo test --release

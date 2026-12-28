@@ -44,7 +44,29 @@
     198,
     760
    ],
-   "text": " the capital of the country.\nThe capital of France is the capital of the country.\nThe capital of France is the capital of the country.\nThe"
+   "text": " the capital of the country.\nThe capital of France is the capital of the country.\nThe capital of France is the capital of the country.\nThe",
+   "first_token_top": [
+    [
+     279,
+     -2.0848
+    ],
+    [
+     7172,
+     -2.1721
+    ],
+    [
+     11751,
+     -2.4585
+    ],
+    [
+     264,
+     -3.0972
+    ],
+    [
+     303,
+     -3.107
+    ]
+   ]
   },
   {
    "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
@@ -99,7 +121,29 @@
     15,
     198
    ],
-   "text": "    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    if n == 0:\n        return 0\n"
+   "text": "    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    if n == 0:\n        return 0\n",
+   "first_token_top": [
+    [
+     262,
+     -0.0454
+    ],
+    [
+     1031,
+     -3.1551
+    ],
+    [
+     285,
+     -7.2818
+    ],
+    [
+     2,
+     -9.0287
+    ],
+    [
+     220,
+     -9.1688
+    ]
+   ]
   },
   {
    "prompt": "你好，请用一句话介绍一下你自己。",
@@ -146,7 +190,29 @@
     105019,
     98277
    ],
-   "text": "\n\n你好！我是 Qwen3.5，阿里巴巴集团最新推出的通义千问系列大语言模型。\n\n我是通义实验室研发的超大规模语言"
+   "text": "\n\n你好！我是 Qwen3.5，阿里巴巴集团最新推出的通义千问系列大语言模型。\n\n我是通义实验室研发的超大规模语言",
+   "first_token_top": [
+    [
+     271,
+     -0.3015
+    ],
+    [
+     198,
+     -2.5807
+    ],
+    [
+     248046,
+     -2.8591
+    ],
+    [
+     220,
+     -4.8112
+    ],
+    [
+     109266,
+     -4.9232
+    ]
+   ]
   },
   {
    "prompt": "Qwen3.5 is a small language model that",
@@ -197,7 +263,29 @@
     369,
     264
    ],
-   "text": " is designed to be a versatile and efficient tool for users. It is designed to be a versatile and efficient tool for users. Qwen3.5 is a"
+   "text": " is designed to be a versatile and efficient tool for users. It is designed to be a versatile and efficient tool for users. Qwen3.5 is a",
+   "first_token_top": [
+    [
+     369,
+     -1.4206
+    ],
+    [
+     682,
+     -1.9773
+    ],
+    [
+     557,
+     -2.09
+    ],
+    [
+     628,
+     -2.2709
+    ],
+    [
+     5533,
+     -2.9678
+    ]
+   ]
   },
   {
    "prompt": "The quick brown fox",
@@ -241,7 +329,29 @@
     13477,
     37550
    ],
-   "text": " and the green turtle are both in the same room. The quick brown fox is a red fox. The green turtle is a green turtle. The quick brown fox"
+   "text": " and the green turtle are both in the same room. The quick brown fox is a red fox. The green turtle is a green turtle. The quick brown fox",
+   "first_token_top": [
+    [
+     321,
+     -1.4993
+    ],
+    [
+     369,
+     -1.7463
+    ],
+    [
+     33075,
+     -2.2236
+    ],
+    [
+     318,
+     -3.5716
+    ],
+    [
+     25174,
+     -3.6585
+    ]
+   ]
   },
   {
    "prompt": "1 + 1 = 2, 2 + 2 = 4, 4 + 4 =",
@@ -304,7 +414,29 @@
     18,
     17
    ],
-   "text": " 8, 8 + 8 = 16, 16 + 16 = 32, 32 + 32"
+   "text": " 8, 8 + 8 = 16, 16 + 16 = 32, 32 + 32",
+   "first_token_top": [
+    [
+     220,
+     -0.0085
+    ],
+    [
+     907,
+     -5.5008
+    ],
+    [
+     2423,
+     -6.2578
+    ],
+    [
+     21774,
+     -7.4145
+    ],
+    [
+     318,
+     -8.0477
+    ]
+   ]
   },
   {
    "prompt": "Once upon a time, in a small village by the sea,",
@@ -357,7 +489,29 @@
     11285,
     310
    ],
-   "text": " there lived a young man named Leo. Leo was a boy who loved to explore the world around him. One day, he decided to go on a journey to"
+   "text": " there lived a young man named Leo. Leo was a boy who loved to explore the world around him. One day, he decided to go on a journey to",
+   "first_token_top": [
+    [
+     1017,
+     -0.5776
+    ],
+    [
+     11815,
+     -1.0008
+    ],
+    [
+     264,
+     -3.2824
+    ],
+    [
+     279,
+     -5.9082
+    ],
+    [
+     2512,
+     -6.0789
+    ]
+   ]
   },
   {
    "prompt": "List three primary colors:",
@@ -402,7 +556,29 @@
     198,
     17
    ],
-   "text": "\n\n1. Red\n2. Green\n3. Blue\n\n<think>\n\n</think>\n\nHere are the three primary colors:\n\n1. **Red**\n2"
+   "text": "\n\n1. Red\n2. Green\n3. Blue\n\n<think>\n\n</think>\n\nHere are the three primary colors:\n\n1. **Red**\n2",
+   "first_token_top": [
+    [
+     271,
+     -1.509
+    ],
+    [
+     3605,
+     -1.9146
+    ],
+    [
+     198,
+     -2.21
+    ],
+    [
+     248046,
+     -2.4884
+    ],
+    [
+     2438,
+     -2.7156
+    ]
+   ]
   }
  ]
 }
