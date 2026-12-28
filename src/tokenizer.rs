@@ -1,0 +1,110 @@
+use crate::error::{Error, Result};
+use crate::gguf::Gguf;
+use std::collections::BTreeMap;
+use tokenizers::decoders::{ByteLevelDecoder, Decoder};
+use tokenizers::models::bpe::{BPE, BpeConfig, Merges, Vocab};
+use tokenizers::pipeline::{Model, Normalizer, PostProcessor, PreTokenizer};
+use tokenizers::pre_tokenizers::{Split, SplitPattern};
+use tokenizers::vocab::{AddedToken, AddedVocabulary};
+use tokenizers::{DecodeOptions, EncodeOptions, SplitDelimiterBehavior};
+
+const NORMAL: i32 = 1;
+const CONTROL: i32 = 3;
+const USER_DEFINED: i32 = 4;
+const BYTE: i32 = 6;
+
+pub struct Tokenizer {
+    inner: tokenizers::Tokenizer,
+}
+
+impl Tokenizer {
+    pub fn from_gguf(gguf: &Gguf, pattern: &str) -> Result<Self> {
+        let model = gguf.string("tokenizer.ggml.model")?;
+        if model != "gpt2" {
+            return Err(Error::Tokenizer(format!(
+                "tokenizer.ggml.model `{model}`, only `gpt2` is supported"
+            )));
+        }
+        let tokens = gguf.string_array("tokenizer.ggml.tokens")?;
+        let token_types = gguf.i32_array("tokenizer.ggml.token_type")?;
+        let merges = gguf.string_array("tokenizer.ggml.merges")?;
+        if tokens.len() != token_types.len() {
+            return Err(Error::Tokenizer(
+                "tokenizer.ggml.tokens and tokenizer.ggml.token_type have different lengths".into(),
+            ));
+        }
+
+        let vocab_size = token_types
+            .iter()
+            .position(|&ty| ty != NORMAL && ty != BYTE)
+            .unwrap_or(tokens.len());
+        if token_types[vocab_size..]
+            .iter()
+            .any(|&ty| ty == NORMAL || ty == BYTE)
+        {
+            return Err(Error::Tokenizer(
+                "the byte-level vocabulary is not a prefix of the token ids".into(),
+            ));
+        }
+        let vocab: Vocab = tokens[..vocab_size]
+            .iter()
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), id as u32))
+            .collect();
+
+        let mut added_vocabulary = AddedVocabulary::new();
+        added_vocabulary.add_tokens(
+            tokens[vocab_size..]
+                .iter()
+                .zip(token_types[vocab_size..].iter().copied())
+                .filter(|&(_, ty)| ty == CONTROL || ty == USER_DEFINED)
+                .map(|(token, ty)| AddedToken::from(token.to_string(), ty == CONTROL)),
+            vocab_size,
+            |token: &str| vocab.get(token).copied(),
+            None::<&Normalizer>,
+        )?;
+
+        let merges: Merges = merges
+            .iter()
+            .map(|merge| {
+                let (left, right) = merge.split_once(' ').ok_or_else(|| {
+                    Error::Tokenizer(format!("merge `{merge}` is not two tokens"))
+                })?;
+                Ok((left.to_string(), right.to_string()))
+            })
+            .collect::<Result<Merges>>()?;
+
+        let mut config = BpeConfig::default();
+        config.vocab = vocab;
+        config.merges = merges;
+        config.byte_level = true;
+        let bpe = BPE::from_config(config)?;
+
+        let inner = tokenizers::Tokenizer::from_parts(
+            added_vocabulary,
+            Vec::new(),
+            None,
+            PreTokenizer::Split(Split::new(
+                SplitPattern::Regex(pattern.into()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )?),
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            Some(Decoder::ByteLevel(ByteLevelDecoder::new())),
+            BTreeMap::new(),
+            None,
+            None,
+        );
+        Ok(Self { inner })
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let mut encodings = self.inner.encode(text, &EncodeOptions::default()).wait()?;
+        Ok(encodings.remove(0).ids().to_vec())
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        Ok(self.inner.decode(ids, &DecodeOptions::default())?)
+    }
+}
