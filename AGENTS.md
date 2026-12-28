@@ -93,7 +93,7 @@ Layout rules:
 
 | # | Builds | Gate | Status | Decisions |
 |---|---|---|---|---|
-| 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | in progress | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
+| 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | done 2026-12-28 | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
 | 1 | GGUF reader, tokenizer, model config | Tokenizer matches llama.cpp on fixed prompts | pending | The tokenizer wraps the `tokenizers` crate and reads the GGUF file |
 | 2 | Scalar Qwen3 forward: weights, layers, kernels, sampler, CLI | Same temperature-0 answers as llama.cpp on a small prompt set; memory measured | pending | |
 | 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
