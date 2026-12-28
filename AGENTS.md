@@ -33,7 +33,8 @@ slm-engine/
 │   │   └── context.rs          # ForwardContext
 │   ├── layers.rs
 │   ├── layers/
-│   │   ├── attention.rs
+│   │   ├── attention.rs        # gated attention with key/value cache
+│   │   ├── delta_net.rs        # linear attention with per-request state
 │   │   ├── activation.rs
 │   │   ├── embed_head.rs
 │   │   ├── layernorm.rs
@@ -50,7 +51,7 @@ slm-engine/
 │   ├── gguf.rs                 # GGUF metadata and tensor headers
 │   ├── hub.rs                  # Hugging Face cache and download
 │   ├── tokenizer.rs            # Tokenizer from GGUF metadata
-│   ├── weights.rs              # tensor loading
+│   ├── weights.rs              # memory-mapped tensors
 │   └── metrics.rs              # vLLM v1 metric names, labels, types
 ├── src/bin/
 │   └── slm.rs                  # test CLI: generate / bench
@@ -67,6 +68,7 @@ Layout rules:
 - `lib.rs` holds only re-exports; implementation lives in the named modules.
 - `Engine` is the single public entry type; no separate `LLM` wrapper.
 - `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.
+- Dot products follow llama.cpp's CPU path: the activations are rounded to 8-bit integers per 256 values and multiplied with integer arithmetic; the attention key/value cache is 16-bit by default.
 - `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and a splitting rule supplied by the model: `Tokenizer::from_gguf(gguf, pattern)`, `encode`, `decode`. Chat templates are rendered by the caller.
 - Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
 - `metrics` defines and records metrics only; no HTTP endpoint.
@@ -91,6 +93,7 @@ Layout rules:
 | Mac, `cargo check --target x86_64-unknown-linux-gnu` | AVX2 code compiles |
 | CI, x86_64 Ubuntu | Full tests; AVX2 tests run when the runner has AVX2 with FMA |
 | Mac, x86_64 Linux container (`docker run --platform linux/amd64`) | AVX2 runs: AVX2 and FMA are present and execute (C probe, 2026-12-28); the Rust build for this container is set up in Phase 5 |
+| Generation parity | 8 prompts, 32 tokens each, produced by llama.cpp's server at temperature 0: `tests/fixtures/generation_qwen35.json`; run with `cargo test --release` |
 | Model file | A local GGUF path is used as it is. `owner/repo:file.gguf` (the current `main`) or `owner/repo@commit:file.gguf` is downloaded once into the Hugging Face cache and reused after that, as vLLM does. The cache folder is `HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`; the endpoint is `HF_ENDPOINT`, else `https://huggingface.co`. Tests use `models::qwen35::MODEL_QWEN3_5_0_8B`, which is pinned to one commit. CI restores the cache folder under a fixed key |
 
 - Speed numbers come from short runs on the target node only; CI and local runs check correctness.
@@ -101,7 +104,7 @@ Layout rules:
 |---|---|---|---|---|
 | 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | done 2026-12-28 | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
 | 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | done 2026-12-28 | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule |
-| 2 | Scalar Qwen3.5 forward: weights, layers, kernels, model registry, greedy sampler, CLI | Same temperature-0 answers as llama.cpp on Qwen3.5-0.8B on a small prompt set; memory measured | in progress | Weights stay quantized in a memory map and are converted block by block during each multiply. Sampling is per request (`SamplingParams`, temperature default 1.0, as in vLLM); this phase builds greedy sampling only. The cache precision is an option; this phase builds one precision only. Each not-yet-built option carries a `TODO` naming the phase that builds it (temperature above 0: Phase 3; 4-bit cache: Phase 5). Generation is streamed as an iterator and also available as a collected result |
+| 2 | Scalar Qwen3.5 forward: weights, layers, kernels, model registry, greedy sampler, CLI | Same temperature-0 answers as llama.cpp on Qwen3.5-0.8B on a small prompt set; memory measured | in progress | Weights stay quantized in a memory map and are converted block by block during each multiply. Sampling is per request (`SamplingParams`, temperature default 1.0, as in vLLM); this phase builds greedy sampling only. The cache precision is an option; this phase builds one precision only. Each not-yet-built option carries a `TODO` naming the phase that builds it (temperature above 0: Phase 3; 4-bit cache: Phase 5). Generation is streamed as an iterator and also available as a collected result. The attention key/value cache is 16-bit by default, as llama.cpp's is; other precisions are Phase 5 options. Dot products use llama.cpp's integer path. The parity set is 8 prompts of 32 tokens from llama.cpp's server at temperature 0. The test command has vLLM's command-line shape: a command, the model as a positional argument, then long options (`slm generate <model> --prompt <text> --max-tokens <n>`) |
 | 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
 | 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | |
 | 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node |
