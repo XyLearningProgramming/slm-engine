@@ -51,12 +51,6 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
-        let architecture = gguf.string("general.architecture")?;
-        if architecture != "qwen35" {
-            return Err(Error::ModelConfig(format!(
-                "general.architecture `{architecture}`, only `qwen35` is supported"
-            )));
-        }
         Ok(Self {
             block_count: gguf.u32("qwen35.block_count")?,
             context_length: gguf.u32("qwen35.context_length")?,
@@ -205,8 +199,7 @@ fn f32_vec(weights: &Weights, name: &str, len: usize) -> Result<Vec<f32>> {
 }
 
 impl<'a> Qwen35<'a> {
-    pub fn from_gguf(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
-        let config = Qwen35Config::from_gguf(gguf)?;
+    pub fn new(config: Qwen35Config, weights: &'a Weights) -> Result<Self> {
         let embd = config.embedding_length as usize;
         let ffn = config.feed_forward_length as usize;
         let eps = config.attention_layer_norm_rms_epsilon;

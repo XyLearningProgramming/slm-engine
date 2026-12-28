@@ -76,7 +76,7 @@ Layout rules:
 - Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
 - `metrics` defines and records metrics only; no HTTP endpoint.
 - `#![deny(unsafe_code)]` stays at the crate root; only the `weights` and `kernels` modules allow unsafe code, locally.
-- `models::Model` is an enum, one variant per supported model, chosen by `general.architecture` from the GGUF file, as vLLM's registry does. The engine owns the tokenizer and asks the loaded model for its splitting rule. `Config` holds engine settings only; a model's own config comes from its GGUF file.
+- `models::Model` is an enum, one variant per supported model, chosen by `general.architecture` from the GGUF file, as vLLM's registry does. `Model::from_gguf(gguf, weights)` builds that model's config from the file and hands the config and the weights to the model's constructor (`Qwen35::new(config, weights)`), as vLLM and transformers build a model from its config; the model itself never reads the file. The engine owns the tokenizer and asks the loaded model for its splitting rule. `Config` holds engine settings only; a model's own config comes from its GGUF file.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `slm-cli`.
 
 ## Working process
