@@ -1,12 +1,21 @@
 [package]
 name = "slm-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CPU-only inference engine for small language models"
+readme = "README.md"
+keywords = ["llm", "inference", "cpu"]
+
+[workspace]
+members = ["slm-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "CPU-only inference engine for small language models"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/XyLearningProgramming/slm-engine"
-keywords = ["llm", "inference", "cpu"]
 
 [dependencies]
 half = { version = "2", default-features = false }
