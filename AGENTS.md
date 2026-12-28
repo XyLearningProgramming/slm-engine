@@ -1,0 +1,118 @@
+# AGENTS.md
+
+Detailed requirements and limits for `slm-engine`, a CPU-only inference engine library in Rust for small language models.
+
+It replaces the llama.cpp-based engine behind [slm_server](https://github.com/XyLearningProgramming/slm_server). Like nano-vllm, it is a library only, without a web server. The current Python server is its first user; chatty is later rewritten as a Rust web server that uses the library directly.
+
+Sources: [slm-server#19](https://github.com/XyLearningProgramming/slm-server/issues/19) (CPU facts), [slm-server#20](https://github.com/XyLearningProgramming/slm-server/issues/20) (requirements and limits), [slm-server#22](https://github.com/XyLearningProgramming/slm-server/issues/22) (performance baseline).
+
+## Requirements
+
+| # | Requirement | How we check it |
+|---|---|---|
+| 1 | Comparable performance | Within 20% of llama.cpp's generation speed, and the same answers at temperature 0 on a fixed prompt set. Both sides use the same model file, hardware and cache storage |
+| 2 | Structure like vLLM v1 | One step loop, a scheduler, a model runner and a block manager; one process with one copy of the model |
+| 3 | Prefix caching, batching and streaming can be switched on; continuous batching is on by default | Each has a setting. With default settings, a new request joins the running step, and a follow-up turn skips the tokens it has already read |
+| 4 | CPU only, can use several cores | Thread count is a setting, or defaults to the CPU amount given to the process; the result is the same for any count |
+| 5 | Speed per request matters more than throughput | Small batches (under 4) and long requests with many turns and tool calls; judged by time per token and time to first token for one request |
+| 6 | Library only, no web server | Library plus a small command-line tool for tests. Any HTTP API lives in the application that uses it. The current Python server is its first user; chatty is later rewritten as a Rust web server that uses the library directly |
+| 7 | Observability like vLLM v1: metrics, almost no logs | For every shared feature, report the matching statistics from vLLM's [metrics list](https://docs.vllm.ai/en/latest/usage/metrics/), keeping vLLM v1's names, labels, types and meanings so vLLM dashboards and alerts work unchanged. Covers tokens read, generated and reused from cache, cache hit rate, running/waiting requests, cache fullness, and per request: waiting time, prompt read time, generating time, time to first token and time per token. The metric list is defined inside the engine; the consuming app serves it at `/metrics`. By default no log line per request or step. A debug setting adds one line per step with the time of each part |
+| 8 | Qwen3-0.6B first, then Qwen3.5-0.8B | Run the model file now in production (Qwen3-0.6B) first and check it against llama.cpp. Add Qwen3.5-0.8B next, before any other model work |
+| 9 | Memory saved by a 4-bit cache and Qwen3.5-0.8B | Attention cache stored at 4 bits per value by default; 16-bit remains a setting. For Qwen3-0.6B this lowers the cache from 224 MiB to about 63 MiB at 2,048 tokens. Qwen3.5-0.8B needs about 24 MiB at 16-bit, plus 18 MiB of state per request. Compare 4-bit and 16-bit answers on a fixed prompt set before 4-bit becomes the default |
+
+## Limits
+
+| # | Limit | Today's value |
+|---|---|---|
+| 1 | Minimal memory footprint | At or below today's use, under the pod limit of 1 GiB. Few dependencies; written in Rust. Planned savings: 4-bit cache and Qwen3.5-0.8B |
+| 2 | Limited CPU cores | 3 cores on the node, 2 for the pod. The pod sees 256-bit AVX2 and FMA only. Sustained CPU use is limited by the hosting plan, so speed tests stay short |
+| 3 | Model support | Qwen3-0.6B first (the 484 MB file now in production), then Qwen3.5-0.8B (the 532 MB `Q4_K_M` file). No other model families |
+
+## Target node and CPU
+
+Recorded read-only inside the running model server pod on 2026-12-25.
+
+| Item | Value |
+|---|---|
+| CPU model | AMD EPYC-Genoa Processor |
+| Cores on the node | 3 |
+| Cores in the pod | 2 |
+| `avx2` | Present |
+| `fma` | Present |
+| `avx_vnni` | Absent |
+| `avx512f` | Absent |
+| `avx512_vnni` | Absent |
+
+- The processor family supports 512-bit instructions, but the virtual machine does not expose them to the pod. Plan a plain version and a 256-bit AVX2 version; no 512-bit version is needed.
+- The other node of the cluster reports no CPU model through node status. The model server does not run there.
+
+## Performance baseline
+
+Measured on 2026-12-25 on the production server with llama.cpp and the production model.
+
+| Item | Value |
+|---|---|
+| Model file | Qwen3-0.6B, 484 MB, 4-bit (the file in production) |
+| Production server | llama.cpp through the Python server, defaults: 2 threads, context 2,048 tokens, batch 512 tokens |
+| Second-server tests | llama.cpp's own server, pod limits (2 cores, 1 GiB) |
+| Prompt | One sentence repeated 60 times, about 1,260 tokens |
+| Answer length | Cut at 96 tokens (production) or 128 tokens (second server) |
+
+### Production server, in place
+
+Four normal chat requests, sent one at a time.
+
+| Request | Shares its start with the request before | First token after (s) | Tokens generated | Generating speed (tokens/s) | Time per token (ms) | Whole request (s) |
+|---|---|---|---|---|---|---|
+| R1 | No, first request | 37.2 | 96 | 6.6 | 152 | 51.7 |
+| R2 | Yes, the long message | 2.1 | 96 | 7.3 | 136 | 15.0 |
+| R3 | No, different text of same length | 37.3 | 96 | 7.6 | 131 | 49.7 |
+| R4 | No, first request again | 36.5 | 96 | 7.6 | 132 | 49.0 |
+
+- Reading a new ~1,260-token prompt takes 36 to 37 seconds (about 34 tokens/s).
+- Generating runs at 6.6 to 7.6 tokens/s.
+- A follow-up turn sharing the earlier prompt gets its first token after 2.1 seconds.
+
+### Memory and node state
+
+| Moment | Server's own data (MiB) | Model file pages held (MiB) | Resident (MiB) | Peak resident (MiB) | Node available (MiB) | Node file cache (MiB) |
+|---|---|---|---|---|---|---|
+| Before requests | 65 | 4 | 69 | 97 | 709 | 634 |
+| After R1 | 612 | 157 | 769 | 905 | 336 | 377 |
+| After R2 | 612 | 172 | 783 | 905 | 329 | 383 |
+| After all requests | 613 | 156 | 769 | 905 | 302 | 333 |
+
+- The server needs 612 MiB for its own data. The model file (484 MB) does not stay in node memory, so part of it is read from disk again for every generated token.
+- R3 and R4 read 10.4 GB from disk to generate 192 tokens, about 54 MiB per generated token. The node has 545 MiB of swap; 210 to 272 MiB was in use.
+
+### llama.cpp's own server beside the production server
+
+Lower bounds only: the second server took 450 to 510 MiB the node did not have.
+
+| Test | Threads | Result |
+|---|---|---|
+| One request, context 2,048 | 1 | Prompt 35.6 tokens/s; generating 4.5 tokens/s (221 ms/token) |
+| One request, context 2,048 | 2 | Prompt 41.9 tokens/s; generating 4.0 tokens/s (248 ms/token) |
+| Same prompt again | 1 | 1,260 tokens reused, 11 read again (1.7 s); 32 tokens at 5.2 tokens/s |
+| Same prompt again | 2 | 1,260 tokens reused, 11 read again (1.7 s); 32 tokens at 4.1 tokens/s |
+| Three requests at once, context 512 each | 1 | 4.8 / 5.0 / 5.0 tokens/s each, 12.4 tokens/s total; all finished in 15.5 s |
+| Three requests at once, context 512 each | 2 | 5.7 / 6.1 / 6.1 tokens/s each, 14.3 tokens/s total; all finished in 13.4 s |
+
+- A second thread improved prompt reading by less than a fifth and made generating slower.
+- Three requests together produced about three times as many tokens per second, with each request keeping most of its speed.
+- Peak memory: one request at a time 863 MiB (1 thread) / 833 MiB (2 threads); three at once 814 / 816 MiB.
+- Model pages re-read from disk during the single-request test: 234 MiB (1 thread) / 195 MiB (2 threads).
+
+## What the new engine can gain
+
+- Less of its own memory: 4-bit cache of 63 MiB instead of 224 MiB, small work buffers, no Python runtime.
+- The model file (484 MB) needs to stay in memory.
+- Memory is the bottleneck, not compute. The speed gain is not measured yet.
+
+## Out of scope
+
+- A web server inside the engine
+- GPUs, and tensor or pipeline parallelism
+- Other model families
+- Image input
+- Serving many users at once
