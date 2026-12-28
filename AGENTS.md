@@ -68,7 +68,7 @@ Layout rules:
 - `Engine` is the single public entry type; no separate `LLM` wrapper.
 - `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.
 - `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and a splitting rule supplied by the model: `Tokenizer::from_gguf(gguf, pattern)`, `encode`, `decode`. Chat templates are rendered by the caller.
-- Each file under `models/` holds everything specific to one model: config fields, tokenizer splitting rule and the model file to download.
+- Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
 - `metrics` defines and records metrics only; no HTTP endpoint.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `src/bin/slm.rs`.
 
@@ -98,7 +98,7 @@ Layout rules:
 | # | Builds | Gate | Status | Decisions |
 |---|---|---|---|---|
 | 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | done 2026-12-28 | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
-| 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | in progress | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule |
+| 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | done 2026-12-28 | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule |
 | 2 | Scalar Qwen3.5 forward: weights, layers, kernels, sampler, CLI | Same temperature-0 answers as llama.cpp on Qwen3.5-0.8B on a small prompt set; memory measured | pending | |
 | 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
 | 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | |
