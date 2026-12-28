@@ -22,8 +22,8 @@ fn matches_llama_cpp_token_by_token() {
     )
     .unwrap();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
-    let weights = Weights::open(&gguf).unwrap();
-    let model = Model::load(&gguf, &weights).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let model = Model::from_gguf(&gguf, &weights).unwrap();
     let Model::Qwen35(m) = &model;
 
     let mut drifts = Vec::new();

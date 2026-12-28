@@ -66,6 +66,7 @@ slm-engine/
 Layout rules:
 - Rust 2024 edition; `rustfmt` defaults; `clippy -D warnings`.
 - Modules use `name.rs` + `name/` (no `mod.rs`).
+- Constructors follow the Rust API guidelines: `new` takes configuration arguments; `from_gguf` builds a value from a parsed `Gguf`; `Gguf::open` is the only function that opens a file.
 - `lib.rs` holds only re-exports; implementation lives in the named modules.
 - `Engine` is the single public entry type; no separate `LLM` wrapper.
 - `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.

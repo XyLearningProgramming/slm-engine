@@ -205,7 +205,7 @@ fn f32_vec(weights: &Weights, name: &str, len: usize) -> Result<Vec<f32>> {
 }
 
 impl<'a> Qwen35<'a> {
-    pub fn load(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
+    pub fn from_gguf(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
         let config = Qwen35Config::from_gguf(gguf)?;
         let embd = config.embedding_length as usize;
         let ffn = config.feed_forward_length as usize;

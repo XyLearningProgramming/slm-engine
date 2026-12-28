@@ -100,7 +100,7 @@ pub struct Weights {
 }
 
 impl Weights {
-    pub fn open(gguf: &Gguf) -> Result<Self> {
+    pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let file = std::fs::File::open(gguf.path())?;
         // The file is never modified while it is mapped.
         let data = unsafe { Mmap::map(&file)? };

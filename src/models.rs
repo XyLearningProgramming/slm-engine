@@ -11,9 +11,9 @@ pub enum Model<'a> {
 }
 
 impl<'a> Model<'a> {
-    pub fn load(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
+    pub fn from_gguf(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
         match gguf.string("general.architecture")? {
-            "qwen35" => Ok(Self::Qwen35(Qwen35::load(gguf, weights)?)),
+            "qwen35" => Ok(Self::Qwen35(Qwen35::from_gguf(gguf, weights)?)),
             architecture => Err(Error::ModelConfig(format!(
                 "general.architecture `{architecture}`, only `qwen35` is supported"
             ))),

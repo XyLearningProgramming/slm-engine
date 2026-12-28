@@ -62,8 +62,8 @@ fn main() -> ExitCode {
 fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String> {
     let path = hub::model_path(model)?;
     let gguf = Gguf::open(&path)?;
-    let weights = Weights::open(&gguf)?;
-    let model = Model::load(&gguf, &weights)?;
+    let weights = Weights::from_gguf(&gguf)?;
+    let model = Model::from_gguf(&gguf, &weights)?;
     let tokenizer = model.tokenizer(&gguf)?;
     let Model::Qwen35(m) = &model;
 

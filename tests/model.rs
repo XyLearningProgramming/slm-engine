@@ -25,8 +25,8 @@ fn load_rejects_an_unknown_architecture() {
     }
 
     let gguf = Gguf::open(&path).unwrap();
-    let weights = Weights::open(&gguf).unwrap();
-    let err = match Model::load(&gguf, &weights) {
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let err = match Model::from_gguf(&gguf, &weights) {
         Err(e) => e,
         Ok(_) => panic!("an unknown architecture must be rejected"),
     };
