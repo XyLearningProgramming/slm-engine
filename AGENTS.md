@@ -70,6 +70,8 @@ Layout rules:
 - `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and a splitting rule supplied by the model: `Tokenizer::from_gguf(gguf, pattern)`, `encode`, `decode`. Chat templates are rendered by the caller.
 - Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
 - `metrics` defines and records metrics only; no HTTP endpoint.
+- `#![deny(unsafe_code)]` stays at the crate root; only the `weights` and `kernels` modules allow unsafe code, locally.
+- `models::Model` is an enum, one variant per supported model, chosen by `general.architecture` from the GGUF file, as vLLM's registry does. The engine owns the tokenizer and asks the loaded model for its splitting rule. `Config` holds engine settings only; a model's own config comes from its GGUF file.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `src/bin/slm.rs`.
 
 ## Working process
@@ -99,7 +101,7 @@ Layout rules:
 |---|---|---|---|---|
 | 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | done 2026-12-28 | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
 | 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | done 2026-12-28 | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule |
-| 2 | Scalar Qwen3.5 forward: weights, layers, kernels, sampler, CLI | Same temperature-0 answers as llama.cpp on Qwen3.5-0.8B on a small prompt set; memory measured | pending | |
+| 2 | Scalar Qwen3.5 forward: weights, layers, kernels, model registry, greedy sampler, CLI | Same temperature-0 answers as llama.cpp on Qwen3.5-0.8B on a small prompt set; memory measured | in progress | Weights stay quantized in a memory map and are converted block by block during each multiply. Sampling is per request (`SamplingParams`, temperature default 1.0, as in vLLM); this phase builds greedy sampling only. The cache precision is an option; this phase builds one precision only. Each not-yet-built option carries a `TODO` naming the phase that builds it (temperature above 0: Phase 3; 4-bit cache: Phase 5). Generation is streamed as an iterator and also available as a collected result |
 | 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
 | 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | |
 | 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node |
@@ -109,6 +111,8 @@ Layout rules:
 ## Requirements
 
 Model order, changed 2026-12-28: Qwen3.5-0.8B comes first, then Qwen3-0.6B. Requirement 8 and limit 3 below keep the order written in slm-server#20 until that issue is updated.
+
+Requirement 3, changed 2026-12-28: prefix caching and batching are always on and have no switch, as in vLLM v1.
 
 | # | Requirement | How we check it |
 |---|---|---|
