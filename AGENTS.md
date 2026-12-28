@@ -6,6 +6,69 @@ It replaces the llama.cpp-based engine behind [slm_server](https://github.com/Xy
 
 Sources: [slm-server#19](https://github.com/XyLearningProgramming/slm-server/issues/19) (CPU facts), [slm-server#20](https://github.com/XyLearningProgramming/slm-server/issues/20) (requirements and limits), [slm-server#22](https://github.com/XyLearningProgramming/slm-server/issues/22) (performance baseline).
 
+## Repository layout
+
+Single crate; library and test CLI share one `Cargo.toml`.
+
+```
+slm-engine/
+├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── .github/workflows/ci.yml
+├── README.md
+├── AGENTS.md
+├── LICENSE
+├── src/
+│   ├── lib.rs                  # public API re-exports only
+│   ├── config.rs               # Config
+│   ├── sampling.rs             # SamplingParams
+│   ├── engine.rs               # Engine: add_request, step, generate
+│   ├── engine/
+│   │   ├── sequence.rs         # Sequence, SequenceStatus
+│   │   ├── scheduler.rs        # continuous batching, prefill/decode
+│   │   ├── block_manager.rs    # blocks, ref counts, prefix cache
+│   │   ├── model_runner.rs     # one model copy, forward + sample
+│   │   └── context.rs          # ForwardContext
+│   ├── layers.rs
+│   ├── layers/
+│   │   ├── attention.rs
+│   │   ├── activation.rs
+│   │   ├── embed_head.rs
+│   │   ├── layernorm.rs
+│   │   ├── linear.rs
+│   │   ├── rotary_embedding.rs
+│   │   └── sampler.rs
+│   ├── models.rs
+│   ├── models/
+│   │   └── qwen3.rs            # qwen3_5.rs next
+│   ├── kernels.rs              # safe API + CPU dispatch
+│   ├── kernels/
+│   │   ├── scalar.rs           # reference implementation
+│   │   └── avx2.rs             # 256-bit AVX2 + FMA
+│   ├── gguf.rs                 # GGUF metadata and tensor headers
+│   ├── tokenizer.rs            # Tokenizer from GGUF metadata
+│   ├── weights.rs              # tensor loading
+│   └── metrics.rs              # vLLM v1 metric names, labels, types
+├── src/bin/
+│   └── slm.rs                  # test CLI: generate / bench
+├── tests/
+│   ├── fixtures/
+│   └── engine.rs
+└── benches/
+    └── generation.rs
+```
+
+Layout rules:
+- Rust 2024 edition; `rustfmt` defaults; `clippy -D warnings`.
+- Modules use `name.rs` + `name/` (no `mod.rs`).
+- `lib.rs` holds only re-exports; implementation lives in the named modules.
+- `Engine` is the single public entry type; no separate `LLM` wrapper.
+- `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.
+- `tokenizer` wraps the `tokenizers` crate, built from the GGUF file's tokenizer metadata; exposes `Tokenizer::from_gguf`, `encode`, `decode`. Chat templates are rendered by the caller.
+- `metrics` defines and records metrics only; no HTTP endpoint.
+- Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `src/bin/slm.rs`.
+
 ## Requirements
 
 | # | Requirement | How we check it |
