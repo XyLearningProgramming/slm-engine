@@ -133,7 +133,7 @@ impl Scratch {
         }
     }
 
-    fn fit(&mut self, tokens: usize) {
+    pub(crate) fn fit(&mut self, tokens: usize) {
         self.x.resize(tokens * self.hidden, 0.0);
         self.normed.resize(tokens * self.hidden, 0.0);
         self.block_out.resize(tokens * self.hidden, 0.0);
@@ -142,6 +142,13 @@ impl Scratch {
         self.attn.fit(tokens);
         self.gdn.fit(tokens);
         self.tokens = tokens;
+    }
+
+    /// The bytes of step buffers one more token in a step needs.
+    fn bytes_per_token(&self) -> usize {
+        4 * (3 * self.hidden + 2 * self.ffn)
+            + self.attn.bytes_per_token()
+            + self.gdn.bytes_per_token()
     }
 }
 
@@ -153,6 +160,7 @@ pub struct Qwen35<'a> {
     n_attn: usize,
     n_delta: usize,
     scratch: Scratch,
+    model_bytes: u64,
 }
 
 impl<'a> Qwen35<'a> {
@@ -278,6 +286,7 @@ impl<'a> Qwen35<'a> {
             n_attn,
             n_delta,
             scratch,
+            model_bytes: weights.bytes(),
         })
     }
 }
@@ -288,6 +297,8 @@ impl Model for Qwen35<'_> {
             context_length: self.config.context_length,
             eos_token_id: self.config.eos_token_id,
             vocab_size: self.embed.vocab_size() as u32,
+            step_bytes_per_token: self.scratch.bytes_per_token(),
+            model_bytes: self.model_bytes,
         }
     }
 

@@ -38,6 +38,11 @@ impl AttentionScratch {
         self.gated.resize(tokens * self.out_row, 0.0);
         self.tokens = tokens;
     }
+
+    /// The bytes one more token in a step needs here.
+    pub fn bytes_per_token(&self) -> usize {
+        4 * (self.q_row + 2 * self.kv_row + self.out_row)
+    }
 }
 
 pub struct GatedAttention<'a> {

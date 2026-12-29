@@ -1,6 +1,10 @@
+/// The sampling settings of one request, as in vLLM.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
+    /// 0 picks the most likely token; above 0, a random token by the softmax at this temperature.
     pub temperature: f32,
     pub max_tokens: u32,
+    /// Generates past the end-of-text token.
     pub ignore_eos: bool,
 }
 
@@ -11,5 +15,43 @@ impl Default for SamplingParams {
             max_tokens: 16,
             ignore_eos: false,
         }
+    }
+}
+
+/// A small deterministic random generator; the same seed gives the same output.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// A uniform number from 0 to 1.
+    pub fn next_f64(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_deterministic_per_seed_and_uniform() {
+        let mut a = Rng::new(3);
+        let mut b = Rng::new(3);
+        let mut below_half = 0;
+        for _ in 0..1000 {
+            let x = a.next_f64();
+            assert_eq!(x, b.next_f64());
+            assert!((0.0..1.0).contains(&x));
+            below_half += usize::from(x < 0.5);
+        }
+        assert!((400..600).contains(&below_half), "{below_half}");
     }
 }

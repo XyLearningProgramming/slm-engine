@@ -14,4 +14,7 @@ pub mod tokenizer;
 #[allow(unsafe_code)]
 pub mod weights;
 
+pub use config::{Config, EngineConfig};
+pub use engine::{Engine, RequestOutput};
 pub use error::{Error, Result};
+pub use sampling::{Rng, SamplingParams};

@@ -24,6 +24,10 @@ pub struct ModelInfo {
     /// The token that ends the model's output.
     pub eos_token_id: u32,
     pub vocab_size: u32,
+    /// The bytes of step buffers one more token in a step needs.
+    pub step_bytes_per_token: usize,
+    /// The bytes of the model's weights, which stay in memory while it runs.
+    pub model_bytes: u64,
 }
 
 /// Builds the model that the file's `general.architecture` names.

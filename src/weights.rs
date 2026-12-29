@@ -202,4 +202,9 @@ impl Weights {
             bytes: &self.data[e.start..e.start + e.len],
         })
     }
+
+    /// The bytes of all the tensors together.
+    pub fn bytes(&self) -> u64 {
+        self.tensors.values().map(|e| e.len as u64).sum()
+    }
 }

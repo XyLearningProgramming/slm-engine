@@ -8,7 +8,7 @@ use slm_engine::weights::Weights;
 
 mod common;
 
-use common::prefill;
+use common::{prefill, sequence, step as run_step};
 
 const CLEAR_GAP: f64 = 0.3;
 const MEDIAN_DRIFT: f64 = 0.05;
@@ -29,9 +29,14 @@ fn matches_llama_cpp_token_by_token() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let model = models::from_gguf(&gguf, &weights).unwrap();
+    let config = Config {
+        memory_limit_bytes: Some(1 << 30),
+        ..Config::default()
+    }
+    .resolve(model.as_ref())
+    .unwrap();
     drop(gguf);
-    let config = Config::default();
-    let mut runner = ModelRunner::new(model, &config).unwrap();
+    let mut runner = ModelRunner::new(model, config).unwrap();
 
     let mut drifts = Vec::new();
     let mut disagreements = Vec::new();
@@ -41,7 +46,7 @@ fn matches_llama_cpp_token_by_token() {
         let prompt_ids = ids(case, "prompt_ids");
         let reference = ids(case, "tokens");
 
-        let mut sequence = runner.add(prompt_ids).unwrap();
+        let mut sequence = sequence(prompt_ids);
         let mut logits_row = prefill(&mut runner, &mut sequence);
         for (step, (&token, top)) in reference.iter().zip(top(case)).enumerate() {
             let logits = runner.logits(logits_row);
@@ -68,12 +73,9 @@ fn matches_llama_cpp_token_by_token() {
                 ));
             }
             sequence.push(token);
-            let done = runner
-                .forward(std::slice::from_mut(&mut sequence), &[1])
-                .unwrap();
-            logits_row = done[0].1;
+            logits_row = run_step(&mut runner, std::slice::from_mut(&mut sequence), &[(0, 1)])[0].1;
         }
-        runner.remove(sequence);
+        runner.free(&mut sequence);
     }
 
     drifts.sort_by(f64::total_cmp);

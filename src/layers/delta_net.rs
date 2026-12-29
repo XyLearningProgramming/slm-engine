@@ -4,7 +4,7 @@ use crate::layers::layernorm::RmsNorm;
 use crate::layers::linear::Linear;
 
 /// One sequence's recurrent state in one layer: the per-head matrices and the convolution
-/// window, cut out of the layer's state block.
+/// window, cut out of a state block.
 pub struct DeltaNetState<'a> {
     ssm: &'a mut [f32],
     conv: &'a mut [f32],
@@ -59,6 +59,11 @@ impl DeltaNetScratch {
         }
     }
 
+    /// The bytes one more token in a step needs here.
+    pub fn bytes_per_token(&self) -> usize {
+        4 * (self.width + 2 * self.value_dim + 2 * self.n_heads)
+    }
+
     pub(crate) fn fit(&mut self, tokens: usize) {
         self.qkv.resize(tokens * self.width, 0.0);
         self.z.resize(tokens * self.value_dim, 0.0);
@@ -89,8 +94,10 @@ pub struct GatedDeltaNet<'a> {
 
 impl GatedDeltaNet<'_> {
     /// One layer over the whole step: the projections run for every token, then each sequence's
-    /// state is brought forward through its tokens in order. `layer` is this layer's index
-    /// among the delta layers.
+    /// state is brought forward through its tokens in order. A sequence reads the state from
+    /// before the step in one block and writes the new state into its other block, so the state
+    /// from before the step stays untouched. `layer` is this layer's index among the delta
+    /// layers.
     pub fn forward(
         &self,
         out: &mut [f32],
@@ -111,7 +118,8 @@ impl GatedDeltaNet<'_> {
             if first == last {
                 continue;
             }
-            let block = caches.state(layer, ctx.state_blocks[b]);
+            let (read, write) = ctx.state_blocks_of(b);
+            let (previous, block) = caches.state_pair(layer, read, write);
             let mut state = DeltaNetState::new(
                 block,
                 self.n_heads,
@@ -119,14 +127,27 @@ impl GatedDeltaNet<'_> {
                 self.conv_width,
                 self.conv_kernel,
             );
+            let previous = DeltaNetState::new(
+                previous,
+                self.n_heads,
+                self.head_dim,
+                self.conv_width,
+                self.conv_kernel,
+            );
             for i in first..last {
-                self.token(&mut state, s, i);
+                self.token(&mut state, (&previous, i == first), s, i);
             }
         }
         self.out.forward(out, &s.o, ctx.tokens.len());
     }
 
-    fn token(&self, state: &mut DeltaNetState<'_>, s: &mut DeltaNetScratch, i: usize) {
+    fn token(
+        &self,
+        state: &mut DeltaNetState<'_>,
+        previous: (&DeltaNetState<'_>, bool),
+        s: &mut DeltaNetScratch,
+        i: usize,
+    ) {
         let hd = self.head_dim;
         let key_dim = self.n_k_heads * hd;
         let width = self.conv_width;
@@ -136,18 +157,27 @@ impl GatedDeltaNet<'_> {
         let alphas = &s.alpha[i * s.n_heads..][..s.n_heads];
         let betas = &s.beta[i * s.n_heads..][..s.n_heads];
 
+        let (previous, starts_the_step) = previous;
+        let windows = if starts_the_step {
+            &previous.conv[..]
+        } else {
+            &state.conv[..]
+        };
         let conv = &mut s.conv[..];
         for c in 0..width {
             let mut acc = 0.0f32;
             for j in 0..kernel {
                 let input = if j + 1 < kernel {
-                    state.conv[j * width + c]
+                    windows[j * width + c]
                 } else {
                     qkv[c]
                 };
                 acc += self.conv_weight[c * kernel + j] * input;
             }
             conv[c] = kernels::silu(acc);
+        }
+        if starts_the_step {
+            state.conv.copy_from_slice(&previous.conv[..]);
         }
         state.conv.copy_within(width.., 0);
         state.conv[(kernel - 2) * width..].copy_from_slice(qkv);
@@ -168,8 +198,15 @@ impl GatedDeltaNet<'_> {
             let m = &mut state.ssm[h * hd * hd..][..hd * hd];
             let beta = kernels::sigmoid(betas[h]);
             let decay = (self.a[h] * kernels::softplus(alphas[h] + self.dt_bias[h])).exp();
-            for value in m.iter_mut() {
-                *value *= decay;
+            if starts_the_step {
+                let old = &previous.ssm[h * hd * hd..][..hd * hd];
+                for (value, &old) in m.iter_mut().zip(old) {
+                    *value = decay * old;
+                }
+            } else {
+                for value in m.iter_mut() {
+                    *value *= decay;
+                }
             }
             for j in 0..hd {
                 let mut sum = 0.0f64;

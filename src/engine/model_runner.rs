@@ -1,16 +1,16 @@
-use crate::config::Config;
-use crate::engine::block_manager::BlockManager;
+use crate::config::EngineConfig;
+use crate::engine::block_manager::KVCacheManager;
 use crate::engine::context::ForwardContext;
 use crate::engine::sequence::Sequence;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::models::{Model, ModelInfo};
 
 /// One copy of the model and the caches it runs on; each `forward` is one step.
 pub struct ModelRunner<'a> {
     model: Box<dyn Model + 'a>,
     info: ModelInfo,
-    config: Config,
-    blocks: BlockManager,
+    config: EngineConfig,
+    cache: KVCacheManager,
     logits: Vec<f32>,
     step: Step,
 }
@@ -48,14 +48,14 @@ impl Step {
 }
 
 impl<'a> ModelRunner<'a> {
-    pub fn new(model: Box<dyn Model + 'a>, config: &Config) -> Result<Self> {
+    pub fn new(model: Box<dyn Model + 'a>, config: EngineConfig) -> Result<Self> {
         let info = model.info();
-        let blocks = BlockManager::new(&model.cache_specs(), config)?;
+        let cache = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
         Ok(Self {
             model,
             info,
-            config: config.clone(),
-            blocks,
+            config,
+            cache,
             logits: Vec::new(),
             step: Step::default(),
         })
@@ -65,82 +65,78 @@ impl<'a> ModelRunner<'a> {
         self.info
     }
 
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &EngineConfig {
         &self.config
     }
 
-    /// A new sequence for this prompt; it holds a state block but no key/value blocks yet.
-    pub fn add(&mut self, prompt: Vec<u32>) -> Result<Sequence> {
-        let state_block = self.blocks.allocate_state()?;
-        Ok(Sequence::new(prompt, state_block))
+    pub fn cache(&mut self) -> &mut KVCacheManager {
+        &mut self.cache
     }
 
-    pub fn remove(&mut self, sequence: Sequence) {
-        let (blocks, state_block) = sequence.into_cache();
-        self.blocks.free(&blocks);
-        self.blocks.free_state(state_block);
+    /// Releases everything a sequence holds in the caches, so it starts over when scheduled
+    /// again.
+    pub fn free(&mut self, sequence: &mut Sequence) {
+        self.cache.free_sequence(sequence);
     }
 
-    /// Reads `counts[b]` further tokens of sequence `b`, all in one step. Afterwards a sequence
-    /// whose tokens are all read has a row of logits; the result lists each such sequence with
-    /// its row.
+    /// Runs one step over `scheduled`: for each sequence, its index and how many tokens it
+    /// reads. A sequence whose tokens are then all read gets a row of logits; the result lists
+    /// each such sequence with its row.
     pub fn forward(
         &mut self,
         sequences: &mut [Sequence],
-        counts: &[usize],
+        scheduled: &[(usize, usize)],
     ) -> Result<Vec<(usize, usize)>> {
-        assert_eq!(
-            sequences.len(),
-            counts.len(),
-            "each sequence needs a token count"
-        );
-        let total: usize = counts.iter().sum();
+        let total: usize = scheduled.iter().map(|&(_, count)| count).sum();
         assert!(
-            total <= self.config.max_num_batched_tokens,
+            total <= self.config.scheduler.max_num_batched_tokens,
             "a step reads {total} tokens, more than the {} allowed",
-            self.config.max_num_batched_tokens
+            self.config.scheduler.max_num_batched_tokens
         );
-        for (sequence, &count) in sequences.iter_mut().zip(counts) {
+        let max_model_len = self.config.scheduler.max_model_len as usize;
+        for &(index, count) in scheduled {
+            let sequence = &mut sequences[index];
             assert!(
-                sequence.num_cached + count <= sequence.tokens(),
+                sequence.num_computed_tokens + count <= sequence.tokens(),
                 "a step reads past the end of a sequence"
             );
-            if sequence.num_cached + count > self.info.context_length as usize {
-                return Err(Error::Cache(format!(
-                    "a sequence would grow past the model's context of {} tokens",
-                    self.info.context_length
-                )));
+            assert!(
+                sequence.num_computed_tokens + count <= max_model_len,
+                "a step reads past max_model_len"
+            );
+            if sequence.state.current().is_none() {
+                self.cache.allocate_state(&mut sequence.state)?;
             }
-            self.blocks
-                .allocate(&mut sequence.blocks, sequence.num_cached, count)?;
+            self.cache
+                .allocate_slots(&mut sequence.blocks, sequence.num_computed_tokens, count)?;
         }
 
         let step = &mut self.step;
         step.clear();
         let mut table_len = 1;
-        for (sequence, &count) in sequences.iter().zip(counts) {
+        for &(index, count) in scheduled {
+            let sequence = &sequences[index];
             step.queries.push(step.tokens.len() as u32);
-            for position in sequence.num_cached..sequence.num_cached + count {
+            for position in sequence.num_computed_tokens..sequence.num_computed_tokens + count {
                 step.tokens.push(sequence.token(position));
                 step.positions.push(position as u32);
             }
             table_len = table_len.max(sequence.blocks.len());
-            step.seq_lens.push((sequence.num_cached + count) as u32);
-            step.state_blocks.push(sequence.state_block);
+            step.seq_lens
+                .push((sequence.num_computed_tokens + count) as u32);
+            let (read, write) = sequence.state.current().expect("two state blocks");
+            step.state_blocks.extend_from_slice(&[read, write]);
         }
         step.queries.push(step.tokens.len() as u32);
-        step.block_tables.resize(sequences.len() * table_len, 0);
+        step.block_tables.resize(scheduled.len() * table_len, 0);
         let mut rows = Vec::new();
-        for (b, (row, sequence)) in step
-            .block_tables
-            .chunks_exact_mut(table_len)
-            .zip(sequences.iter())
-            .enumerate()
-        {
+        for (b, &(index, count)) in scheduled.iter().enumerate() {
+            let sequence = &sequences[index];
+            let row = &mut step.block_tables[b * table_len..][..table_len];
             row[..sequence.blocks.len()].copy_from_slice(&sequence.blocks);
-            if sequence.num_cached + counts[b] == sequence.tokens() {
+            if sequence.num_computed_tokens + count == sequence.tokens() {
                 step.logits_indices.push(step.queries[b + 1] - 1);
-                rows.push((b, rows.len()));
+                rows.push((index, rows.len()));
             }
         }
         self.logits.clear();
@@ -156,9 +152,11 @@ impl<'a> ModelRunner<'a> {
             logits_indices: &step.logits_indices,
         };
         self.model
-            .forward(&ctx, &mut self.blocks.store(), &mut self.logits);
-        for (sequence, &count) in sequences.iter_mut().zip(counts) {
-            sequence.num_cached += count;
+            .forward(&ctx, &mut self.cache.store(), &mut self.logits);
+        for &(index, count) in scheduled {
+            let sequence = &mut sequences[index];
+            sequence.state.flip();
+            sequence.num_computed_tokens += count;
         }
         Ok(rows)
     }

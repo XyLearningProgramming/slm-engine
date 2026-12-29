@@ -1,0 +1,170 @@
+use slm_engine::config::{CacheConfig, SchedulerConfig};
+use slm_engine::engine::{KVCacheManager, Scheduler, Sequence, SequenceStatus};
+use slm_engine::kernels::CacheFormat;
+use slm_engine::sampling::SamplingParams;
+
+/// Two attention layers with one key/value head of size 2: a block of 192 bytes holds 12
+/// tokens of key/value rows, so `num_blocks` blocks serve `12 * num_blocks` tokens.
+fn new_cache(num_blocks: usize) -> KVCacheManager {
+    KVCacheManager::new(
+        &[slm_engine::engine::CacheSpec::FullAttention {
+            layers: 2,
+            kv_heads: 1,
+            head_dim: 2,
+        }],
+        &CacheConfig {
+            bytes_per_block: 192,
+            block_size: 12,
+            kv_cache_dtype: CacheFormat::F16,
+            num_blocks,
+        },
+    )
+    .unwrap()
+}
+
+fn new_scheduler(max_num_batched_tokens: usize, max_num_seqs: usize) -> Scheduler {
+    Scheduler::new(SchedulerConfig {
+        max_model_len: 1024,
+        max_num_batched_tokens,
+        max_num_seqs,
+        long_prefill_token_threshold: 8,
+    })
+}
+
+fn sequence(id: u64, prompt_tokens: usize) -> Sequence {
+    Sequence::new(
+        id,
+        vec![1; prompt_tokens],
+        SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+    )
+}
+
+fn scheduled(output: &slm_engine::engine::SchedulerOutput) -> Vec<(usize, usize)> {
+    output.num_scheduled_tokens.clone()
+}
+
+/// Does what the model runner does after a step: records the tokens each sequence read.
+fn advance(sequences: &mut [Sequence], output: &slm_engine::engine::SchedulerOutput) {
+    for &(index, count) in &output.num_scheduled_tokens {
+        sequences[index].num_computed_tokens += count;
+    }
+}
+
+#[test]
+fn running_sequences_come_first_within_the_budget() {
+    let mut sequences = [sequence(0, 6), sequence(1, 3)];
+    let mut scheduler = new_scheduler(4, 4);
+    let mut cache = new_cache(4);
+    scheduler.add(0);
+    scheduler.add(1);
+    // The first prompt is read in chunks of the budget; the second waits for the budget.
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 4)]);
+    assert_eq!(sequences[1].status, SequenceStatus::Waiting);
+    advance(&mut sequences, &output);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 2), (1, 2)]);
+    assert_eq!(sequences[1].status, SequenceStatus::Running);
+    advance(&mut sequences, &output);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(1, 1)]);
+    advance(&mut sequences, &output);
+    assert_eq!(sequences[0].num_computed_tokens, 6);
+    assert_eq!(sequences[1].num_computed_tokens, 3);
+}
+
+#[test]
+fn a_long_prompt_is_capped_only_while_another_sequence_runs() {
+    let mut sequences = [sequence(0, 3), sequence(1, 20)];
+    let mut scheduler = new_scheduler(64, 4);
+    let mut cache = new_cache(4);
+    scheduler.add(0);
+    // Alone, the first prompt is read whole.
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 3)]);
+    advance(&mut sequences, &output);
+    sequences[0].push(9);
+    // While the first sequence decodes, the long prompt is read eight tokens at a time.
+    scheduler.add(1);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 1), (1, 8)]);
+    advance(&mut sequences, &output);
+    // The first sequence has no new token to read, but still runs, so the long prompt
+    // stays capped.
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(1, 8)]);
+    advance(&mut sequences, &output);
+    assert_eq!(sequences[1].num_computed_tokens, 16);
+}
+
+#[test]
+fn a_waiting_sequence_waits_for_the_running_limit_and_for_blocks() {
+    let mut sequences = [sequence(0, 4), sequence(1, 4)];
+    let mut scheduler = new_scheduler(64, 1);
+    let mut cache = new_cache(4);
+    scheduler.add(0);
+    scheduler.add(1);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 4)]);
+    advance(&mut sequences, &output);
+    sequences[0].push(9);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 1)]);
+    assert_eq!(sequences[1].status, SequenceStatus::Waiting);
+    scheduler.remove(0);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(1, 4)]);
+
+    // Two blocks hold 24 tokens; a 25-token prompt does not fit and is not admitted.
+    let mut sequences = [sequence(2, 25)];
+    let mut scheduler = new_scheduler(64, 4);
+    let mut cache = new_cache(2);
+    scheduler.add(0);
+    assert!(
+        scheduler
+            .schedule(&mut sequences, &mut cache)
+            .unwrap()
+            .num_scheduled_tokens
+            .is_empty()
+    );
+    assert_eq!(sequences[0].status, SequenceStatus::Waiting);
+    assert!(!scheduler.is_idle());
+}
+
+#[test]
+fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
+    let mut sequences = [sequence(0, 12), sequence(1, 12)];
+    let mut scheduler = new_scheduler(64, 4);
+    let mut cache = new_cache(2);
+    scheduler.add(0);
+    scheduler.add(1);
+    // Both prompts fit: the first is read whole, the second eight tokens at a time because it
+    // shares the step.
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(0, 12), (1, 8)]);
+    advance(&mut sequences, &output);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(1, 4)]);
+    advance(&mut sequences, &output);
+    // The first sequence's next token needs a third block; the second gives up its block.
+    sequences[0].push(9);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(output.num_scheduled_tokens, [(0, 1)]);
+    assert_eq!(output.preempted, [1]);
+    assert_eq!(sequences[1].status, SequenceStatus::Preempted);
+    assert_eq!(sequences[1].num_computed_tokens, 0);
+    advance(&mut sequences, &output);
+    assert_eq!(sequences[0].num_computed_tokens, 13);
+    // The preempted sequence is computed again from its first token once the finished
+    // sequence's block is released, as the engine does when a request finishes.
+    scheduler.remove(0);
+    cache.free_sequence(&mut sequences[0]);
+    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    assert_eq!(scheduled(&output), [(1, 12)]);
+    advance(&mut sequences, &output);
+    assert_eq!(sequences[1].num_computed_tokens, 12);
+    assert_eq!(sequences[1].status, SequenceStatus::Running);
+}

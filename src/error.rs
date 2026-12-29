@@ -7,6 +7,7 @@ pub enum Error {
     Tokenizer(String),
     Hub(String),
     Cache(String),
+    Config(String),
     ModelConfig(String),
     Sampling(String),
 }
@@ -19,6 +20,7 @@ impl fmt::Display for Error {
             Self::Tokenizer(e) => write!(f, "tokenizer: {e}"),
             Self::Hub(e) => write!(f, "hub: {e}"),
             Self::Cache(e) => write!(f, "cache: {e}"),
+            Self::Config(e) => write!(f, "config: {e}"),
             Self::ModelConfig(e) => write!(f, "model config: {e}"),
             Self::Sampling(e) => write!(f, "sampling: {e}"),
         }
