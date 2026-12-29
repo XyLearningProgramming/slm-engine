@@ -149,13 +149,13 @@ impl Coordinator {
     }
 
     /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`
-    /// tokens. Fails when the pool has no block left.
+    /// tokens; `false` when the pool is short.
     pub(super) fn allocate_slots(
         &mut self,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
-    ) -> Result<()> {
+    ) -> bool {
         self.attention
             .allocate_slots(&mut self.pool, table, num_computed_tokens, num_new_tokens)
     }
@@ -198,7 +198,7 @@ impl Coordinator {
 
     /// Hands out the two live state pages of every group; the returned pages are fresh and
     /// the runner zeroes them.
-    pub(super) fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Result<Vec<StatePage>> {
+    pub(super) fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
         self.recurrent
             .allocate_states(&mut self.pool, &self.groups, states)
     }
@@ -209,7 +209,7 @@ impl Coordinator {
         &mut self,
         states: &mut [StateBlocks],
         step: usize,
-    ) -> Result<Vec<StatePage>> {
+    ) -> Option<Vec<StatePage>> {
         self.recurrent
             .ensure_writable(&mut self.pool, &self.groups, states, step)
     }
@@ -305,14 +305,11 @@ impl Coordinator {
         sequence
             .state
             .resize(self.state_groups(), StateBlocks::default());
-        let fresh = match self.allocate_states(&mut sequence.state) {
-            Ok(fresh) => fresh,
-            Err(_) => {
-                self.free_state(&mut sequence.state);
-                self.free(&hits);
-                self.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
-                return Vec::new();
-            }
+        let Some(fresh) = self.allocate_states(&mut sequence.state) else {
+            self.free_state(&mut sequence.state);
+            self.free(&hits);
+            self.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
+            return Vec::new();
         };
         for (state, page) in sequence.state.iter_mut().zip(&pages) {
             let fresh = state.replace_read(0, page.clone());

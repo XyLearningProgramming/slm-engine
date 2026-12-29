@@ -77,28 +77,34 @@ pub struct Gguf {
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(path).map_err(|error| file_error(path, error))?;
         let mut r = BufReader::with_capacity(1 << 20, file);
+        Self::read_header(&mut r, path).map_err(|error| match error {
+            Error::Io(error) => file_error(path, error),
+            error => error,
+        })
+    }
 
+    fn read_header<R: Read + Seek>(r: &mut R, path: &Path) -> Result<Self> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if magic != *b"GGUF" {
             return Err(Error::Gguf("not a GGUF file".into()));
         }
-        let version = read_u32(&mut r)?;
+        let version = read_u32(r)?;
         if version != 3 {
             return Err(Error::Gguf(format!(
                 "GGUF version {version}, only 3 is supported"
             )));
         }
-        let tensor_count = read_u64(&mut r)?;
-        let kv_count = read_u64(&mut r)?;
+        let tensor_count = read_u64(r)?;
+        let kv_count = read_u64(r)?;
 
         let mut metadata = HashMap::with_capacity(usize::try_from(kv_count).unwrap_or(0));
         for _ in 0..kv_count {
-            let key = read_string(&mut r)?;
-            let ty = read_u32(&mut r)?;
-            let value = read_value(&mut r, ty)?;
+            let key = read_string(r)?;
+            let ty = read_u32(r)?;
+            let value = read_value(r, ty)?;
             if metadata.insert(key, value).is_some() {
                 return Err(Error::Gguf("duplicate metadata key".into()));
             }
@@ -106,14 +112,14 @@ impl Gguf {
 
         let mut tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
         for _ in 0..tensor_count {
-            let name = read_string(&mut r)?;
-            let n_dims = read_u32(&mut r)?;
+            let name = read_string(r)?;
+            let n_dims = read_u32(r)?;
             let mut dims = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
-                dims.push(read_u64(&mut r)?);
+                dims.push(read_u64(r)?);
             }
-            let tensor_type = read_u32(&mut r)?;
-            let offset = read_u64(&mut r)?;
+            let tensor_type = read_u32(r)?;
+            let offset = read_u64(r)?;
             tensors.push(TensorInfo {
                 name,
                 dims,
@@ -215,6 +221,11 @@ impl Gguf {
     pub fn data_offset(&self) -> u64 {
         self.data_offset
     }
+}
+
+/// An I/O error on `path`, reported with the file's name.
+pub(crate) fn file_error(path: &Path, error: std::io::Error) -> Error {
+    Error::Gguf(format!("{}: {error}", path.display()))
 }
 
 fn read_u8(r: &mut impl Read) -> Result<u8> {

@@ -1,4 +1,3 @@
-use crate::error::{Error, Result};
 use std::collections::HashMap;
 
 /// The key of one full block of tokens: the hash of its tokens and of every token before
@@ -140,17 +139,15 @@ impl BlockPool {
         }
     }
 
-    /// The least recently released block, which stops holding a cached block. Fails when
+    /// The least recently released block, which stops holding a cached block; `None` when
     /// every block is in use.
-    pub(super) fn take(&mut self, what: &str) -> Result<usize> {
-        let Some(id) = self.free.pop_front(&mut self.blocks) else {
-            return Err(Error::Cache(format!("the {what} blocks are all in use")));
-        };
+    pub(super) fn take(&mut self) -> Option<usize> {
+        let id = self.free.pop_front(&mut self.blocks)?;
         if let Some(hash) = self.blocks[id].hash.take() {
             self.hashes.remove(&hash);
         }
         self.blocks[id].refs = 1;
-        Ok(id)
+        Some(id)
     }
 
     /// Returns a block to the free queue when nothing holds it any more.

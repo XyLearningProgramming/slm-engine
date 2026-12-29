@@ -4,6 +4,7 @@ use crate::engine::{KVBytes, KVCacheManager, StateBlocks, StatePage};
 use crate::engine::context::ForwardContext;
 use crate::engine::kv_connector::{ConnectorMeta, WorkerConnector};
 use crate::engine::sequence::Sequence;
+use crate::error::Error;
 use crate::error::Result;
 use crate::layers::sampler::sample;
 use crate::models::{Model, ModelInfo};
@@ -124,13 +125,21 @@ impl Batch {
                 sequence.set_block_size(cache.block_size());
             }
             sequence.state.resize(state_groups, StateBlocks::default());
-            batch
-                .zero
-                .extend(cache.allocate_states(&mut sequence.state)?);
-            batch
-                .zero
-                .extend(cache.ensure_writable(&mut sequence.state, step)?);
-            cache.allocate_slots(&mut sequence.blocks, start, count)?;
+            let short =
+                || Error::Engine("the pool ran short for a step the scheduler admitted".into());
+            batch.zero.extend(
+                cache
+                    .allocate_states(&mut sequence.state)
+                    .ok_or_else(short)?,
+            );
+            batch.zero.extend(
+                cache
+                    .ensure_writable(&mut sequence.state, step)
+                    .ok_or_else(short)?,
+            );
+            if !cache.allocate_slots(&mut sequence.blocks, start, count) {
+                return Err(short());
+            }
             let entry = BatchEntry {
                 index,
                 request_id: sequence.request_id,

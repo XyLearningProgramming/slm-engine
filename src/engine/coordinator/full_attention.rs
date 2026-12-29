@@ -22,26 +22,26 @@ impl FullAttentionManager {
     }
 
     /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`
-    /// tokens; fails when the pool has no block left.
+    /// tokens; `false` when the pool is short.
     pub(super) fn allocate_slots(
         &self,
         pool: &mut BlockPool,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
-    ) -> crate::error::Result<()> {
+    ) -> bool {
         let needed = (num_computed_tokens + num_new_tokens).div_ceil(self.block_size);
         let missing = needed.saturating_sub(table.len());
         if missing > pool.num_free() {
-            return Err(crate::error::Error::Cache(
-                "the key/value blocks are all in use".into(),
-            ));
+            return false;
         }
         for _ in 0..missing {
-            let id = pool.take("key/value")?;
+            let Some(id) = pool.take() else {
+                return false;
+            };
             table.push(id as u32);
         }
-        Ok(())
+        true
     }
 
     /// Whether the pool could hold `tokens` more tokens for a sequence that has read

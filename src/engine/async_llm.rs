@@ -152,7 +152,7 @@ impl AsyncLLM {
                 return Ok(output);
             }
             if self.core.is_none() {
-                return Err(Error::Cache(
+                return Err(Error::Engine(
                     "the engine core is no longer running for this request".into(),
                 ));
             }
@@ -223,7 +223,7 @@ impl AsyncLLM {
         Some(
             thread
                 .join()
-                .unwrap_or_else(|_| Err(Error::Cache("the engine core panicked".into()))),
+                .unwrap_or_else(|_| Err(Error::Engine("the engine core panicked".into()))),
         )
     }
 
@@ -267,7 +267,7 @@ impl Iterator for Generate<'_> {
             }
             if let Some(why) = &self.llm.dead {
                 self.finished = true;
-                return Some(Err(Error::Cache(why.clone())));
+                return Some(Err(Error::Engine(why.clone())));
             }
             match self.llm.wait_for_outputs() {
                 Err(e) => {
@@ -282,7 +282,7 @@ impl Iterator for Generate<'_> {
                         return Some(Ok(output));
                     }
                     self.finished = true;
-                    return Some(Err(Error::Cache(
+                    return Some(Err(Error::Engine(
                         "the engine core stopped before the request finished".into(),
                     )));
                 }

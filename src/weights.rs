@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+use crate::gguf::file_error;
 use memmap2::Mmap;
 use std::collections::HashMap;
 
@@ -127,9 +128,12 @@ pub struct Weights {
 
 impl Weights {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
-        let file = std::fs::File::open(gguf.path())?;
+        let path = gguf.path();
+        let file =
+            std::fs::File::open(path).map_err(|error| crate::gguf::file_error(path, error))?;
         // The file is never modified while it is mapped.
-        let data = Bytes(std::sync::Arc::new(unsafe { Mmap::map(&file)? }));
+        let map = unsafe { Mmap::map(&file) }.map_err(|error| file_error(path, error))?;
+        let data = Bytes(std::sync::Arc::new(map));
         let data_start = usize::try_from(gguf.data_offset())
             .map_err(|_| Error::Gguf("the data offset overflows usize".into()))?;
         if data_start > data.get().len() {

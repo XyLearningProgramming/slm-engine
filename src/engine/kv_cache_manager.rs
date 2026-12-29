@@ -86,13 +86,13 @@ impl KVCacheManager {
     }
 
     /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`
-    /// tokens. Fails when the pool has no block left.
+    /// tokens; `false` when the pool is short.
     pub fn allocate_slots(
         &mut self,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
-    ) -> Result<()> {
+    ) -> bool {
         self.coordinator
             .allocate_slots(table, num_computed_tokens, num_new_tokens)
     }
@@ -121,7 +121,7 @@ impl KVCacheManager {
 
     /// Hands out the two live state pages of every group; the returned pages are fresh and
     /// the runner zeroes them.
-    pub fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Result<Vec<StatePage>> {
+    pub fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
         self.coordinator.allocate_states(states)
     }
 
@@ -131,7 +131,7 @@ impl KVCacheManager {
         &mut self,
         states: &mut [StateBlocks],
         step: usize,
-    ) -> Result<Vec<StatePage>> {
+    ) -> Option<Vec<StatePage>> {
         self.coordinator.ensure_writable(states, step)
     }
 
@@ -235,9 +235,9 @@ mod tests {
     fn grows_a_table_with_the_sequence() {
         let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(8)).unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 3).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 3));
         assert_eq!(table, [0]);
-        manager.allocate_slots(&mut table, 3, 2).unwrap();
+        assert!(manager.allocate_slots(&mut table, 3, 2));
         assert_eq!(table, [0, 1]);
         let mut store = bytes.store();
         assert_eq!(store.layout().block_bytes(), 16);
@@ -252,29 +252,26 @@ mod tests {
     fn refuses_a_sequence_beyond_the_pool() {
         let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(2)).unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 8).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 8));
         assert_eq!(table.len(), 2);
-        let err = manager.allocate_slots(&mut table, 8, 1).err().unwrap();
-        assert_eq!(
-            err.to_string(),
-            "cache: the key/value blocks are all in use"
-        );
+        assert!(!manager.allocate_slots(&mut table, 8, 1));
+        assert_eq!(table.len(), 2);
     }
 
     #[test]
     fn hands_out_freed_blocks_in_the_order_they_were_released() {
         let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(3)).unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 12).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 12));
         assert_eq!(table, [0, 1, 2]);
         manager.free(&[1]);
         manager.free(&[0]);
         assert_eq!(manager.free_order(), vec![1, 0]);
         let mut again = BlockTable::new();
-        manager.allocate_slots(&mut again, 0, 4).unwrap();
+        assert!(manager.allocate_slots(&mut again, 0, 4));
         assert_eq!(again, [1]);
         let mut next = BlockTable::new();
-        manager.allocate_slots(&mut next, 0, 4).unwrap();
+        assert!(manager.allocate_slots(&mut next, 0, 4));
         assert_eq!(next, [0]);
         assert_eq!(manager.num_free_blocks(), 0);
         manager.free(&[2]);
@@ -334,7 +331,7 @@ mod tests {
         // second block is wherever the pool has a free block.
         let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &config(5)).unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 4).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 4));
         assert_eq!(table, [0]);
         let mut states = vec![StateBlocks::default()];
         manager.allocate_states(&mut states).unwrap();
@@ -353,18 +350,23 @@ mod tests {
             .allocate_states(&mut [StateBlocks::default()])
             .unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 4).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 4));
         assert_eq!(manager.num_free_blocks(), 0);
-        let err = manager.allocate_slots(&mut table, 8, 1).err().unwrap();
-        assert_eq!(
-            err.to_string(),
-            "cache: the key/value blocks are all in use"
+        assert!(!manager.allocate_slots(&mut table, 8, 1));
+        assert!(
+            manager
+                .allocate_states(&mut [StateBlocks::default()])
+                .is_none()
         );
-        let err = manager
-            .allocate_states(&mut [StateBlocks::default()])
-            .err()
-            .unwrap();
-        assert_eq!(err.to_string(), "cache: the state blocks are all in use");
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_finished_gives_its_blocks_back() {
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &config(3)).unwrap();
+        let mut states = vec![StateBlocks::default()];
+        assert!(manager.allocate_states(&mut states).is_none());
+        assert_eq!(states[0].pair(0), None);
+        assert_eq!(manager.num_free_blocks(), 3);
     }
 
     #[test]
@@ -382,7 +384,7 @@ mod tests {
         let keys = hashes(&blocks);
         let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &caching(3)).unwrap();
         let mut table = BlockTable::new();
-        manager.allocate_slots(&mut table, 0, 12).unwrap();
+        assert!(manager.allocate_slots(&mut table, 0, 12));
         manager.cache_blocks(&table, &keys, 3);
         manager.free(&table);
         assert_eq!(manager.num_free_blocks(), 3);
@@ -402,7 +404,7 @@ mod tests {
         // A new block takes the least recently released one and forgets its hash: the prefix
         // is then found only from its second block on, which is no longer a prefix hit.
         let mut fresh = BlockTable::new();
-        manager.allocate_slots(&mut fresh, 0, 4).unwrap();
+        assert!(manager.allocate_slots(&mut fresh, 0, 4));
         assert_eq!(fresh, [0]);
         assert_eq!(manager.num_cached(), (2, 0));
         assert!(manager.find_cache_hits(&keys).is_empty());

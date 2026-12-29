@@ -10,6 +10,7 @@ pub enum Error {
     Config(String),
     ModelConfig(String),
     Sampling(String),
+    Engine(String),
 }
 
 impl fmt::Display for Error {
@@ -23,6 +24,7 @@ impl fmt::Display for Error {
             Self::Config(e) => write!(f, "config: {e}"),
             Self::ModelConfig(e) => write!(f, "model config: {e}"),
             Self::Sampling(e) => write!(f, "sampling: {e}"),
+            Self::Engine(e) => write!(f, "engine: {e}"),
         }
     }
 }

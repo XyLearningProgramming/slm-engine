@@ -17,6 +17,10 @@ use super::{KVCacheManager, StatePage};
 /// vLLM v1's `max_concurrent_batches` defaults to two.
 const MAX_CONCURRENT_BATCHES: usize = 2;
 
+/// Why a step fails when no request fits the cache pool, even when it runs alone.
+const NO_REQUEST_FITS: &str =
+    "no request can be scheduled: one needs more cache blocks than the pool holds";
+
 /// A request as the engine core takes it: its tokens, not its text.
 pub struct EngineCoreRequest {
     pub request_id: u64,
@@ -116,7 +120,7 @@ impl Execute {
                 .as_ref()
                 .expect("the batch queue is open while the core lives")
                 .send(batch)
-                .map_err(|_| Error::Cache("the executor thread stopped".into())),
+                .map_err(|_| Error::Engine("the executor thread stopped".into())),
         }
     }
 
@@ -127,7 +131,7 @@ impl Execute {
                 .expect("a batch was submitted before it was taken")),
             Execute::Threaded { outputs, .. } => outputs
                 .recv()
-                .map_err(|_| Error::Cache("the executor thread stopped".into()))?,
+                .map_err(|_| Error::Engine("the executor thread stopped".into()))?,
         }
     }
 
@@ -409,10 +413,7 @@ impl EngineCore {
                 let output = self.execute.take()?;
                 return self.book(Vec::new(), output);
             }
-            return Err(Error::Cache(
-                "no request can be scheduled: one needs more cache blocks than the pool holds"
-                    .into(),
-            ));
+            return Err(Error::Engine(NO_REQUEST_FITS.into()));
         }
         self.submit_batch(&scheduled)?;
         let output = self.execute.take()?;
@@ -445,10 +446,7 @@ impl EngineCore {
                 if !self.has_requests() {
                     continue;
                 }
-                return Err(Error::Cache(
-                    "no request can be scheduled: one needs more cache blocks than the pool holds"
-                        .into(),
-                ));
+                return Err(Error::Engine(NO_REQUEST_FITS.into()));
             };
             let output = self.execute.take()?;
             debug_assert_eq!(output.id, id);
@@ -472,7 +470,7 @@ impl EngineCore {
             }
             outputs
                 .send(Ok(produced))
-                .map_err(|_| Error::Cache("the engine core's output queue closed".into()))?;
+                .map_err(|_| Error::Engine("the engine core's output queue closed".into()))?;
         }
     }
 
@@ -546,7 +544,7 @@ impl EngineCore {
 
     fn update_from_output(&mut self, output: ExecutorOutput) -> Result<EngineCoreOutputs> {
         let Some((_, entries)) = self.in_flight.pop_front() else {
-            return Err(Error::Cache(
+            return Err(Error::Engine(
                 "a batch came back that was not submitted".into(),
             ));
         };

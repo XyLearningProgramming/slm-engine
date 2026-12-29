@@ -1,6 +1,5 @@
 use super::super::block_pool::{BlockHash, BlockPool, StatePage};
 use super::super::kv_bytes::StateGroup;
-use crate::error::Result;
 use std::collections::{HashMap, VecDeque};
 
 /// A sequence's two live state pages of one group, once the sequence holds any. A sequence's
@@ -74,17 +73,35 @@ impl RecurrentStateManager {
 
     /// Takes a block for a state page; when no block is free, the oldest kept boundary gives
     /// up its pages first.
-    fn take(&mut self, pool: &mut BlockPool) -> Result<usize> {
+    fn take(&mut self, pool: &mut BlockPool) -> Option<usize> {
         loop {
-            match pool.take("state") {
-                Ok(id) => return Ok(id),
-                Err(error) => {
-                    if !self.evict_oldest(pool) {
-                        return Err(error);
-                    }
-                }
+            if let Some(id) = pool.take() {
+                return Some(id);
+            }
+            if !self.evict_oldest(pool) {
+                return None;
             }
         }
+    }
+
+    /// Fills `page` with a fresh page of group `group`; a page that cannot be finished gives
+    /// its blocks back.
+    fn take_page(
+        &mut self,
+        pool: &mut BlockPool,
+        groups: &[StateGroup],
+        group: usize,
+        page: &mut StatePage,
+    ) -> Option<()> {
+        for _ in 0..groups[group].blocks_per_page {
+            let Some(id) = self.take(pool) else {
+                Self::free_page(pool, page);
+                page.clear();
+                return None;
+            };
+            page.push(id as u32);
+        }
+        Some(())
     }
 
     /// Hands out the two live state pages of every group; the returned pages are fresh and
@@ -94,23 +111,28 @@ impl RecurrentStateManager {
         pool: &mut BlockPool,
         groups: &[StateGroup],
         states: &mut [StateBlocks],
-    ) -> Result<Vec<StatePage>> {
+    ) -> Option<Vec<StatePage>> {
         let mut fresh = Vec::new();
         for (group, state) in states.iter_mut().enumerate() {
             if state.live.is_some() {
                 continue;
             }
             let mut live = [StatePage::new(), StatePage::new()];
-            for page in &mut live {
-                for _ in 0..groups[group].blocks_per_page {
-                    page.push(self.take(pool)? as u32);
+            let full = [0, 1].iter().all(|&slot| {
+                self.take_page(pool, groups, group, &mut live[slot])
+                    .is_some()
+            });
+            if !full {
+                for page in &live {
+                    Self::free_page(pool, page);
                 }
-                fresh.push(page.clone());
+                return None;
             }
+            fresh.extend(live.iter().cloned());
             state.live = Some(live);
             state.pinned = [false; 2];
         }
-        Ok(fresh)
+        Some(fresh)
     }
 
     /// Swaps a kept state page for a fresh one before it would be written; the runner zeroes
@@ -121,7 +143,7 @@ impl RecurrentStateManager {
         groups: &[StateGroup],
         states: &mut [StateBlocks],
         step: usize,
-    ) -> Result<Vec<StatePage>> {
+    ) -> Option<Vec<StatePage>> {
         let mut fresh = Vec::new();
         for (group, state) in states.iter_mut().enumerate() {
             if !state.write_pinned(step) {
@@ -129,9 +151,7 @@ impl RecurrentStateManager {
             }
             let writing = 1 - step % 2;
             let mut page = StatePage::with_capacity(groups[group].blocks_per_page);
-            for _ in 0..groups[group].blocks_per_page {
-                page.push(self.take(pool)? as u32);
-            }
+            self.take_page(pool, groups, group, &mut page)?;
             let old = std::mem::replace(
                 &mut state.live.as_mut().expect("a sequence holds state pages")[writing],
                 page.clone(),
@@ -140,7 +160,7 @@ impl RecurrentStateManager {
             Self::free_page(pool, &old);
             fresh.push(page);
         }
-        Ok(fresh)
+        Some(fresh)
     }
 
     /// Releases the live state pages of every group.

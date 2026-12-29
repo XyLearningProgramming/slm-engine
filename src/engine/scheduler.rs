@@ -98,10 +98,7 @@ impl Scheduler {
                 count = count.min(boundary - start);
             }
             let sequence = &mut sequences[index];
-            if cache
-                .allocate_slots(&mut sequence.blocks, start, count)
-                .is_err()
-            {
+            if !cache.allocate_slots(&mut sequence.blocks, start, count) {
                 if !may_preempt {
                     break;
                 }
@@ -169,22 +166,21 @@ impl Scheduler {
             let state_groups = cache.state_groups();
             let sequence = &mut sequences[index];
             sequence.state.resize(state_groups, StateBlocks::default());
-            let fresh = cache.allocate_states(&mut sequence.state);
-            let holds_pages = fresh.is_ok();
-            output.fresh_pages.extend(fresh.unwrap_or_default());
-            let fits = cache.has_slots_for(
-                sequence.blocks.len(),
-                sequence.num_computed_tokens,
-                remaining,
-            ) && holds_pages;
-            let admitted = fits
-                && cache
-                    .allocate_slots(
-                        &mut sequence.blocks,
-                        sequence.num_computed_tokens,
-                        remaining,
-                    )
-                    .is_ok();
+            let pages = cache
+                .allocate_states(&mut sequence.state)
+                .map(|fresh| output.fresh_pages.extend(fresh))
+                .is_some();
+            let admitted = pages
+                && cache.has_slots_for(
+                    sequence.blocks.len(),
+                    sequence.num_computed_tokens,
+                    remaining,
+                )
+                && cache.allocate_slots(
+                    &mut sequence.blocks,
+                    sequence.num_computed_tokens,
+                    remaining,
+                );
             if !admitted {
                 cache.free_state(&mut sequence.state);
                 break;
@@ -222,15 +218,12 @@ fn admit_from_connector(
     sequence
         .state
         .resize(cache.state_groups(), StateBlocks::default());
-    let fresh = match cache.allocate_states(&mut sequence.state) {
-        Ok(fresh) => fresh,
-        Err(_) => {
-            cache.free_state(&mut sequence.state);
-            return Vec::new();
-        }
+    let Some(fresh) = cache.allocate_states(&mut sequence.state) else {
+        cache.free_state(&mut sequence.state);
+        return Vec::new();
     };
     let mut table: BlockTable = Vec::with_capacity(blocks);
-    if cache.allocate_slots(&mut table, 0, external).is_err() {
+    if !cache.allocate_slots(&mut table, 0, external) {
         cache.free_state(&mut sequence.state);
         cache.free(&table);
         return Vec::new();
