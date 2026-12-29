@@ -44,10 +44,11 @@ slm-engine/
 │   ├── models.rs              # Model trait and registry
 │   ├── models/
 │   │   └── qwen35.rs           # qwen3.rs next
-│   ├── kernels.rs              # safe API: cache format and key/value layout, CPU dispatch
+│   ├── kernels.rs              # module declarations and re-exports
 │   ├── kernels/
 │   │   ├── scalar.rs           # reference implementation
 │   │   ├── scalar/             # one file per kernel
+│   │   ├── cache.rs            # cache format and key/value block layout, shared by every backend
 │   │   └── avx2.rs             # 256-bit AVX2 + FMA
 │   ├── gguf.rs                 # GGUF metadata and tensor headers
 │   ├── hub.rs                  # Hugging Face cache and download
@@ -82,9 +83,9 @@ Layout rules:
 - `#![deny(unsafe_code)]` stays at the crate root; only the `weights` and `kernels` modules allow unsafe code, locally.
 - `models::Model` is a trait (`info`, `cache_specs`, `forward`) that a model file implements. `models::from_gguf(gguf, weights)` builds the model named by `general.architecture` and returns it as `Box<dyn Model>`, as vLLM's registry returns one model object. It builds that model's config from the file and hands the config and the weights to the model's constructor (`Qwen35::new(config, weights)`); the model itself never reads the file. A model is its config, its layers and a forward over one step; it holds no tokenizer and owns no cache. `Config` holds engine settings only; a model's own config comes from its GGUF file.
 - `Model::forward` runs one step: the tokens of several sequences, grouped by sequence in a `ForwardContext` (`tokens`, `positions`, per-sequence `queries`, `seq_lens`, `block_tables`, `state_blocks`, and `logits_indices`). Every projection takes a token count (`matmul(out, x, tokens, weight)`), so each weight row is read once per step; attention and the delta state move forward one sequence at a time. Logits are computed only for `logits_indices`. Each token's arithmetic is the same as in a one-token step, so a result does not depend on how tokens are grouped into steps.
-- The key/value cache is paged: blocks of `Config::block_tokens` tokens (16), one block table per sequence, and one block id standing for a block in every attention layer. The cache holds bytes in a cache format (`kernels::CacheFormat`, 16-bit only for now); the kernels pack and read it and nothing else knows the layout, as with `Quant` for weights. A model declares what its layers need through `CacheSpec`: `FullAttention` for paged key/value blocks and `State` for one fixed block per sequence, handed out zeroed. This follows vLLM v1, which groups layers by their `KVCacheSpec`.
+- The key/value cache is paged: blocks of `Config::block_tokens` tokens (16), one block table per sequence, and one block id standing for a block in every attention layer. The cache holds bytes in a cache format (`kernels::CacheFormat`, 16-bit only for now); the kernels pack and read it and nothing else knows the layout, as with `Quant` for weights. A model declares what its layers need through `CacheSpec`: `FullAttention` for paged key/value blocks and `RecurrentState` for one fixed block per sequence that holds the delta-net layers' state, handed out zeroed and never shared. This follows vLLM v1, which groups layers by their `KVCacheSpec`.
 - `kernels::attention` is one function for decoding and prompt reading. It takes a sequence's chunk of query tokens, its key/value blocks and its length; query token `i` of the chunk attends to positions `0..=seq_len - q_len + i`. A KV connector is not built; the prefix lookup and the per-layer block access each sit behind one method, so one can be added later.
-- `kernels/scalar/` holds one file per kernel (`matmul`, `attention`, `dequantize`, `norm`, `activation`), plus `formats.rs` for the weight formats two kernels read and `fixtures.rs` for test blocks they share.
+- `kernels/scalar/` holds one file per kernel (`matmul`, `attention`, `dequantize`, `norm`, `activation`), plus `formats.rs` for the weight formats two kernels read and `fixtures.rs` for test blocks they share. `kernels/cache.rs` holds the cache format and the key/value block layout that every backend shares. Module root files such as `kernels.rs` and `kernels/scalar.rs` hold only module declarations and re-exports.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `slm-cli`.
 
 ## Working process

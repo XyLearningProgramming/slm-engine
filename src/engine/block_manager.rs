@@ -13,8 +13,9 @@ pub enum CacheSpec {
         kv_heads: usize,
         head_dim: usize,
     },
-    /// One fixed-size block per sequence for the model's recurrent state; never shared.
-    State {
+    /// One fixed-size block per sequence for the recurrent state of the model's delta-net
+    ///    /// layers; never shared, since a state summarizes the whole sequence so far.
+    RecurrentState {
         layers: usize,
         bytes_per_sequence: usize,
     },
@@ -106,13 +107,13 @@ impl BlockManager {
                         free: (0..config.kv_blocks as u32).rev().collect(),
                     });
                 }
-                CacheSpec::State {
+                CacheSpec::RecurrentState {
                     layers,
                     bytes_per_sequence,
                 } => {
                     if state.is_some() {
                         return Err(Error::Cache(
-                            "the model asks for more than one state cache".into(),
+                            "the model asks for more than one recurrent state cache".into(),
                         ));
                     }
                     if bytes_per_sequence % size_of::<f32>() != 0 {
@@ -222,7 +223,7 @@ mod tests {
     }
 
     fn state() -> CacheSpec {
-        CacheSpec::State {
+        CacheSpec::RecurrentState {
             layers: 3,
             bytes_per_sequence: 12,
         }
@@ -290,7 +291,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             err.to_string(),
-            "cache: the model asks for more than one state cache"
+            "cache: the model asks for more than one recurrent state cache"
         );
     }
 }

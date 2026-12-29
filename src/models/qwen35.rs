@@ -301,7 +301,7 @@ impl Model for Qwen35<'_> {
             });
         }
         if self.n_delta > 0 {
-            specs.push(CacheSpec::State {
+            specs.push(CacheSpec::RecurrentState {
                 layers: self.n_delta,
                 bytes_per_sequence: 4 * DeltaNetState::floats(
                     self.config.delta_heads(),
