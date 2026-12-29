@@ -1,5 +1,5 @@
 use crate::engine::block_manager::{BlockHash, BlockTable, StateBlocks, hash_block_tokens};
-use crate::sampling::SamplingParams;
+use crate::sampling::{Rng, SamplingParams};
 
 /// Why a sequence stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,8 @@ pub struct Sequence {
     pub(super) checkpoint: Option<BlockHash>,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
+    /// This request's own generator, when its seed is set.
+    pub(super) rng: Option<Rng>,
 }
 
 impl Sequence {
@@ -55,6 +57,7 @@ impl Sequence {
             block_hashes: Vec::new(),
             checkpoint: None,
             num_cached_tokens: 0,
+            rng: params.seed.map(Rng::new),
         }
     }
 

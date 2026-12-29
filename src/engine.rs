@@ -10,7 +10,7 @@ pub use model_runner::ModelRunner;
 pub use scheduler::{Scheduler, SchedulerOutput};
 pub use sequence::{FinishReason, Sequence, SequenceStatus};
 
-use crate::config::{Config, SchedulerConfig};
+use crate::config::{Config, EngineConfig};
 use crate::error::Result;
 use crate::models::Model;
 use crate::sampling::{Rng, SamplingParams};
@@ -22,7 +22,6 @@ pub struct Engine<'a> {
     tokenizer: Tokenizer,
     runner: ModelRunner<'a>,
     scheduler: Scheduler,
-    config: SchedulerConfig,
     eos_token_id: u32,
     sequences: Vec<Sequence>,
     rng: Rng,
@@ -51,7 +50,6 @@ impl<'a> Engine<'a> {
             tokenizer,
             runner: ModelRunner::new(model, engine_config)?,
             scheduler: Scheduler::new(engine_config.scheduler),
-            config: engine_config.scheduler,
             eos_token_id,
             sequences: Vec::new(),
             rng: Rng::new(0),
@@ -59,8 +57,9 @@ impl<'a> Engine<'a> {
         })
     }
 
-    pub fn config(&self) -> &SchedulerConfig {
-        &self.config
+    /// The settings the engine runs with, after reconciling the client's with the model.
+    pub fn config(&self) -> &EngineConfig {
+        self.runner.config()
     }
 
     pub fn add_request(&mut self, prompt: &str, params: SamplingParams) -> Result<u64> {
@@ -75,11 +74,11 @@ impl<'a> Engine<'a> {
                 "the prompt encodes to no tokens".into(),
             ));
         }
-        if prompt.len() >= self.config.max_model_len as usize {
+        if prompt.len() >= self.runner.config().scheduler.max_model_len as usize {
             return Err(crate::error::Error::Config(format!(
                 "the prompt has {} tokens; max_model_len is {} and room for at least one generated token is needed",
                 prompt.len(),
-                self.config.max_model_len
+                self.runner.config().scheduler.max_model_len
             )));
         }
         let request_id = self.next_request_id;
@@ -112,20 +111,22 @@ impl<'a> Engine<'a> {
         let sampled = self
             .runner
             .forward(&mut self.sequences, &num_scheduled_tokens)?;
-        let max_model_len = self.config.max_model_len as usize;
+        let max_model_len = self.runner.config().scheduler.max_model_len as usize;
         let mut outputs = Vec::new();
         for (index, row) in sampled {
-            let params = self.sequences[index].params;
-            let token =
-                crate::layers::sampler::sample(self.runner.logits(row), &params, &mut self.rng)?;
             let sequence = &mut self.sequences[index];
-            let stopped = !params.ignore_eos && token == self.eos_token_id;
+            let token = crate::layers::sampler::sample(
+                self.runner.logits(row),
+                &sequence.params,
+                sequence.rng.as_mut().unwrap_or(&mut self.rng),
+            )?;
+            let stopped = !sequence.params.ignore_eos && token == self.eos_token_id;
             if !stopped {
                 sequence.push(token);
             }
             let reason = if stopped {
                 Some(FinishReason::Stop)
-            } else if sequence.output_token_ids().len() >= params.max_tokens as usize
+            } else if sequence.output_token_ids().len() >= sequence.params.max_tokens as usize
                 || sequence.tokens() >= max_model_len
             {
                 Some(FinishReason::Length)
@@ -148,7 +149,20 @@ impl<'a> Engine<'a> {
         Ok(outputs)
     }
 
-    /// Streams one request's outputs until it stops.
+    /// Runs the engine until one request stops and returns its final output. Other requests
+    /// in flight move forward in the same steps.
+    pub fn generate_all(&mut self, prompt: &str, params: SamplingParams) -> Result<RequestOutput> {
+        let request_id = self.add_request(prompt, params)?;
+        loop {
+            for output in self.step()? {
+                if output.request_id == request_id && output.finish_reason.is_some() {
+                    return Ok(output);
+                }
+            }
+        }
+    }
+
+    /// Streams one request's outputs, one per step, until it stops.
     pub fn generate(&mut self, prompt: &str, params: SamplingParams) -> Result<Generate<'_, 'a>> {
         let request_id = self.add_request(prompt, params)?;
         Ok(Generate {

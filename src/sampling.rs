@@ -6,6 +6,9 @@ pub struct SamplingParams {
     pub max_tokens: u32,
     /// Generates past the end-of-text token.
     pub ignore_eos: bool,
+    /// Makes this request's random draws repeat: the same seed, prompt and settings give the
+    /// same tokens. Default: none, drawing from the engine's generator.
+    pub seed: Option<u64>,
 }
 
 impl Default for SamplingParams {
@@ -14,6 +17,7 @@ impl Default for SamplingParams {
             temperature: 1.0,
             max_tokens: 16,
             ignore_eos: false,
+            seed: None,
         }
     }
 }
