@@ -1,6 +1,7 @@
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
-use slm_engine::models::qwen35::{self, Qwen35Config};
+use slm_engine::models::qwen35;
+use slm_engine::models::qwen35::Qwen35Config;
 
 #[test]
 fn reads_the_qwen35_model_config() {

@@ -1,7 +1,11 @@
-use crate::error::{Error, Result};
-use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use crate::error::Error;
+use crate::error::Result;
+use sha2::Digest;
+use sha2::Sha256;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub const HUGGING_FACE_ENDPOINT: &str = "https://huggingface.co";
@@ -242,7 +246,8 @@ fn write_ref(repo_dir: &Path, commit: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 

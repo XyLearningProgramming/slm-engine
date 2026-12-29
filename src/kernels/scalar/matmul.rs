@@ -1,5 +1,14 @@
-use super::formats::{Q4K, Q5K, Q6K, Q8_0, f16_at, q6_int, scale_min_k4};
-use crate::weights::{Quant, Tensor};
+use super::formats::Q4K;
+use super::formats::Q5K;
+use super::formats::Q6K;
+use super::formats::Q8_0;
+use super::formats::f16_at;
+use super::formats::q6_int;
+use super::formats::scale_min_k4;
+use crate::kernels::count;
+use crate::kernels::for_pieces;
+use crate::weights::Quant;
+use crate::weights::Tensor;
 use half::f16;
 
 const QK_K: usize = 256;
@@ -51,14 +60,14 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
-    let threads = crate::kernels::count();
+    let threads = count();
     if tokens == 0 || out_dim == 0 {
         return;
     }
     // Each piece computes whole output rows for every token into its own span of a row-major
     // buffer, which is then copied into the token-major output one token at a time.
     let mut rows_done = vec![0.0f32; out_dim * tokens];
-    crate::kernels::for_pieces(
+    for_pieces(
         threads,
         out_dim,
         tokens,
@@ -72,7 +81,7 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
             }
         },
     );
-    crate::kernels::for_pieces(threads, tokens, out_dim, out, |_, start, end, span| {
+    for_pieces(threads, tokens, out_dim, out, |_, start, end, span| {
         for (t, output) in (start..end).zip(span.chunks_mut(out_dim)) {
             for (o, value) in output.iter_mut().enumerate() {
                 *value = rows_done[o * tokens + t];
@@ -357,7 +366,10 @@ impl RowDot for Q6K {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::scalar::fixtures::{f16_bytes, q4_k_block, q5_k_block, q6_k_block};
+    use crate::kernels::scalar::fixtures::f16_bytes;
+    use crate::kernels::scalar::fixtures::q4_k_block;
+    use crate::kernels::scalar::fixtures::q5_k_block;
+    use crate::kernels::scalar::fixtures::q6_k_block;
 
     #[test]
     fn quantizes_activations_per_256_values() {

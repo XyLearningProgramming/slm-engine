@@ -1,16 +1,23 @@
 use crate::engine::CacheSpec;
-use crate::engine::{CacheStore, ForwardContext};
-use crate::error::{Error, Result};
+use crate::engine::CacheStore;
+use crate::engine::ForwardContext;
+use crate::error::Error;
+use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::kernels;
-use crate::layers::attention::{AttentionScratch, GatedAttention};
-use crate::layers::delta_net::{DeltaNetScratch, DeltaNetState, GatedDeltaNet};
+use crate::layers::attention::AttentionScratch;
+use crate::layers::attention::GatedAttention;
+use crate::layers::delta_net::DeltaNetScratch;
+use crate::layers::delta_net::DeltaNetState;
+use crate::layers::delta_net::GatedDeltaNet;
 use crate::layers::embed_head::EmbedHead;
 use crate::layers::layernorm::RmsNorm;
 use crate::layers::linear::Linear;
 use crate::layers::rotary_embedding::RotaryEmbedding;
-use crate::models::{Model, ModelInfo};
-use crate::weights::{Tensor, Weights};
+use crate::models::Model;
+use crate::models::ModelInfo;
+use crate::weights::Tensor;
+use crate::weights::Weights;
 
 pub const MODEL_QWEN3_5_0_8B: &str =
     "unsloth/Qwen3.5-0.8B-GGUF@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0:Qwen3.5-0.8B-Q4_K_M.gguf";

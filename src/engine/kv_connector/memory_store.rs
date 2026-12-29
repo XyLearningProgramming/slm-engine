@@ -1,12 +1,18 @@
-use super::{
-    BlockHash, BlockKind, BlockRef, ConnectorMeta, ConnectorPair, Matched, SchedulerConnector,
-    WorkerConnector,
-};
+use super::BlockHash;
+use super::BlockKind;
+use super::BlockRef;
+use super::ConnectorMeta;
+use super::ConnectorPair;
+use super::Matched;
+use super::SchedulerConnector;
+use super::WorkerConnector;
 use crate::config::EngineConfig;
 use crate::engine::kv_bytes::KVBytes;
+use crate::error::Error;
 use crate::error::Result;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// A connector that keeps blocks in this process's memory under their hashes: the simplest
 /// store, and the shape of one that keeps them on a local drive. A finished request's full
@@ -139,7 +145,7 @@ impl WorkerConnector for Worker {
         for load in &self.meta.loads {
             let block = store
                 .get(&(load.hash, load.kind))
-                .ok_or_else(|| crate::error::Error::Cache("the store lost a block".into()))?;
+                .ok_or_else(|| Error::Cache("the store lost a block".into()))?;
             bytes.write_block(load.block_id, block);
         }
         Ok(())

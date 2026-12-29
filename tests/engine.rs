@@ -1,13 +1,18 @@
 use slm_engine::config::Config;
-use slm_engine::engine::{AsyncLLM, FinishReason, RequestOutput};
+use slm_engine::engine::AsyncLLM;
+use slm_engine::engine::FinishReason;
+use slm_engine::engine::RequestOutput;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
-use slm_engine::models::{self, qwen35};
-use slm_engine::sampling::{RequestOutputKind, SamplingParams};
+use slm_engine::models;
+use slm_engine::models::qwen35;
+use slm_engine::sampling::RequestOutputKind;
+use slm_engine::sampling::SamplingParams;
 use slm_engine::tokenizer::Tokenizer;
 use slm_engine::weights::Weights;
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
 
 fn prompts() -> (String, String) {
     let fixture: serde_json::Value = serde_json::from_str(
@@ -261,8 +266,10 @@ fn two_requests_added_together_are_both_read_to_the_end() {
 
 #[test]
 fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run() {
-    use slm_engine::engine::{EngineCore, EngineCoreRequest};
-    use std::time::{Duration, Instant};
+    use slm_engine::engine::EngineCore;
+    use slm_engine::engine::EngineCoreRequest;
+    use std::time::Duration;
+    use std::time::Instant;
 
     let (first, second) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
@@ -483,7 +490,8 @@ fn the_memory_report_matches_the_resolved_settings() {
 
 #[test]
 fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
-    use slm_engine::engine::{EngineCore, EngineCoreRequest};
+    use slm_engine::engine::EngineCore;
+    use slm_engine::engine::EngineCoreRequest;
 
     let (first, second) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();

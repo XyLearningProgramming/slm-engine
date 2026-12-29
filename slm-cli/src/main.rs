@@ -1,4 +1,5 @@
-use clap::{Parser, Subcommand};
+use clap::Parser;
+use clap::Subcommand;
 use slm_engine::config::Config;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::error::Result;

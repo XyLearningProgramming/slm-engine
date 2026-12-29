@@ -1,7 +1,11 @@
-use crate::error::{Error, Result};
+use crate::error::Error;
+use crate::error::Result;
 use std::collections::HashMap;
-use std::io::{BufReader, Read, Seek};
-use std::path::{Path, PathBuf};
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Seek;
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -314,9 +318,11 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Seek, Write};
+    use std::io::Seek;
+    use std::io::Write;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 

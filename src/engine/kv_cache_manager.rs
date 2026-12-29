@@ -1,7 +1,10 @@
 use crate::config::CacheConfig;
 
-use super::block_pool::{BlockHash, BlockTable, StatePage};
-use super::coordinator::{CacheSpec, Coordinator};
+use super::block_pool::BlockHash;
+use super::block_pool::BlockTable;
+use super::block_pool::StatePage;
+use super::coordinator::CacheSpec;
+use super::coordinator::Coordinator;
 use super::kv_bytes::KVBytes;
 use super::model_runner::BatchEntry;
 use super::sequence::Sequence;

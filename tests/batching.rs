@@ -1,14 +1,19 @@
 mod common;
 
-use common::{Runner, prefill, sequence, step};
+use common::Runner;
+use common::prefill;
+use common::sequence;
+use common::step;
 use serde_json::Value;
 use slm_engine::config::Config;
 use slm_engine::engine::Sequence;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::layers::sampler;
-use slm_engine::models::{self, qwen35};
-use slm_engine::sampling::{Rng, SamplingParams};
+use slm_engine::models;
+use slm_engine::models::qwen35;
+use slm_engine::sampling::Rng;
+use slm_engine::sampling::SamplingParams;
 use slm_engine::weights::Weights;
 
 /// The token ids of the first two fixture prompts.

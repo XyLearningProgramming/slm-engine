@@ -1,8 +1,12 @@
 /// The connector that does nothing, for tests of the scheduler alone.
 static NOOP: std::sync::Mutex<slm_engine::engine::kv_connector::NoopConnector> =
     std::sync::Mutex::new(slm_engine::engine::kv_connector::NoopConnector);
-use slm_engine::config::{CacheConfig, SchedulerConfig};
-use slm_engine::engine::{KVCacheManager, Scheduler, Sequence, SequenceStatus};
+use slm_engine::config::CacheConfig;
+use slm_engine::config::SchedulerConfig;
+use slm_engine::engine::KVCacheManager;
+use slm_engine::engine::Scheduler;
+use slm_engine::engine::Sequence;
+use slm_engine::engine::SequenceStatus;
 use slm_engine::kernels::CacheFormat;
 use slm_engine::sampling::SamplingParams;
 

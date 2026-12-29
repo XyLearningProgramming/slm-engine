@@ -1,7 +1,12 @@
-use slm_engine::engine::{Batch, KVCacheManager, ModelRunner, Sequence};
-use slm_engine::sampling::{Rng, SamplingParams};
+use slm_engine::engine::Batch;
+use slm_engine::engine::KVCacheManager;
+use slm_engine::engine::ModelRunner;
+use slm_engine::engine::Sequence;
+use slm_engine::sampling::Rng;
+use slm_engine::sampling::SamplingParams;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// A greedy sequence for these prompt token ids.
 pub fn sequence(prompt: Vec<u32>) -> Sequence {

@@ -1,6 +1,8 @@
 use crate::engine::CacheSpec;
-use crate::error::{Error, Result};
+use crate::error::Error;
+use crate::error::Result;
 use crate::kernels::CacheFormat;
+use crate::kernels::default_count;
 use crate::models::Model;
 
 /// What the client sets. A field left as `None` is derived from the model and the machine's
@@ -170,9 +172,7 @@ impl Config {
         let available = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let num_threads = self
-            .num_threads
-            .unwrap_or_else(|| crate::kernels::default_count(available));
+        let num_threads = self.num_threads.unwrap_or_else(|| default_count(available));
         Ok(EngineConfig {
             num_threads,
             kv_connector: self.kv_connector.clone(),
@@ -263,7 +263,9 @@ fn cgroup_memory_limit() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{CacheSpec, CacheStore, ForwardContext};
+    use crate::engine::CacheSpec;
+    use crate::engine::CacheStore;
+    use crate::engine::ForwardContext;
     use crate::models::ModelInfo;
 
     fn info() -> ModelInfo {

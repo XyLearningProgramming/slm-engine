@@ -1,9 +1,16 @@
+use super::core::EngineCore;
+use super::core::EngineCoreClient;
 use super::core::EngineCoreOutputQueue;
-use super::core::{EngineCore, EngineCoreClient, EngineCoreRequest};
-use super::output_processor::{OutputProcessor, RequestOutput, RequestOutputCollector};
-use crate::config::{Config, EngineConfig};
-use crate::error::{Error, Result};
+use super::core::EngineCoreRequest;
+use super::output_processor::OutputProcessor;
+use super::output_processor::RequestOutput;
+use super::output_processor::RequestOutputCollector;
+use crate::config::Config;
+use crate::config::EngineConfig;
+use crate::error::Error;
+use crate::error::Result;
 use crate::models::Model;
+use crate::sampling::RequestOutputKind;
 use crate::sampling::SamplingParams;
 use crate::tokenizer::Tokenizer;
 use std::sync::mpsc::TryRecvError;
@@ -137,7 +144,7 @@ impl AsyncLLM {
     /// Adds a request and returns its only output: the one in which it stops.
     pub fn generate_all(&mut self, prompt: &str, params: SamplingParams) -> Result<RequestOutput> {
         let mut params = params;
-        params.output_kind = crate::sampling::RequestOutputKind::FinalOnly;
+        params.output_kind = RequestOutputKind::FinalOnly;
         let mut last = None;
         for output in self.generate(prompt, params)? {
             last = Some(output?);

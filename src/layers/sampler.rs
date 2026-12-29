@@ -1,5 +1,7 @@
-use crate::error::{Error, Result};
-use crate::sampling::{Rng, SamplingParams};
+use crate::error::Error;
+use crate::error::Result;
+use crate::sampling::Rng;
+use crate::sampling::SamplingParams;
 
 /// Picks the next token from one sequence's logits: the most likely token at temperature 0,
 /// otherwise a random token with probability after the softmax at that temperature.

@@ -1,17 +1,33 @@
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender};
-use std::thread::{JoinHandle, ThreadId};
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
+use std::thread::ThreadId;
 
 use crate::config::EngineConfig;
-use crate::error::{Error, Result};
+use crate::error::Error;
+use crate::error::Result;
+use crate::kernels::set_count;
 use crate::models::Model;
-use crate::sampling::{Rng, SamplingParams};
+use crate::sampling::Rng;
+use crate::sampling::SamplingParams;
 
-use super::kv_connector::{BlockKind, BlockRef, SchedulerConnector};
-use super::model_runner::{Batch, BatchEntry, ExecutorOutput, ModelRunner};
-use super::scheduler::{Scheduler, SchedulerOutput};
-use super::sequence::{FinishReason, Sequence, SequenceStatus, StopReason};
-use super::{KVCacheManager, StatePage};
+use super::KVCacheManager;
+use super::StatePage;
+use super::kv_connector::BlockKind;
+use super::kv_connector::BlockRef;
+use super::kv_connector::SchedulerConnector;
+use super::kv_connector::build;
+use super::model_runner::Batch;
+use super::model_runner::BatchEntry;
+use super::model_runner::ExecutorOutput;
+use super::model_runner::ModelRunner;
+use super::scheduler::Scheduler;
+use super::scheduler::SchedulerOutput;
+use super::sequence::FinishReason;
+use super::sequence::Sequence;
+use super::sequence::SequenceStatus;
+use super::sequence::StopReason;
 
 /// Steps that may be prepared at once: one running on the model and one waiting for it, as
 /// vLLM v1's `max_concurrent_batches` defaults to two.
@@ -188,9 +204,9 @@ impl Drop for EngineCore {
 impl EngineCore {
     /// Builds the core in process: `step` runs each batch on the calling thread.
     pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
-        crate::kernels::set_count(config.num_threads);
+        set_count(config.num_threads);
         let scheduler = Scheduler::new(config.scheduler);
-        let (scheduler_side, worker) = crate::engine::kv_connector::build(&config)?;
+        let (scheduler_side, worker) = build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
         let mut connector = scheduler_side;
@@ -227,9 +243,9 @@ impl EngineCore {
         EngineCoreOutputQueue,
         JoinHandle<Result<()>>,
     )> {
-        crate::kernels::set_count(config.num_threads);
+        set_count(config.num_threads);
         let scheduler = Scheduler::new(config.scheduler);
-        let (scheduler_side, worker) = crate::engine::kv_connector::build(&config)?;
+        let (scheduler_side, worker) = build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
         let (output, outputs) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;

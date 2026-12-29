@@ -1,6 +1,9 @@
-use super::super::block_pool::{BlockHash, BlockPool, StatePage};
+use super::super::block_pool::BlockHash;
+use super::super::block_pool::BlockPool;
+use super::super::block_pool::StatePage;
 use super::super::kv_bytes::StateGroup;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::collections::VecDeque;
 
 /// A sequence's two live state pages of one group, once the sequence holds any. A sequence's
 /// steps alternate between the two: step `s` reads the page in slot `s % 2` and writes the

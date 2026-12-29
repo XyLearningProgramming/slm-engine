@@ -1,4 +1,5 @@
-use crate::error::{Error, Result};
+use crate::error::Error;
+use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gguf::file_error;
 use memmap2::Mmap;
@@ -129,8 +130,7 @@ pub struct Weights {
 impl Weights {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let path = gguf.path();
-        let file =
-            std::fs::File::open(path).map_err(|error| crate::gguf::file_error(path, error))?;
+        let file = std::fs::File::open(path).map_err(|error| file_error(path, error))?;
         // The file is never modified while it is mapped.
         let map = unsafe { Mmap::map(&file) }.map_err(|error| file_error(path, error))?;
         let data = Bytes(std::sync::Arc::new(map));

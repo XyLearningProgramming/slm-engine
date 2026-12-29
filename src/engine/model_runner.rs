@@ -1,15 +1,22 @@
 use crate::config::EngineConfig;
-use crate::engine::{KVBytes, KVCacheManager, StateBlocks, StatePage};
+use crate::engine::KVBytes;
+use crate::engine::KVCacheManager;
+use crate::engine::StateBlocks;
+use crate::engine::StatePage;
 
 use crate::engine::context::ForwardContext;
-use crate::engine::kv_connector::{ConnectorMeta, WorkerConnector};
+use crate::engine::kv_connector::ConnectorMeta;
+use crate::engine::kv_connector::WorkerConnector;
 use crate::engine::sequence::Sequence;
 use crate::error::Error;
 use crate::error::Result;
 use crate::layers::sampler::sample;
-use crate::models::{Model, ModelInfo};
-use crate::sampling::{Rng, SamplingParams};
-use std::collections::{HashMap, HashSet};
+use crate::models::Model;
+use crate::models::ModelInfo;
+use crate::sampling::Rng;
+use crate::sampling::SamplingParams;
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// The token a step reads before the step before it has sampled it, as vLLM v1's placeholder
 /// token: the model runner fills it from that step's sample.

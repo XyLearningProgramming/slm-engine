@@ -1,4 +1,6 @@
-use super::super::block_pool::{BlockHash, BlockPool, BlockTable};
+use super::super::block_pool::BlockHash;
+use super::super::block_pool::BlockPool;
+use super::super::block_pool::BlockTable;
 
 /// The policy of the attention layers' cache, as vLLM v1's `FullAttentionManager`: a
 /// sequence holds one block per `block_size` tokens of key/value rows until it is released,

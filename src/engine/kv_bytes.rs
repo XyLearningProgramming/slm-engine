@@ -1,5 +1,7 @@
-use crate::error::{Error, Result};
-use crate::kernels::{KvLayout, as_f32};
+use crate::error::Error;
+use crate::error::Result;
+use crate::kernels::KvLayout;
+use crate::kernels::as_f32;
 use std::mem::size_of;
 
 /// One recurrent state group. A pool block has two halves, one holding every block's key

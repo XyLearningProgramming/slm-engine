@@ -1,9 +1,12 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
 
-use crate::engine::sequence::{FinishReason, StopReason};
+use crate::engine::sequence::FinishReason;
+use crate::engine::sequence::StopReason;
 use crate::error::Result;
-use crate::sampling::{RequestOutputKind, SamplingParams};
+use crate::sampling::RequestOutputKind;
+use crate::sampling::SamplingParams;
 use crate::tokenizer::Tokenizer;
 
 use super::core::EngineCoreOutputs;

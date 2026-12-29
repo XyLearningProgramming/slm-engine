@@ -1,4 +1,10 @@
-use super::formats::{Q4K, Q5K, Q6K, Q8_0, f16_at, q6_int, scale_min_k4};
+use super::formats::Q4K;
+use super::formats::Q5K;
+use super::formats::Q6K;
+use super::formats::Q8_0;
+use super::formats::f16_at;
+use super::formats::q6_int;
+use super::formats::scale_min_k4;
 use crate::weights::Quant;
 
 pub fn dequantize(bytes: &[u8], format: Quant, out: &mut [f32]) {
@@ -126,7 +132,10 @@ impl Dequantize for Q6K {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::scalar::fixtures::{f16_bytes, q4_k_block, q5_k_block, q6_k_block};
+    use crate::kernels::scalar::fixtures::f16_bytes;
+    use crate::kernels::scalar::fixtures::q4_k_block;
+    use crate::kernels::scalar::fixtures::q5_k_block;
+    use crate::kernels::scalar::fixtures::q6_k_block;
 
     #[test]
     fn dequantizes_q8_0() {

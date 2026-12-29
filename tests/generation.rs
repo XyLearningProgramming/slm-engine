@@ -1,13 +1,17 @@
+mod common;
+
 use serde_json::Value;
 use slm_engine::config::Config;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
-use slm_engine::models::{self, qwen35};
+use slm_engine::models;
+use slm_engine::models::qwen35;
 use slm_engine::weights::Weights;
 
-mod common;
-
-use common::{Runner, prefill, sequence, step as run_step};
+use common::Runner;
+use common::prefill;
+use common::sequence;
+use common::step as run_step;
 
 const CLEAR_GAP: f64 = 0.3;
 const MEDIAN_DRIFT: f64 = 0.05;

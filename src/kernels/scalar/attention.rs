@@ -1,4 +1,9 @@
-use crate::kernels::{CacheFormat, KvLayout, KvView, sigmoid};
+use crate::kernels::CacheFormat;
+use crate::kernels::KvLayout;
+use crate::kernels::KvView;
+use crate::kernels::count;
+use crate::kernels::for_pieces;
+use crate::kernels::sigmoid;
 use half::f16;
 
 /// One storage format of the key/value cache: how a token's keys and values are packed, and
@@ -149,33 +154,27 @@ pub fn attention(
     // One head of one query token is a piece: each piece writes its own span of the output and
     // works in its own buffer.
     let blocks = q_len * n_heads;
-    crate::kernels::for_pieces(
-        crate::kernels::count(),
-        blocks,
-        hd,
-        out,
-        |_, start, end, span| {
-            let mut work = vec![0.0f32; 2 * hd];
-            for block in start..end {
-                let (i, h) = (block / n_heads, block % n_heads);
-                let end = seq_len - q_len + i;
-                let row = block * hd;
-                let output = &mut span[(block - start) * hd..][..hd];
-                match cache.layout.format {
-                    CacheFormat::F16 => F16::attend(
-                        output,
-                        &q[row * 2..row * 2 + 2 * hd],
-                        cache,
-                        h / group,
-                        block_table,
-                        end,
-                        scale,
-                        &mut work,
-                    ),
-                }
+    for_pieces(count(), blocks, hd, out, |_, start, end, span| {
+        let mut work = vec![0.0f32; 2 * hd];
+        for block in start..end {
+            let (i, h) = (block / n_heads, block % n_heads);
+            let end = seq_len - q_len + i;
+            let row = block * hd;
+            let output = &mut span[(block - start) * hd..][..hd];
+            match cache.layout.format {
+                CacheFormat::F16 => F16::attend(
+                    output,
+                    &q[row * 2..row * 2 + 2 * hd],
+                    cache,
+                    h / group,
+                    block_table,
+                    end,
+                    scale,
+                    &mut work,
+                ),
             }
-        },
-    );
+        }
+    });
 }
 
 #[cfg(test)]

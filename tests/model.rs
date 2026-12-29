@@ -1,7 +1,8 @@
 use slm_engine::error::Error;
 use slm_engine::gguf::Gguf;
 use slm_engine::models;
-use std::io::{Seek, Write};
+use std::io::Seek;
+use std::io::Write;
 
 #[test]
 fn load_rejects_an_unknown_architecture() {

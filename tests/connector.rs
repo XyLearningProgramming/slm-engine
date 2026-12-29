@@ -3,11 +3,15 @@
 //! back can be told from one the model never ran. The engine core runs in process.
 
 use slm_engine::config::Config;
+use slm_engine::engine::CacheSpec;
+use slm_engine::engine::CacheStore;
+use slm_engine::engine::EngineCore;
+use slm_engine::engine::EngineCoreRequest;
+use slm_engine::engine::ForwardContext;
+use slm_engine::engine::KVCacheManager;
 use slm_engine::engine::kv_connector;
-use slm_engine::engine::{
-    CacheSpec, CacheStore, EngineCore, EngineCoreRequest, ForwardContext, KVCacheManager,
-};
-use slm_engine::models::{Model, ModelInfo};
+use slm_engine::models::Model;
+use slm_engine::models::ModelInfo;
 use slm_engine::sampling::SamplingParams;
 
 /// Two attention layers of one key/value head of size 256 (a 1,024-byte page per layer, so a

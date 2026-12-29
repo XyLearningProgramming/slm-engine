@@ -1,18 +1,25 @@
 use crate::config::CacheConfig;
 use crate::engine::model_runner::BatchEntry;
 use crate::engine::sequence::Sequence;
-use crate::error::{Error, Result};
+use crate::error::Error;
+use crate::error::Result;
 use crate::kernels::KvLayout;
 use std::mem::size_of;
 
-use super::block_pool::{BlockHash, BlockPool, BlockTable, StatePage};
-use super::kv_bytes::{KVBytes, StateGroup, state_group};
+use super::block_pool::BlockHash;
+use super::block_pool::BlockPool;
+use super::block_pool::BlockTable;
+use super::block_pool::StatePage;
+use super::kv_bytes::KVBytes;
+use super::kv_bytes::StateGroup;
+use super::kv_bytes::state_group;
 
 mod full_attention;
 pub(super) mod recurrent_state;
 
 use full_attention::FullAttentionManager;
-use recurrent_state::{RecurrentStateManager, StateBlocks};
+use recurrent_state::RecurrentStateManager;
+use recurrent_state::StateBlocks;
 
 /// What one group of a model's layers keeps in the cache, and how a sequence uses it. Every
 /// group's blocks come from the one cache pool, and a pool block is one key/value page wide, so

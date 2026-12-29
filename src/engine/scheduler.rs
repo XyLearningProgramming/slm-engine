@@ -1,12 +1,19 @@
 use crate::config::SchedulerConfig;
-use crate::engine::kv_connector::{BlockKind, BlockRef, Matched, SchedulerConnector};
-use crate::engine::{BlockTable, KVCacheManager, StateBlocks, StatePage};
+use crate::engine::BlockTable;
+use crate::engine::KVCacheManager;
+use crate::engine::StateBlocks;
+use crate::engine::StatePage;
+use crate::engine::kv_connector::BlockKind;
+use crate::engine::kv_connector::BlockRef;
+use crate::engine::kv_connector::Matched;
+use crate::engine::kv_connector::SchedulerConnector;
+use crate::engine::sequence::Sequence;
+use crate::engine::sequence::SequenceStatus;
+use crate::error::Result;
+use std::collections::VecDeque;
 
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
 const MAX_STEPS_IN_FLIGHT: usize = 2;
-use crate::engine::sequence::{Sequence, SequenceStatus};
-use crate::error::Result;
-use std::collections::VecDeque;
 
 /// What one step reads: for each scheduled sequence, its index among the engine's sequences
 /// and how many tokens it reads.
