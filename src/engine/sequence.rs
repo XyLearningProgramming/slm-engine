@@ -28,11 +28,26 @@ pub enum SequenceStatus {
     Finished(FinishReason),
 }
 
+impl SequenceStatus {
+    pub fn finished(&self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+}
+
 /// One request's tokens, its place in the caches, and how far the model has read.
 pub struct Sequence {
     pub request_id: u64,
     pub params: SamplingParams,
     pub num_computed_tokens: usize,
+    /// Steps of the sequence that are prepared but not yet finished, as a step scheduled
+    /// ahead of the one before it is; their blocks stay allocated until the last returns.
+    pub(super) in_flight: usize,
+    /// Tokens those steps read beyond the ones computed, which is where the next step starts.
+    pub(super) tokens_ahead: usize,
+    /// Steps in flight that sample a token, which count toward the request's length.
+    pub(super) sampling_in_flight: usize,
+    /// How many steps the sequence has run and prepared, which picks its state pages.
+    pub(super) steps: usize,
     pub status: SequenceStatus,
     prompt: Vec<u32>,
     output: Vec<u32>,
@@ -47,16 +62,20 @@ pub struct Sequence {
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
     /// This request's own generator, when its seed is set.
-    pub(super) rng: Option<Rng>,
+    /// The request's generator: seeded by the request, or drawn from the engine's.
+    pub(super) rng: Rng,
 }
 
 impl Sequence {
-    pub fn new(request_id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
-        let rng = params.seed.map(Rng::new);
+    pub fn new(request_id: u64, prompt: Vec<u32>, params: SamplingParams, rng: Rng) -> Self {
         Self {
             request_id,
             params,
             num_computed_tokens: 0,
+            in_flight: 0,
+            tokens_ahead: 0,
+            sampling_in_flight: 0,
+            steps: 0,
             status: SequenceStatus::Waiting,
             prompt,
             output: Vec::new(),
@@ -81,6 +100,10 @@ impl Sequence {
     /// Whether the sequence stopped, by its end-of-text token or its length.
     pub fn is_finished(&self) -> bool {
         matches!(self.status, SequenceStatus::Finished(_))
+    }
+
+    pub fn output_len(&self) -> usize {
+        self.output.len()
     }
 
     pub fn num_prompt_tokens(&self) -> usize {
@@ -137,7 +160,7 @@ mod tests {
 
     #[test]
     fn reads_prompt_and_output_tokens_in_order() {
-        let mut sequence = Sequence::new(7, vec![10, 11], SamplingParams::default());
+        let mut sequence = Sequence::new(7, vec![10, 11], SamplingParams::default(), Rng::new(0));
         sequence.push(12);
         assert_eq!(sequence.tokens(), 3);
         assert_eq!((sequence.token(0), sequence.token(2)), (10, 12));

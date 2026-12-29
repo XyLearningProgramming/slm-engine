@@ -449,3 +449,103 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     // The stop token is part of the output.
     assert_eq!(tokens(&stopped), &tokens(&full)[..4]);
 }
+
+#[test]
+fn the_memory_report_matches_the_resolved_settings() {
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let info = model.info();
+    let engine = AsyncLLM::new(
+        model,
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    let config = engine.config();
+    let memory = engine.memory();
+    assert_eq!(memory.model_bytes, info.model_bytes);
+    assert_eq!(
+        memory.cache_bytes,
+        (config.cache.num_blocks * config.cache.bytes_per_block) as u64
+    );
+    assert_eq!(
+        memory.step_bytes,
+        (config.scheduler.max_num_batched_tokens * info.step_bytes_per_token
+            + config.scheduler.max_num_seqs * info.vocab_size as usize * 4) as u64
+    );
+    assert!(memory.total_bytes() >= memory.model_bytes);
+}
+
+#[test]
+fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
+    use slm_engine::engine::{EngineCore, EngineCoreRequest};
+
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let first_ids = tokenizer.encode(&first).unwrap();
+    let second_ids = tokenizer.encode(&second).unwrap();
+
+    // In process: each batch runs on the calling thread as it is scheduled, one step behind.
+    let mut in_process = Vec::new();
+    for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {
+        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
+        let mut core = EngineCore::new(model, engine_config).unwrap();
+        core.add_request(EngineCoreRequest {
+            request_id: id,
+            prompt_token_ids: prompt.clone(),
+            params: greedy(5),
+        })
+        .unwrap();
+        let mut tokens = Vec::new();
+        for _ in 0..40 {
+            let outputs = core.step().unwrap();
+            for output in outputs.outputs {
+                let finished = output.finished();
+                tokens.extend(output.new_token_ids);
+                if finished {
+                    in_process.push(tokens.clone());
+                }
+            }
+        }
+    }
+
+    // On its own thread: the next step is prepared while the model runs the one before,
+    // with a placeholder token the model runner fills from that step's sample.
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
+    let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
+    for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {
+        client.add_request(EngineCoreRequest {
+            request_id: id,
+            prompt_token_ids: prompt.clone(),
+            params: greedy(5),
+        });
+    }
+    let mut ahead: Vec<(u64, Vec<u32>)> = Vec::new();
+    let mut tokens: HashMap<u64, Vec<u32>> = HashMap::new();
+    while ahead.len() < 2 {
+        for output in outputs.recv().unwrap().unwrap().outputs {
+            let finished = output.finished();
+            let ids = output.new_token_ids;
+            let produced = tokens.entry(output.request_id).or_default();
+            if !ids.is_empty() {
+                produced.extend(ids);
+            }
+            if finished {
+                ahead.push((output.request_id, produced.clone()));
+            }
+        }
+    }
+    drop(client);
+    assert!(thread.join().unwrap().is_ok());
+
+    ahead.sort();
+    assert_eq!(
+        ahead,
+        [(0, in_process[0].clone()), (1, in_process[1].clone())]
+    );
+}

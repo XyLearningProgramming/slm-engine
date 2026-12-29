@@ -16,6 +16,7 @@ pub struct AsyncLLM {
     outputs: EngineCoreOutputQueue,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
     config: EngineConfig,
+    memory: MemoryUsage,
     dead: Option<String>,
     tokenizer: Tokenizer,
     output_processor: OutputProcessor,
@@ -26,17 +27,32 @@ impl AsyncLLM {
     /// Loads the model into an engine core on its own thread.
     pub fn new(model: Box<dyn Model>, tokenizer: Tokenizer, config: &Config) -> Result<Self> {
         let engine_config = config.resolve(model.as_ref())?;
+        let memory = MemoryUsage {
+            model_bytes: model.info().model_bytes,
+            cache_bytes: (engine_config.cache.num_blocks * engine_config.cache.bytes_per_block)
+                as u64,
+            step_bytes: (engine_config.scheduler.max_num_batched_tokens
+                * model.info().step_bytes_per_token
+                + engine_config.scheduler.max_num_seqs * model.info().vocab_size as usize * 4)
+                as u64,
+        };
         let (core, outputs, thread) = EngineCore::start(model, engine_config)?;
         Ok(Self {
             core: Some(core),
             outputs,
             thread: Some(thread),
             config: engine_config,
+            memory,
             dead: None,
             tokenizer,
             output_processor: OutputProcessor::default(),
             next_request_id: 0,
         })
+    }
+
+    /// What the engine holds in memory, in bytes.
+    pub fn memory(&self) -> MemoryUsage {
+        self.memory
     }
 
     /// The settings the engine runs with, after reconciling the client's with the model.
@@ -272,5 +288,22 @@ impl Iterator for Generate<'_> {
                 }
             }
         }
+    }
+}
+
+/// What the engine holds in memory while it runs, in bytes: the model's weights in one
+/// read-only memory map, the cache pool of blocks that every sequence's keys, values and
+/// state share, and the step buffers that one step of the token budget fills. A host checks
+/// the total against the memory its process may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub model_bytes: u64,
+    pub cache_bytes: u64,
+    pub step_bytes: u64,
+}
+
+impl MemoryUsage {
+    pub fn total_bytes(&self) -> u64 {
+        self.model_bytes + self.cache_bytes + self.step_bytes
     }
 }

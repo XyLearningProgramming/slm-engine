@@ -45,11 +45,18 @@ impl Default for SamplingParams {
 }
 
 /// A small deterministic random generator; the same seed gives the same output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed)
+    }
+
+    /// The next raw state, which seeds another generator.
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0
     }
 
     /// A uniform number from 0 to 1.

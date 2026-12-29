@@ -1,6 +1,5 @@
 use serde_json::Value;
 use slm_engine::config::Config;
-use slm_engine::engine::ModelRunner;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::models::{self, qwen35};
@@ -8,7 +7,7 @@ use slm_engine::weights::Weights;
 
 mod common;
 
-use common::{prefill, sequence, step as run_step};
+use common::{Runner, prefill, sequence, step as run_step};
 
 const CLEAR_GAP: f64 = 0.3;
 const MEDIAN_DRIFT: f64 = 0.05;
@@ -42,7 +41,7 @@ fn matches_llama_cpp_token_by_token() {
     .resolve(model.as_ref())
     .unwrap();
     drop(gguf);
-    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config).unwrap();
 
     let mut drifts = Vec::new();
     let mut disagreements = Vec::new();

@@ -45,6 +45,7 @@ fn sequence(id: u64, prompt_tokens: usize) -> Sequence {
             temperature: 0.0,
             ..SamplingParams::default()
         },
+        slm_engine::sampling::Rng::new(0),
     )
 }
 
@@ -67,18 +68,26 @@ fn running_sequences_come_first_within_the_budget() {
     scheduler.add(0);
     scheduler.add(1);
     // The first prompt is read in chunks of the budget; the second waits for the budget.
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 4)]);
     assert_eq!(sequences[1].status, SequenceStatus::Waiting);
     advance(&mut sequences, &output);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 2), (1, 2)]);
     assert_eq!(sequences[1].status, SequenceStatus::Running);
     advance(&mut sequences, &output);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
-    assert_eq!(scheduled(&output), [(1, 1)]);
+    // The first sequence has sampled a token since, which this step reads.
+    sequences[0].push(9);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 1), (1, 1)]);
     advance(&mut sequences, &output);
-    assert_eq!(sequences[0].num_computed_tokens, 6);
+    assert_eq!(sequences[0].num_computed_tokens, 7);
     assert_eq!(sequences[1].num_computed_tokens, 3);
 }
 
@@ -86,22 +95,28 @@ fn running_sequences_come_first_within_the_budget() {
 fn a_long_prompt_is_capped_only_while_another_sequence_runs() {
     let mut sequences = [sequence(0, 3), sequence(1, 20)];
     let mut scheduler = new_scheduler(64, 4);
-    let mut cache = new_cache(6);
+    let mut cache = new_cache(7);
     scheduler.add(0);
     // Alone, the first prompt is read whole.
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 3)]);
     advance(&mut sequences, &output);
     sequences[0].push(9);
     // While the first sequence decodes, the long prompt is read eight tokens at a time.
     scheduler.add(1);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 1), (1, 8)]);
     advance(&mut sequences, &output);
-    // The first sequence has no new token to read, but still runs, so the long prompt
-    // stays capped.
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
-    assert_eq!(scheduled(&output), [(1, 8)]);
+    // The first sequence reads the token it sampled, and the long prompt stays capped.
+    sequences[0].push(9);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 1), (1, 8)]);
     advance(&mut sequences, &output);
     assert_eq!(sequences[1].num_computed_tokens, 16);
 }
@@ -113,15 +128,21 @@ fn a_waiting_sequence_waits_for_the_running_limit_and_for_blocks() {
     let mut cache = new_cache(4);
     scheduler.add(0);
     scheduler.add(1);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 4)]);
     advance(&mut sequences, &output);
     sequences[0].push(9);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 1)]);
     assert_eq!(sequences[1].status, SequenceStatus::Waiting);
     scheduler.remove(0);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(1, 4)]);
 
     // Two blocks hold 24 tokens; a 25-token prompt does not fit and is not admitted.
@@ -131,7 +152,7 @@ fn a_waiting_sequence_waits_for_the_running_limit_and_for_blocks() {
     scheduler.add(0);
     assert!(
         scheduler
-            .schedule(&mut sequences, &mut cache)
+            .schedule(&mut sequences, &mut cache, true)
             .unwrap()
             .num_scheduled_tokens
             .is_empty()
@@ -149,15 +170,16 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
     scheduler.add(1);
     // Both prompts fit: the first is read whole, the second eight tokens at a time because it
     // shares the step.
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(0, 12), (1, 8)]);
     advance(&mut sequences, &output);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
-    assert_eq!(scheduled(&output), [(1, 4)]);
-    advance(&mut sequences, &output);
-    // The first sequence's next token needs a third block; the second gives up its block.
+    // The first sequence's next token needs a fourth block; the second gives up its blocks.
     sequences[0].push(9);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(output.num_scheduled_tokens, [(0, 1)]);
     assert_eq!(output.preempted, [1]);
     assert_eq!(sequences[1].status, SequenceStatus::Preempted);
@@ -168,7 +190,9 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
     // sequence's block is released, as the engine does when a request finishes.
     scheduler.remove(0);
     cache.free_sequence(&mut sequences[0]);
-    let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true)
+        .unwrap();
     assert_eq!(scheduled(&output), [(1, 12)]);
     advance(&mut sequences, &output);
     assert_eq!(sequences[1].num_computed_tokens, 12);
@@ -183,7 +207,9 @@ fn a_prompt_is_read_up_to_its_next_block_boundary_when_caching() {
     scheduler.add(0);
     // Four tokens a block: every step reads one block, so the state at each boundary is kept.
     for _ in 0..5 {
-        let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+        let output = scheduler
+            .schedule(&mut sequences, &mut cache, true)
+            .unwrap();
         assert_eq!(scheduled(&output), [(0, 4)]);
         advance(&mut sequences, &output);
     }

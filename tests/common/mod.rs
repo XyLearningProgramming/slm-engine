@@ -1,5 +1,7 @@
-use slm_engine::engine::{ModelRunner, Sequence};
-use slm_engine::sampling::SamplingParams;
+use slm_engine::engine::{Batch, KVCacheManager, ModelRunner, Sequence};
+use slm_engine::sampling::{Rng, SamplingParams};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A greedy sequence for these prompt token ids.
 pub fn sequence(prompt: Vec<u32>) -> Sequence {
@@ -8,23 +10,84 @@ pub fn sequence(prompt: Vec<u32>) -> Sequence {
         prompt,
         SamplingParams {
             temperature: 0.0,
+            // The caller feeds the tokens, so the step is never cut short by the length.
+            max_tokens: u32::MAX,
             ..SamplingParams::default()
         },
+        Rng::new(0),
     )
 }
 
-/// Runs one step of the runner directly, without the scheduler.
+/// The model runner in process with the cache manager beside it, as the engine core has them
+/// on one thread: `step` prepares a batch, runs it and books it, without a scheduler.
+pub struct Runner {
+    pub cache: KVCacheManager,
+    runner: ModelRunner,
+    /// State pages the scheduler handed out, zeroed by the next step.
+    pub fresh: Vec<slm_engine::engine::StatePage>,
+}
+
+impl Runner {
+    pub fn new(
+        model: Box<dyn slm_engine::models::Model>,
+        config: slm_engine::config::EngineConfig,
+    ) -> slm_engine::error::Result<Self> {
+        let (cache, runner) = ModelRunner::new(model, config)?;
+        Ok(Self {
+            cache,
+            runner,
+            fresh: Vec::new(),
+        })
+    }
+
+    /// Releases everything a sequence holds in the caches.
+    pub fn free(&mut self, sequence: &mut Sequence) {
+        self.cache.free_sequence(sequence);
+    }
+}
+
+impl Deref for Runner {
+    type Target = ModelRunner;
+
+    fn deref(&self) -> &ModelRunner {
+        &self.runner
+    }
+}
+
+static BATCH_IDS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs one step of the runner directly, without the scheduler, and returns each sequence
+/// whose tokens the step read to the end with its row of logits.
 pub fn step(
-    runner: &mut ModelRunner,
+    runner: &mut Runner,
     sequences: &mut [Sequence],
     scheduled: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
-    runner.forward(sequences, scheduled).unwrap()
+    let id = BATCH_IDS.fetch_add(1, Ordering::Relaxed);
+    let mut batch = Batch::prepare(
+        &mut runner.cache,
+        sequences,
+        scheduled,
+        runner.runner.config(),
+        id,
+    )
+    .unwrap();
+    batch.add_zero_pages(std::mem::take(&mut runner.fresh));
+    let output = runner.runner.execute(&batch).unwrap();
+    runner
+        .cache
+        .complete(sequences, batch.entries(), &output.dropped);
+    output
+        .samples
+        .iter()
+        .enumerate()
+        .map(|(row, sample)| (sample.index, row))
+        .collect()
 }
 
-/// Reads a sequence's whole prompt in steps no larger than the runner's step budget and returns
-/// the logits row of the last prompt token.
-pub fn prefill(runner: &mut ModelRunner, sequence: &mut Sequence) -> usize {
+/// Reads a sequence's whole prompt in steps no larger than the runner's step budget and
+/// returns the logits row of the last prompt token.
+pub fn prefill(runner: &mut Runner, sequence: &mut Sequence) -> usize {
     let mut remaining = sequence.num_prompt_tokens();
     let mut row = None;
     while remaining > 0 {

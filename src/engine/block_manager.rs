@@ -57,33 +57,40 @@ pub type BlockTable = Vec<u32>;
 /// The pool blocks holding one recurrent state page.
 pub type StatePage = Vec<u32>;
 
-/// A sequence's two live state pages of one group, once the sequence holds any.
+/// A sequence's two live state pages of one group, once the sequence holds any. A sequence's
+/// steps alternate between the two: step `s` reads the page in slot `s % 2` and writes the
+/// other, so which page a step uses follows from how many steps the sequence has run, and a
+/// step scheduled ahead of the one before it already knows its pages.
 #[derive(Debug, Clone, Default)]
 pub struct StateBlocks {
     live: Option<[StatePage; 2]>,
-    reading: usize,
     /// Whether each page is a kept checkpoint, which must not be written.
     pinned: [bool; 2],
 }
 
 impl StateBlocks {
-    /// The page the current step reads and the one it writes, in that order.
-    pub fn current(&self) -> Option<(&[u32], &[u32])> {
+    /// The page step `step` reads and the one it writes, in that order.
+    pub fn pair(&self, step: usize) -> Option<(&[u32], &[u32])> {
         let live = self.live.as_ref()?;
-        Some((&live[self.reading], &live[1 - self.reading]))
+        Some((&live[step % 2], &live[1 - step % 2]))
     }
 
-    /// Swaps the roles for the next step.
-    pub fn flip(&mut self) {
-        self.reading = 1 - self.reading;
+    /// Whether the page step `step` writes is a kept checkpoint.
+    pub fn write_pinned(&self, step: usize) -> bool {
+        self.pinned[1 - step % 2]
     }
 
-    /// Makes the kept checkpoint `page` the one read next and returns the page it replaces.
-    pub fn replace_first(&mut self, page: StatePage) -> StatePage {
+    /// Marks the page step `step` wrote as a kept checkpoint.
+    pub fn pin_written(&mut self, step: usize) {
+        self.pinned[1 - step % 2] = true;
+    }
+
+    /// Puts a kept checkpoint `page` in the slot step `step` reads and returns the page it
+    /// replaces.
+    pub fn replace_read(&mut self, step: usize, page: StatePage) -> StatePage {
         let live = self.live.as_mut().expect("a sequence holds state pages");
-        self.reading = 0;
-        self.pinned[0] = true;
-        std::mem::replace(&mut live[0], page)
+        self.pinned[step % 2] = true;
+        std::mem::replace(&mut live[step % 2], page)
     }
 }
 
@@ -523,17 +530,19 @@ impl KVCacheManager {
     pub fn keep_checkpoint(
         &mut self,
         hash: BlockHash,
+        step: usize,
         states: &mut [StateBlocks],
         previous: &mut Option<BlockHash>,
     ) {
         let mut pages = Vec::with_capacity(states.len());
+        let slot = 1 - step % 2;
         for state in states.iter_mut() {
             let live = state.live.as_mut().expect("a sequence holds state pages");
-            let page = &live[state.reading];
+            let page = &live[slot];
             for &id in page {
                 self.blocks[id as usize].refs += 1;
             }
-            state.pinned[state.reading] = true;
+            state.pinned[slot] = true;
             pages.push(page.clone());
         }
         self.checkpoints.insert(hash, pages);
@@ -640,7 +649,6 @@ impl KVCacheManager {
                 fresh.push(page.clone());
             }
             state.live = Some(live);
-            state.reading = 0;
             state.pinned = [false; 2];
         }
         Ok(fresh)
@@ -650,13 +658,17 @@ impl KVCacheManager {
     /// kept one for a fresh page.
     /// Swaps a kept state page for a fresh one before it would be written; the runner zeroes
     /// the returned pages.
-    pub fn ensure_writable(&mut self, states: &mut [StateBlocks]) -> Result<Vec<StatePage>> {
+    pub fn ensure_writable(
+        &mut self,
+        states: &mut [StateBlocks],
+        step: usize,
+    ) -> Result<Vec<StatePage>> {
         let mut fresh = Vec::new();
         for (group, state) in states.iter_mut().enumerate() {
-            let writing = 1 - state.reading;
-            if !state.pinned[writing] {
+            if !state.write_pinned(step) {
                 continue;
             }
+            let writing = 1 - step % 2;
             let mut page = StatePage::with_capacity(self.groups[group].blocks_per_page);
             for _ in 0..self.groups[group].blocks_per_page {
                 page.push(self.take("state")? as u32);
@@ -683,6 +695,52 @@ impl KVCacheManager {
     }
 
     /// Releases everything a sequence holds, so it starts over when it is scheduled again.
+    /// Books a batch that came back: each of its entries has run its step, so its tokens are
+    /// computed, and with prefix caching its full key/value blocks are kept and, where its
+    /// step ended at a block boundary, the state it wrote. An entry in `dropped` did not run.
+    /// Returns the sequences that finished earlier and now hold no step in flight, so their
+    /// blocks are released here.
+    pub fn complete(
+        &mut self,
+        sequences: &mut [crate::engine::Sequence],
+        entries: &[crate::engine::model_runner::BatchEntry],
+        dropped: &[usize],
+    ) -> Vec<usize> {
+        let mut released = Vec::new();
+        for entry in entries {
+            let sequence = &mut sequences[entry.index];
+            sequence.in_flight -= 1;
+            if !dropped.contains(&entry.index) {
+                sequence.num_computed_tokens += entry.count;
+                sequence.tokens_ahead -= entry.count;
+                sequence.sampling_in_flight -= entry.samples() as usize;
+                if self.enable_prefix_caching {
+                    self.keep(sequence, entry.step);
+                }
+            } else {
+                sequence.tokens_ahead -= entry.count;
+                sequence.sampling_in_flight -= entry.samples() as usize;
+            }
+            if sequence.in_flight == 0 && sequence.status.finished() {
+                self.free_sequence(sequence);
+                released.push(entry.index);
+            }
+        }
+        released
+    }
+
+    /// Keeps what a finished step allows another sequence to reuse: the key/value blocks that
+    /// are now full, and the state the step wrote when it ended at a block boundary.
+    fn keep(&mut self, sequence: &mut crate::engine::Sequence, step: usize) {
+        let block_size = self.block_size();
+        let full_blocks = sequence.num_computed_tokens / block_size;
+        self.cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
+        if sequence.num_computed_tokens.is_multiple_of(block_size) {
+            let hash = sequence.block_hashes[full_blocks - 1];
+            self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
+        }
+    }
+
     pub fn free_sequence(&mut self, sequence: &mut crate::engine::Sequence) {
         self.free(&sequence.blocks);
         self.free_state(&mut sequence.state);
@@ -844,11 +902,11 @@ mod tests {
     fn hands_out_zeroed_state_pages_in_pairs_and_swaps_them() {
         let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(4)).unwrap();
         let mut states = vec![StateBlocks::default()];
-        assert_eq!(states[0].current(), None);
+        assert_eq!(states[0].pair(0), None);
         manager.allocate_states(&mut states).unwrap();
-        assert_eq!(states[0].current().map(|(r, _)| r.len()), Some(2));
+        assert_eq!(states[0].pair(0).map(|(r, _)| r.len()), Some(2));
         let (read, write) = {
-            let (read, write) = states[0].current().unwrap();
+            let (read, write) = states[0].pair(0).unwrap();
             (read.to_vec(), write.to_vec())
         };
         let (read, write) = (read.as_slice(), write.as_slice());
@@ -869,15 +927,14 @@ mod tests {
             assert!(block[0].iter().all(|&v| v == 1.0));
             assert!(block[1].iter().all(|&v| v == 0.0));
         }
-        states[0].flip();
-        let (next_read, next_write) = states[0].current().unwrap();
+        let (next_read, next_write) = states[0].pair(1).unwrap();
         assert_eq!((next_read, next_write), (write, read));
         manager.free_state(&mut states);
-        assert_eq!(states[0].current(), None);
+        assert_eq!(states[0].pair(0), None);
         // A page handed out again is fresh, and the runner zeroes it.
         let fresh = manager.allocate_states(&mut states).unwrap();
         bytes.zero_state_pages(&fresh);
-        let (read, write) = states[0].current().unwrap();
+        let (read, write) = states[0].pair(0).unwrap();
         let mut store = bytes.store();
         for (a, b) in [(read, write), (write, read)] {
             let (first, second) = store.state_pair(0, 0, a, b);
@@ -897,7 +954,7 @@ mod tests {
         assert_eq!(table, [0]);
         let mut states = vec![StateBlocks::default()];
         manager.allocate_states(&mut states).unwrap();
-        let (read, write) = states[0].current().unwrap();
+        let (read, write) = states[0].pair(0).unwrap();
         assert_eq!((read.len(), write.len()), (2, 2));
         assert_eq!(read, &[1, 2]);
         assert_eq!(write, &[3, 4]);
@@ -974,7 +1031,7 @@ mod tests {
         manager.allocate_states(&mut states).unwrap();
         assert_eq!(manager.num_free_blocks(), 1);
         let mut previous = None;
-        manager.keep_checkpoint(11, &mut states, &mut previous);
+        manager.keep_checkpoint(11, 0, &mut states, &mut previous);
         assert_eq!(previous, Some(11));
         assert_eq!(manager.num_cached(), (0, 1));
         // The sequence gives up its pages; the kept ones stay held by the cache.

@@ -1,9 +1,8 @@
 mod common;
 
-use common::{prefill, sequence, step};
+use common::{Runner, prefill, sequence, step};
 use serde_json::Value;
 use slm_engine::config::Config;
-use slm_engine::engine::ModelRunner;
 use slm_engine::engine::Sequence;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
@@ -51,7 +50,7 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
         }
         .resolve(model.as_ref())
         .unwrap();
-        let mut runner = ModelRunner::new(model, config).unwrap();
+        let mut runner = Runner::new(model, config).unwrap();
         let mut sequence = sequence(prompt.clone());
         let row = prefill(&mut runner, &mut sequence);
         logits.push(runner.logits(row).to_vec());
@@ -80,7 +79,7 @@ fn a_mixed_step_matches_each_sequence_alone() {
         }
         .resolve(model.as_ref())
         .unwrap();
-        let mut runner = ModelRunner::new(model, config).unwrap();
+        let mut runner = Runner::new(model, config).unwrap();
         let mut sequence = sequence(prompt.clone());
         let row = prefill(&mut runner, &mut sequence);
         if alone.is_empty() {
@@ -101,7 +100,7 @@ fn a_mixed_step_matches_each_sequence_alone() {
     .resolve(model.as_ref())
     .unwrap();
     let budget = config.scheduler.max_num_batched_tokens;
-    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config).unwrap();
     let mut decoding = sequence(prompt_a);
     let row = prefill(&mut runner, &mut decoding);
     decoding.push(greedy(runner.logits(row)));
@@ -129,16 +128,17 @@ fn a_mixed_step_matches_each_sequence_alone() {
 /// Reads a prompt through the scheduler and the runner as the engine does and returns the
 /// logits of its last token and the number of tokens the cache spared.
 fn read_prompt(
-    runner: &mut ModelRunner,
+    runner: &mut Runner,
     scheduler: &mut slm_engine::engine::Scheduler,
     sequence: &mut Sequence,
 ) -> (Vec<f32>, usize) {
     scheduler.add(0);
     let (logits, cached) = loop {
         let output = scheduler
-            .schedule(std::slice::from_mut(sequence), runner.cache())
+            .schedule(std::slice::from_mut(sequence), &mut runner.cache, true)
             .unwrap();
         assert!(!output.num_scheduled_tokens.is_empty());
+        runner.fresh.extend(output.fresh_pages);
         let done = step(
             runner,
             std::slice::from_mut(sequence),
@@ -170,7 +170,7 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     .unwrap();
     assert_eq!(config.cache.block_size, 16);
     assert!(config.cache.enable_prefix_caching);
-    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config).unwrap();
     let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
     let mut turn = sequence(first.clone());
     turn.set_block_size(16);
@@ -185,7 +185,7 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
         let row = step(&mut runner, std::slice::from_mut(&mut turn), &[(0, 1)])[0].1;
         last = runner.logits(row).to_vec();
     }
-    assert_eq!(runner.cache().num_cached(), (3, 1));
+    assert_eq!(runner.cache.num_cached(), (3, 1));
     runner.free(&mut turn);
 
     // The follow-up turn starts with those 48 tokens read, and the logits after the turn are
@@ -203,7 +203,7 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     .resolve(model.as_ref())
     .unwrap();
     assert!(!config.cache.enable_prefix_caching);
-    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config).unwrap();
     let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
     let mut fresh = sequence(follow_up);
     fresh.set_block_size(16);
@@ -239,7 +239,7 @@ fn the_thread_count_does_not_change_the_logits() {
         }
         .resolve(model.as_ref())
         .unwrap();
-        let mut runner = ModelRunner::new(model, config).unwrap();
+        let mut runner = Runner::new(model, config).unwrap();
         let mut sequence = sequence(prompt.clone());
         let row = prefill(&mut runner, &mut sequence);
         logits.push(runner.logits(row).to_vec());
