@@ -25,6 +25,7 @@ fn new_cache_with(num_blocks: usize, caching: bool) -> KVCacheManager {
         },
     )
     .unwrap()
+    .0
 }
 
 fn new_scheduler(max_num_batched_tokens: usize, max_num_seqs: usize) -> Scheduler {

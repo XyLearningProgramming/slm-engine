@@ -1,5 +1,5 @@
 use crate::config::EngineConfig;
-use crate::engine::block_manager::{KVCacheManager, StateBlocks};
+use crate::engine::block_manager::{KVBytes, KVCacheManager, StateBlocks};
 use crate::engine::context::ForwardContext;
 use crate::engine::sequence::Sequence;
 use crate::error::Result;
@@ -11,6 +11,7 @@ pub struct ModelRunner {
     info: ModelInfo,
     config: EngineConfig,
     cache: KVCacheManager,
+    bytes: KVBytes,
     logits: Vec<f32>,
     step: Step,
 }
@@ -50,12 +51,13 @@ impl Step {
 impl ModelRunner {
     pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
         let info = model.info();
-        let cache = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
+        let (cache, bytes) = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
         Ok(Self {
             model,
             info,
             config,
             cache,
+            bytes,
             logits: Vec::new(),
             step: Step::default(),
         })
@@ -109,8 +111,10 @@ impl ModelRunner {
                 sequence.set_block_size(self.cache.block_size());
             }
             sequence.state.resize(state_groups, StateBlocks::default());
-            self.cache.allocate_states(&mut sequence.state)?;
-            self.cache.ensure_writable(&mut sequence.state)?;
+            let fresh = self.cache.allocate_states(&mut sequence.state)?;
+            self.bytes.zero_state_pages(&fresh);
+            let fresh = self.cache.ensure_writable(&mut sequence.state)?;
+            self.bytes.zero_state_pages(&fresh);
             self.cache
                 .allocate_slots(&mut sequence.blocks, sequence.num_computed_tokens, count)?;
         }
@@ -164,7 +168,7 @@ impl ModelRunner {
             logits_indices: &step.logits_indices,
         };
         self.model
-            .forward(&ctx, &mut self.cache.store(), &mut self.logits);
+            .forward(&ctx, &mut self.bytes.store(), &mut self.logits);
         for &(index, count) in scheduled {
             let sequence = &mut sequences[index];
             for state in &mut sequence.state {

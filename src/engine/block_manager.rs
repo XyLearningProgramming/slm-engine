@@ -165,6 +165,7 @@ impl FreeQueue {
 /// One recurrent state group. A pool block has two halves, one holding every block's key
 /// pages and one every block's value pages, so a group reads its state from the same bytes
 /// as equally sized pieces, some in each half; a layer's state runs through its pieces.
+#[derive(Clone)]
 struct StateGroup {
     /// 32-bit floats of one sequence's state in one layer.
     floats: usize,
@@ -183,10 +184,8 @@ struct StateGroup {
 pub struct KVCacheManager {
     layout: KvLayout,
     groups: Vec<StateGroup>,
-    pool: Vec<u8>,
     blocks: Vec<Block>,
     free: FreeQueue,
-    bytes_per_block: usize,
     /// The key/value block holding the tokens of each hashed block.
     hashes: HashMap<BlockHash, usize>,
     /// The state pages kept for each block boundary, one page per state group.
@@ -196,7 +195,46 @@ pub struct KVCacheManager {
     enable_prefix_caching: bool,
 }
 
-/// The caches of one step, borrowed from the cache manager.
+/// The bytes of the cache pool, which the model runner alone reads and writes: every block's
+/// key pages, then every block's value pages, with each state group's pieces in the same bytes.
+pub struct KVBytes {
+    layout: KvLayout,
+    bytes_per_block: usize,
+    groups: Vec<StateGroup>,
+    pool: Vec<u8>,
+}
+
+impl KVBytes {
+    /// The caches of one step.
+    pub fn store(&mut self) -> CacheStore<'_> {
+        CacheStore {
+            layout: self.layout,
+            bytes_per_block: self.bytes_per_block,
+            groups: &self.groups,
+            pool: &mut self.pool,
+        }
+    }
+
+    /// Sets freshly handed-out state pages to zero, in both halves of each of their blocks.
+    pub fn zero_state_pages(&mut self, pages: &[StatePage]) {
+        let half = self.bytes_per_block / 2;
+        let pool_half = self.pool.len() / 2;
+        for page in pages {
+            for &block in page {
+                let at = block as usize * half;
+                self.pool[at..][..half].fill(0);
+                self.pool[pool_half + at..][..half].fill(0);
+            }
+        }
+    }
+
+    /// The bytes of the pool.
+    pub fn bytes(&self) -> usize {
+        self.pool.len()
+    }
+}
+
+/// The caches of one step, borrowed from the cache bytes.
 pub struct CacheStore<'a> {
     layout: KvLayout,
     bytes_per_block: usize,
@@ -305,8 +343,7 @@ fn disjoint_mut<'a>(pool: &'a mut [u8], ranges: &[(usize, usize)]) -> Vec<&'a mu
 }
 
 impl KVCacheManager {
-    /// Builds the pool from the model's cache specs and the sizes resolved in `config`.
-    pub fn new(specs: &[CacheSpec], config: &CacheConfig) -> Result<Self> {
+    pub fn new(specs: &[CacheSpec], config: &CacheConfig) -> Result<(Self, KVBytes)> {
         let mut layout = None;
         let mut groups = Vec::new();
         for spec in specs {
@@ -375,27 +412,23 @@ impl KVCacheManager {
         for id in 0..num_blocks {
             free.push_back(&mut blocks, id);
         }
-        Ok(Self {
+        let bytes = KVBytes {
+            layout,
+            bytes_per_block,
+            groups: groups.clone(),
+            pool: vec![0u8; num_blocks * bytes_per_block],
+        };
+        let manager = Self {
             layout,
             groups,
-            pool: vec![0u8; num_blocks * bytes_per_block],
             blocks,
             free,
-            bytes_per_block,
             hashes: HashMap::new(),
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
             enable_prefix_caching: config.enable_prefix_caching,
-        })
-    }
-
-    pub fn store(&mut self) -> CacheStore<'_> {
-        CacheStore {
-            layout: self.layout,
-            bytes_per_block: self.bytes_per_block,
-            groups: &self.groups,
-            pool: &mut self.pool,
-        }
+        };
+        Ok((manager, bytes))
     }
 
     /// Whether full key/value blocks and the state at block boundaries are kept for reuse.
@@ -591,9 +624,10 @@ impl KVCacheManager {
     /// Hands out a sequence's two state pages of every group, with their state set to zero.
     /// Groups whose pages the sequence already holds keep them. On failure the caller releases
     /// the sequence's state with `free_state`.
-    pub fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Result<()> {
-        let half = self.bytes_per_block / 2;
-        let pool_half = self.pool.len() / 2;
+    /// Hands out the two live state pages of every group; the returned pages are fresh and
+    /// the runner zeroes them.
+    pub fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Result<Vec<StatePage>> {
+        let mut fresh = Vec::new();
         for (group, state) in states.iter_mut().enumerate() {
             if state.live.is_some() {
                 continue;
@@ -601,44 +635,41 @@ impl KVCacheManager {
             let mut live = [StatePage::new(), StatePage::new()];
             for page in &mut live {
                 for _ in 0..self.groups[group].blocks_per_page {
-                    let id = self.take("state")? * half;
-                    self.pool[id..][..half].fill(0);
-                    self.pool[pool_half + id..][..half].fill(0);
-                    page.push((id / half) as u32);
+                    page.push(self.take("state")? as u32);
                 }
+                fresh.push(page.clone());
             }
             state.live = Some(live);
             state.reading = 0;
             state.pinned = [false; 2];
         }
-        Ok(())
+        Ok(fresh)
     }
 
     /// Makes sure the page each group writes next is not a kept checkpoint, by swapping a
     /// kept one for a fresh page.
-    pub fn ensure_writable(&mut self, states: &mut [StateBlocks]) -> Result<()> {
-        let half = self.bytes_per_block / 2;
-        let pool_half = self.pool.len() / 2;
+    /// Swaps a kept state page for a fresh one before it would be written; the runner zeroes
+    /// the returned pages.
+    pub fn ensure_writable(&mut self, states: &mut [StateBlocks]) -> Result<Vec<StatePage>> {
+        let mut fresh = Vec::new();
         for (group, state) in states.iter_mut().enumerate() {
             let writing = 1 - state.reading;
             if !state.pinned[writing] {
                 continue;
             }
-            let mut fresh = StatePage::with_capacity(self.groups[group].blocks_per_page);
+            let mut page = StatePage::with_capacity(self.groups[group].blocks_per_page);
             for _ in 0..self.groups[group].blocks_per_page {
-                let at = self.take("state")? * half;
-                self.pool[at..][..half].fill(0);
-                self.pool[pool_half + at..][..half].fill(0);
-                fresh.push((at / half) as u32);
+                page.push(self.take("state")? as u32);
             }
             let old = std::mem::replace(
                 &mut state.live.as_mut().expect("a sequence holds state pages")[writing],
-                fresh,
+                page.clone(),
             );
             state.pinned[writing] = false;
             self.free(&old);
+            fresh.push(page);
         }
-        Ok(())
+        Ok(fresh)
     }
 
     pub fn free_state(&mut self, states: &mut [StateBlocks]) {
@@ -760,13 +791,13 @@ mod tests {
 
     #[test]
     fn grows_a_table_with_the_sequence() {
-        let mut manager = KVCacheManager::new(&[kv(), state()], &config(8)).unwrap();
+        let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(8)).unwrap();
         let mut table = BlockTable::new();
         manager.allocate_slots(&mut table, 0, 3).unwrap();
         assert_eq!(table, [0]);
         manager.allocate_slots(&mut table, 3, 2).unwrap();
         assert_eq!(table, [0, 1]);
-        let mut store = manager.store();
+        let mut store = bytes.store();
         assert_eq!(store.layout().block_bytes(), 16);
         assert_eq!(store.layout().pages_per_block, 2);
         let (k, v) = store.kv(1);
@@ -777,7 +808,7 @@ mod tests {
 
     #[test]
     fn refuses_a_sequence_beyond_the_pool() {
-        let mut manager = KVCacheManager::new(&[kv()], &config(2)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(2)).unwrap();
         let mut table = BlockTable::new();
         manager.allocate_slots(&mut table, 0, 8).unwrap();
         assert_eq!(table.len(), 2);
@@ -790,7 +821,7 @@ mod tests {
 
     #[test]
     fn hands_out_freed_blocks_in_the_order_they_were_released() {
-        let mut manager = KVCacheManager::new(&[kv()], &config(3)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(3)).unwrap();
         let mut table = BlockTable::new();
         manager.allocate_slots(&mut table, 0, 12).unwrap();
         assert_eq!(table, [0, 1, 2]);
@@ -811,7 +842,7 @@ mod tests {
 
     #[test]
     fn hands_out_zeroed_state_pages_in_pairs_and_swaps_them() {
-        let mut manager = KVCacheManager::new(&[kv(), state()], &config(4)).unwrap();
+        let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(4)).unwrap();
         let mut states = vec![StateBlocks::default()];
         assert_eq!(states[0].current(), None);
         manager.allocate_states(&mut states).unwrap();
@@ -822,7 +853,7 @@ mod tests {
         };
         let (read, write) = (read.as_slice(), write.as_slice());
         {
-            let mut store = manager.store();
+            let mut store = bytes.store();
             let (previous, block) = store.state_pair(0, 0, read, write);
             assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
             assert_eq!(
@@ -830,9 +861,9 @@ mod tests {
                 [8, 8, 8, 1]
             );
         }
-        manager.store().state_pair(0, 0, read, write).1[0].fill(1.0);
+        bytes.store().state_pair(0, 0, read, write).1[0].fill(1.0);
         {
-            let mut store = manager.store();
+            let mut store = bytes.store();
             let (previous, block) = store.state_pair(0, 0, read, write);
             assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
             assert!(block[0].iter().all(|&v| v == 1.0));
@@ -843,10 +874,11 @@ mod tests {
         assert_eq!((next_read, next_write), (write, read));
         manager.free_state(&mut states);
         assert_eq!(states[0].current(), None);
-        // A page handed out again starts from zero.
-        manager.allocate_states(&mut states).unwrap();
+        // A page handed out again is fresh, and the runner zeroes it.
+        let fresh = manager.allocate_states(&mut states).unwrap();
+        bytes.zero_state_pages(&fresh);
         let (read, write) = states[0].current().unwrap();
-        let mut store = manager.store();
+        let mut store = bytes.store();
         for (a, b) in [(read, write), (write, read)] {
             let (first, second) = store.state_pair(0, 0, a, b);
             for part in first.iter().chain(second.iter()) {
@@ -859,7 +891,7 @@ mod tests {
     fn a_state_page_spans_blocks_that_need_not_be_adjacent() {
         // Three of four blocks go to one state page and the key/value table; the page's
         // second block is wherever the pool has a free block.
-        let mut manager = KVCacheManager::new(&[kv(), state()], &config(5)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &config(5)).unwrap();
         let mut table = BlockTable::new();
         manager.allocate_slots(&mut table, 0, 4).unwrap();
         assert_eq!(table, [0]);
@@ -874,7 +906,8 @@ mod tests {
 
     #[test]
     fn every_group_draws_from_the_one_pool() {
-        let mut manager = KVCacheManager::new(&[kv(), small_state()], &config(3)).unwrap();
+        let (mut manager, _bytes) =
+            KVCacheManager::new(&[kv(), small_state()], &config(3)).unwrap();
         manager
             .allocate_states(&mut [StateBlocks::default()])
             .unwrap();
@@ -906,7 +939,7 @@ mod tests {
     fn finds_a_cached_prefix_and_reuses_its_blocks() {
         let blocks = [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]];
         let keys = hashes(&blocks);
-        let mut manager = KVCacheManager::new(&[kv()], &caching(3)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &caching(3)).unwrap();
         let mut table = BlockTable::new();
         manager.allocate_slots(&mut table, 0, 12).unwrap();
         manager.cache_blocks(&table, &keys, 3);
@@ -936,7 +969,7 @@ mod tests {
 
     #[test]
     fn keeps_the_state_at_a_boundary_until_it_is_replaced_or_evicted() {
-        let mut manager = KVCacheManager::new(&[kv(), state()], &caching(5)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &caching(5)).unwrap();
         let mut states = vec![StateBlocks::default()];
         manager.allocate_states(&mut states).unwrap();
         assert_eq!(manager.num_free_blocks(), 1);

@@ -8,7 +8,7 @@ mod scheduler;
 mod sequence;
 
 pub use async_llm::{AsyncLLM, Generate};
-pub use block_manager::{CacheSpec, CacheStore, KVCacheManager};
+pub use block_manager::{CacheSpec, CacheStore, KVBytes, KVCacheManager};
 pub use context::ForwardContext;
 pub use core::{
     EngineCore, EngineCoreClient, EngineCoreMessage, EngineCoreOutput, EngineCoreOutputQueue,
