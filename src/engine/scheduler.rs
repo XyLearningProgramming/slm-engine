@@ -93,7 +93,7 @@ impl Scheduler {
                 count = count.min(threshold);
             }
             let block_size = cache.block_size();
-            if prefilling && cache.enable_prefix_caching() {
+            if prefilling && cache.keeps_boundary_state() {
                 // A chunk ends at a block boundary, so the state there is kept whole.
                 let boundary = (start / block_size + 1) * block_size;
                 count = count.min(boundary - start);
@@ -131,11 +131,11 @@ impl Scheduler {
                 count = count.min(threshold);
             }
             let block_size = cache.block_size();
-            if cache.enable_prefix_caching() && remaining > 1 {
+            if cache.keeps_boundary_state() && remaining > 1 {
                 let boundary = (sequences[index].num_computed_tokens / block_size + 1) * block_size;
                 count = count.min(boundary.max(1) - sequences[index].num_computed_tokens);
             }
-            let local_hit = cache.enable_prefix_caching();
+            let local_hit = cache.caches_prefixes();
             if local_hit {
                 output
                     .fresh_pages

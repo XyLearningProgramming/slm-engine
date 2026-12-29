@@ -46,13 +46,18 @@ pub(super) struct Coordinator {
     groups: Vec<StateGroup>,
     attention: FullAttentionManager,
     recurrent: RecurrentStateManager,
-    /// Whether a finished step keeps the state it wrote at a block boundary for a connector to
-    /// store, even where the local cache does not reuse prefixes.
-    keep_state: bool,
+    /// Key/value blocks and boundary state are kept for later requests here.
+    prefix_caching: bool,
+    /// A connector's store takes the boundary state of finished requests.
+    store: bool,
 }
 
 impl Coordinator {
-    pub(super) fn new(specs: &[CacheSpec], config: &CacheConfig) -> Result<(KVBytes, Self)> {
+    pub(super) fn new(
+        specs: &[CacheSpec],
+        config: &CacheConfig,
+        store: bool,
+    ) -> Result<(KVBytes, Self)> {
         let mut layout = None;
         let mut groups = Vec::new();
         for spec in specs {
@@ -116,15 +121,22 @@ impl Coordinator {
             pool: BlockPool::new(config.num_blocks),
             layout,
             groups,
-            attention: FullAttentionManager::new(config.block_size, config.enable_prefix_caching),
+            attention: FullAttentionManager::new(config.block_size),
             recurrent: RecurrentStateManager::new(),
-            keep_state: false,
+            prefix_caching: config.enable_prefix_caching,
+            store,
         };
         Ok((bytes, coordinator))
     }
 
-    pub(super) fn enable_prefix_caching(&self) -> bool {
-        self.attention.enable_prefix_caching()
+    /// Whether a request may start from blocks kept in this cache.
+    pub(super) fn caches_prefixes(&self) -> bool {
+        self.prefix_caching
+    }
+
+    /// Whether the state at a block boundary is kept, for this cache or for a store.
+    pub(super) fn keeps_boundary_state(&self) -> bool {
+        self.prefix_caching || self.store
     }
 
     pub(super) fn state_groups(&self) -> usize {
@@ -237,7 +249,7 @@ impl Coordinator {
                 sequence.num_computed_tokens += entry.count;
                 sequence.tokens_ahead -= entry.count;
                 sequence.sampling_in_flight -= entry.samples() as usize;
-                if self.enable_prefix_caching() || self.keep_state {
+                if self.keeps_boundary_state() {
                     self.keep(sequence, entry.step);
                 }
             } else {
@@ -292,18 +304,13 @@ impl Coordinator {
     fn keep(&mut self, sequence: &mut Sequence, step: usize) {
         let block_size = self.block_size();
         let full_blocks = sequence.num_computed_tokens / block_size;
-        let reuse = self.attention.enable_prefix_caching();
-        if reuse {
+        if self.caches_prefixes() {
             self.cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
         }
-        if (reuse || self.keep_state) && sequence.num_computed_tokens.is_multiple_of(block_size) {
+        if self.keeps_boundary_state() && sequence.num_computed_tokens.is_multiple_of(block_size) {
             let hash = sequence.block_hashes[full_blocks - 1];
             self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
         }
-    }
-
-    pub(super) fn set_keep_state(&mut self, keep: bool) {
-        self.keep_state = keep;
     }
 
     pub(super) fn free_sequence(&mut self, sequence: &mut Sequence) {

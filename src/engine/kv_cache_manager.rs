@@ -19,13 +19,20 @@ pub struct KVCacheManager {
 }
 
 impl KVCacheManager {
-    pub fn new(specs: &[CacheSpec], config: &CacheConfig) -> Result<(Self, KVBytes)> {
-        let (bytes, coordinator) = Coordinator::new(specs, config)?;
+    /// `store` says that a connector's store takes the boundary state of finished requests.
+    pub fn new(specs: &[CacheSpec], config: &CacheConfig, store: bool) -> Result<(Self, KVBytes)> {
+        let (bytes, coordinator) = Coordinator::new(specs, config, store)?;
         Ok((Self { coordinator }, bytes))
     }
 
-    pub fn enable_prefix_caching(&self) -> bool {
-        self.coordinator.enable_prefix_caching()
+    /// Whether a request may start from blocks kept in this cache.
+    pub fn caches_prefixes(&self) -> bool {
+        self.coordinator.caches_prefixes()
+    }
+
+    /// Whether the state at a block boundary is kept, for this cache or for a store.
+    pub fn keeps_boundary_state(&self) -> bool {
+        self.coordinator.keeps_boundary_state()
     }
 
     pub fn state_groups(&self) -> usize {
@@ -131,12 +138,6 @@ impl KVCacheManager {
         self.coordinator.free_sequence(sequence);
     }
 
-    /// Sets whether a finished step keeps the state it wrote at a block boundary for a
-    /// connector to store, where the local cache does not reuse prefixes.
-    pub fn set_keep_state(&mut self, keep: bool) {
-        self.coordinator.set_keep_state(keep);
-    }
-
     /// Books a batch that came back. An entry in `dropped` did not run. Returns the sequences that
     /// finished earlier and now hold no step in flight, so their blocks are released here.
     pub fn complete(
@@ -215,7 +216,8 @@ mod tests {
 
     #[test]
     fn grows_a_table_with_the_sequence() {
-        let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(8)).unwrap();
+        let (mut manager, mut bytes) =
+            KVCacheManager::new(&[kv(), state()], &config(8), false).unwrap();
         let mut table = BlockTable::new();
         assert!(manager.allocate_slots(&mut table, 0, 3));
         assert_eq!(table, [0]);
@@ -232,7 +234,7 @@ mod tests {
 
     #[test]
     fn refuses_a_sequence_beyond_the_pool() {
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(2)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(2), false).unwrap();
         let mut table = BlockTable::new();
         assert!(manager.allocate_slots(&mut table, 0, 8));
         assert_eq!(table.len(), 2);
@@ -242,7 +244,7 @@ mod tests {
 
     #[test]
     fn hands_out_freed_blocks_in_the_order_they_were_released() {
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(3)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(3), false).unwrap();
         let mut table = BlockTable::new();
         assert!(manager.allocate_slots(&mut table, 0, 12));
         assert_eq!(table, [0, 1, 2]);
@@ -263,7 +265,8 @@ mod tests {
 
     #[test]
     fn hands_out_zeroed_state_pages_in_pairs_and_swaps_them() {
-        let (mut manager, mut bytes) = KVCacheManager::new(&[kv(), state()], &config(4)).unwrap();
+        let (mut manager, mut bytes) =
+            KVCacheManager::new(&[kv(), state()], &config(4), false).unwrap();
         let mut states = vec![StateBlocks::default()];
         assert_eq!(states[0].pair(0), None);
         manager.allocate_states(&mut states).unwrap();
@@ -311,7 +314,8 @@ mod tests {
     fn a_state_page_spans_blocks_that_need_not_be_adjacent() {
         // Three of four blocks go to one state page and the key/value table; the page's
         // second block is wherever the pool has a free block.
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &config(5)).unwrap();
+        let (mut manager, _bytes) =
+            KVCacheManager::new(&[kv(), state()], &config(5), false).unwrap();
         let mut table = BlockTable::new();
         assert!(manager.allocate_slots(&mut table, 0, 4));
         assert_eq!(table, [0]);
@@ -327,7 +331,7 @@ mod tests {
     #[test]
     fn every_group_draws_from_the_one_pool() {
         let (mut manager, _bytes) =
-            KVCacheManager::new(&[kv(), small_state()], &config(3)).unwrap();
+            KVCacheManager::new(&[kv(), small_state()], &config(3), false).unwrap();
         manager
             .allocate_states(&mut [StateBlocks::default()])
             .unwrap();
@@ -344,7 +348,8 @@ mod tests {
 
     #[test]
     fn a_page_that_cannot_be_finished_gives_its_blocks_back() {
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &config(3)).unwrap();
+        let (mut manager, _bytes) =
+            KVCacheManager::new(&[kv(), state()], &config(3), false).unwrap();
         let mut states = vec![StateBlocks::default()];
         assert!(manager.allocate_states(&mut states).is_none());
         assert_eq!(states[0].pair(0), None);
@@ -364,7 +369,7 @@ mod tests {
     fn finds_a_cached_prefix_and_reuses_its_blocks() {
         let blocks = [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]];
         let keys = hashes(&blocks);
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &caching(3)).unwrap();
+        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &caching(3), false).unwrap();
         let mut table = BlockTable::new();
         assert!(manager.allocate_slots(&mut table, 0, 12));
         manager.cache_blocks(&table, &keys, 3);
@@ -394,7 +399,8 @@ mod tests {
 
     #[test]
     fn keeps_the_state_at_a_boundary_until_it_is_replaced_or_evicted() {
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv(), state()], &caching(5)).unwrap();
+        let (mut manager, _bytes) =
+            KVCacheManager::new(&[kv(), state()], &caching(5), false).unwrap();
         let mut states = vec![StateBlocks::default()];
         manager.allocate_states(&mut states).unwrap();
         assert_eq!(manager.num_free_blocks(), 1);

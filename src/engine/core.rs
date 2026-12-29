@@ -197,8 +197,6 @@ impl EngineCore {
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
         let mut connector = scheduler_side;
         connector.bind_cache_layout(cache.state_groups(), cache.block_size());
-        let mut cache = cache;
-        cache.set_keep_state(config.kv_connector.is_some());
         Ok(Self {
             execute: Execute::Inline {
                 runner: Box::new(runner),
@@ -251,8 +249,6 @@ impl EngineCore {
             })?;
         let mut connector = scheduler_side;
         connector.bind_cache_layout(cache.state_groups(), cache.block_size());
-        let mut cache = cache;
-        cache.set_keep_state(config.kv_connector.is_some());
         let mut core = EngineCore {
             execute: Execute::Threaded {
                 batches: Some(batches),
@@ -353,7 +349,8 @@ impl EngineCore {
 
     fn release_if_idle(&mut self, index: usize) {
         let sequence = &mut self.sequences[index];
-        if sequence.in_flight > 0 || !sequence.status.finished() || sequence.held_for_save {
+        if sequence.in_flight > 0 || !sequence.status.finished() || sequence.held_for_save.is_some()
+        {
             return;
         }
         self.cache.free_sequence(sequence);
@@ -483,7 +480,10 @@ impl EngineCore {
                 .iter()
                 .position(|sequence| sequence.request_id == request_id)
             {
-                self.sequences[index].held_for_save = false;
+                let held = self.sequences[index].held_for_save.take();
+                for page in held.iter().flatten() {
+                    self.cache.free(page);
+                }
                 self.release_if_idle(index);
             }
         }
@@ -521,14 +521,50 @@ impl EngineCore {
             if let Some(finish_reason) = reason {
                 sequence.status = SequenceStatus::Finished(finish_reason);
                 self.scheduler.remove(sample.index);
-                let blocks = finished_blocks(sequence);
-                sequence.held_for_save = self
-                    .connector
-                    .request_finished(sequence.request_id, &blocks);
+                self.offer_to_store(sample.index);
                 self.release_if_idle(sample.index);
             }
         }
         Ok(outputs)
+    }
+
+    /// Hands a finished sequence's blocks to the connector: every key/value block that is
+    /// full, and the state it kept at its last block boundary. The cache holds that state even
+    /// after a later step swapped the page out of the sequence. When the connector takes the
+    /// blocks, they stay held until the store has them.
+    fn offer_to_store(&mut self, index: usize) {
+        let sequence = &mut self.sequences[index];
+        let boundary = sequence.checkpoint;
+        let kept = match boundary {
+            Some(hash) => self.cache.find_checkpoint(hash).unwrap_or_else(|| {
+                sequence
+                    .state
+                    .iter()
+                    .filter_map(|state| state.kept_page().cloned())
+                    .collect()
+            }),
+            None => Vec::new(),
+        };
+        let mut blocks = finished_blocks(sequence);
+        if let Some(hash) = boundary {
+            blocks.extend(kept.iter().enumerate().flat_map(|(group, page)| {
+                page.iter().map(move |&block_id| BlockRef {
+                    block_id,
+                    hash,
+                    kind: BlockKind::State { group },
+                })
+            }));
+        }
+        let taken = self
+            .connector
+            .request_finished(sequence.request_id, &blocks);
+        if taken {
+            sequence.held_for_save = Some(kept);
+        } else {
+            for page in &kept {
+                self.cache.free(page);
+            }
+        }
     }
 
     fn update_from_output(&mut self, output: ExecutorOutput) -> Result<EngineCoreOutputs> {
@@ -564,28 +600,15 @@ impl EngineCore {
     }
 }
 
-/// The blocks of a finished request a connector may store: every key/value block that is
-/// full, and the state page each recurrent group kept at the last block boundary.
+/// The full key/value blocks of a finished request, which a connector may store.
 fn finished_blocks(sequence: &Sequence) -> Vec<BlockRef> {
     let block_size = sequence.block_size;
     let full_blocks = sequence.num_computed_tokens / block_size;
-    let mut blocks: Vec<BlockRef> = (0..full_blocks)
+    (0..full_blocks)
         .map(|i| BlockRef {
             block_id: sequence.blocks[i],
             hash: sequence.block_hashes[i],
             kind: BlockKind::KeyValue,
         })
-        .collect();
-    if let Some(boundary) = sequence.checkpoint {
-        for (group, state) in sequence.state.iter().enumerate() {
-            if let Some(page) = state.kept_page() {
-                blocks.extend(page.iter().map(|&block_id| BlockRef {
-                    block_id,
-                    hash: boundary,
-                    kind: BlockKind::State { group },
-                }));
-            }
-        }
-    }
-    blocks
+        .collect()
 }

@@ -1,6 +1,7 @@
 use crate::engine::BlockHash;
 use crate::engine::BlockTable;
 use crate::engine::StateBlocks;
+use crate::engine::StatePage;
 use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
@@ -47,8 +48,9 @@ pub struct Sequence {
     pub(super) tokens_ahead: usize,
     /// Steps in flight that sample a token, which count toward the request's length.
     pub(super) sampling_in_flight: usize,
-    /// A finished sequence whose blocks a connector stores before they are released.
-    pub(super) held_for_save: bool,
+    /// The state pages a connector's store is still waiting for, which hold a finished
+    /// sequence's blocks until the store has them.
+    pub(super) held_for_save: Option<Vec<StatePage>>,
     /// How many steps the sequence has run and prepared, which picks its state pages.
     pub(super) steps: usize,
     pub status: SequenceStatus,
@@ -77,7 +79,7 @@ impl Sequence {
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
-            held_for_save: false,
+            held_for_save: None,
             steps: 0,
             status: SequenceStatus::Waiting,
             prompt,

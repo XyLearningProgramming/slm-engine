@@ -6,19 +6,11 @@ use super::super::block_pool::BlockTable;
 /// block is kept reusable under the hash of its tokens.
 pub(super) struct FullAttentionManager {
     block_size: usize,
-    enable_prefix_caching: bool,
 }
 
 impl FullAttentionManager {
-    pub(super) fn new(block_size: usize, enable_prefix_caching: bool) -> Self {
-        Self {
-            block_size,
-            enable_prefix_caching,
-        }
-    }
-
-    pub(super) fn enable_prefix_caching(&self) -> bool {
-        self.enable_prefix_caching
+    pub(super) fn new(block_size: usize) -> Self {
+        Self { block_size }
     }
 
     /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`

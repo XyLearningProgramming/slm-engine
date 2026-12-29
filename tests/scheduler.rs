@@ -17,6 +17,10 @@ fn new_cache(num_blocks: usize) -> KVCacheManager {
 }
 
 fn new_cache_with(num_blocks: usize, caching: bool) -> KVCacheManager {
+    new_cache_for(num_blocks, caching, false)
+}
+
+fn new_cache_for(num_blocks: usize, caching: bool, store: bool) -> KVCacheManager {
     KVCacheManager::new(
         &[slm_engine::engine::CacheSpec::FullAttention {
             layers: 2,
@@ -30,6 +34,7 @@ fn new_cache_with(num_blocks: usize, caching: bool) -> KVCacheManager {
             num_blocks,
             enable_prefix_caching: caching,
         },
+        store,
     )
     .unwrap()
     .0
@@ -221,4 +226,23 @@ fn a_prompt_is_read_up_to_its_next_block_boundary_when_caching() {
         advance(&mut sequences, &output);
     }
     assert_eq!(sequences[0].num_computed_tokens, 20);
+}
+
+#[test]
+fn a_store_alone_also_ends_prompt_steps_at_block_boundaries() {
+    let mut sequences = [sequence(0, 14)];
+    let mut scheduler = new_scheduler(6, 1);
+    let mut cache = new_cache_for(8, false, true);
+    scheduler.add(0);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 4)]);
+
+    let mut sequences = [sequence(0, 14)];
+    let mut cache = new_cache_with(8, false);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 6)]);
 }

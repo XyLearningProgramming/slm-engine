@@ -190,7 +190,8 @@ fn an_unknown_connector_name_is_refused() {
 #[test]
 fn a_block_round_trips_through_the_cache_bytes() {
     let config = config(8, None, false).resolve(&MockModel).unwrap();
-    let (_cache, bytes) = KVCacheManager::new(&MockModel.cache_specs(), &config.cache).unwrap();
+    let (_cache, bytes) =
+        KVCacheManager::new(&MockModel.cache_specs(), &config.cache, false).unwrap();
     let mut bytes = bytes;
     let block: Vec<u8> = (0..bytes.bytes_per_block())
         .map(|i| (i * 7 % 251) as u8)
@@ -198,4 +199,28 @@ fn a_block_round_trips_through_the_cache_bytes() {
     bytes.write_block(3, &block);
     assert_eq!(bytes.read_block(3), block);
     assert_ne!(bytes.read_block(4), block);
+}
+
+#[test]
+fn a_store_alone_keeps_state_where_a_chunked_prompt_ends() {
+    // Steps of six tokens with blocks of four end off block boundaries unless the scheduler
+    // cuts them there, and the store holds the state only at a boundary a step ended on.
+    let mut config = config(32, Some("memory_store"), false)
+        .resolve(&MockModel)
+        .unwrap();
+    config.scheduler.max_num_batched_tokens = 6;
+    let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
+    let prompt = (1..=10).collect::<Vec<u32>>();
+    core.add_request(request(0, prompt.clone())).unwrap();
+    let (_, cached) = to_the_end(&mut core, 0);
+    assert_eq!(cached, 0);
+
+    let shared = prompt[..8]
+        .iter()
+        .copied()
+        .chain(20..=23)
+        .collect::<Vec<u32>>();
+    core.add_request(request(1, shared)).unwrap();
+    let (_, cached) = to_the_end(&mut core, 1);
+    assert_eq!(cached, 8);
 }

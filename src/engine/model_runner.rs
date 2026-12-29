@@ -291,7 +291,11 @@ impl ModelRunner {
         worker: Option<Box<dyn WorkerConnector>>,
     ) -> Result<(KVCacheManager, Self)> {
         let info = model.info();
-        let (cache, bytes) = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
+        let (cache, bytes) = KVCacheManager::new(
+            &model.cache_specs(),
+            &config.cache,
+            config.kv_connector.is_some(),
+        )?;
         Ok((
             cache,
             Self {
