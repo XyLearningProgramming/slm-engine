@@ -7,7 +7,8 @@ use crate::models::qwen35::{Qwen35, Qwen35Config};
 use crate::weights::Weights;
 
 /// A loaded model: its layers, built from its config and the weights.
-pub trait Model {
+/// A loaded model. It owns its view of the weights, so it can move to the engine's thread.
+pub trait Model: Send {
     fn info(&self) -> ModelInfo;
 
     fn cache_specs(&self) -> Vec<CacheSpec>;
@@ -31,7 +32,7 @@ pub struct ModelInfo {
 }
 
 /// Builds the model that the file's `general.architecture` names.
-pub fn from_gguf<'a>(gguf: &Gguf, weights: &'a Weights) -> Result<Box<dyn Model + 'a>> {
+pub fn from_gguf(gguf: &Gguf, weights: &Weights) -> Result<Box<dyn Model>> {
     match gguf.string("general.architecture")? {
         "qwen35" => Ok(Box::new(Qwen35::new(
             Qwen35Config::from_gguf(gguf)?,

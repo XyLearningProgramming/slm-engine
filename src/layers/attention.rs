@@ -45,11 +45,11 @@ impl AttentionScratch {
     }
 }
 
-pub struct GatedAttention<'a> {
-    pub q: Linear<'a>,
-    pub k: Linear<'a>,
-    pub v: Linear<'a>,
-    pub out: Linear<'a>,
+pub struct GatedAttention {
+    pub q: Linear,
+    pub k: Linear,
+    pub v: Linear,
+    pub out: Linear,
     pub q_norm: RmsNorm,
     pub k_norm: RmsNorm,
     pub rope: RotaryEmbedding,
@@ -58,7 +58,7 @@ pub struct GatedAttention<'a> {
     pub head_dim: usize,
 }
 
-impl GatedAttention<'_> {
+impl GatedAttention {
     /// One layer over the whole step: the projections run for every token, then each sequence
     /// attends over its own cache. `layer` is this layer's index among the attention layers.
     pub fn forward(

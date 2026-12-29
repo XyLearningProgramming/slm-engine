@@ -1,12 +1,12 @@
 use crate::kernels;
 use crate::weights::Tensor;
 
-pub struct EmbedHead<'a> {
-    weight: Tensor<'a>,
+pub struct EmbedHead {
+    weight: Tensor,
 }
 
-impl<'a> EmbedHead<'a> {
-    pub fn new(weight: Tensor<'a>) -> Self {
+impl EmbedHead {
+    pub fn new(weight: Tensor) -> Self {
         Self { weight }
     }
 
@@ -15,7 +15,7 @@ impl<'a> EmbedHead<'a> {
     }
 
     pub fn logits(&self, out: &mut [f32], x: &[f32], tokens: usize) {
-        kernels::matmul(out, x, tokens, self.weight);
+        kernels::matmul(out, x, tokens, &self.weight);
     }
 
     pub fn in_dim(&self) -> usize {

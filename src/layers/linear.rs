@@ -1,16 +1,16 @@
 use crate::kernels;
 use crate::weights::Tensor;
 
-pub struct Linear<'a> {
-    weight: Tensor<'a>,
+pub struct Linear {
+    weight: Tensor,
 }
 
-impl<'a> Linear<'a> {
-    pub fn new(weight: Tensor<'a>) -> Self {
+impl Linear {
+    pub fn new(weight: Tensor) -> Self {
         Self { weight }
     }
 
     pub fn forward(&self, out: &mut [f32], x: &[f32], tokens: usize) {
-        kernels::matmul(out, x, tokens, self.weight);
+        kernels::matmul(out, x, tokens, &self.weight);
     }
 }

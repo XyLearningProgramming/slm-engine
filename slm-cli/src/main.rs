@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use slm_engine::config::Config;
-use slm_engine::engine::Engine;
+use slm_engine::engine::AsyncLLM;
 use slm_engine::error::Result;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
@@ -76,7 +76,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
         memory_limit_bytes: Some(MEMORY_LIMIT_BYTES),
         ..Config::default()
     };
-    let mut engine = Engine::new(model, tokenizer, &config)?;
+    let mut engine = AsyncLLM::new(model, tokenizer, &config)?;
     let mut text = String::new();
     for output in engine.generate(prompt, params.clone())? {
         text = output?.outputs.remove(0).text;

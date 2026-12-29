@@ -1,11 +1,13 @@
 use slm_engine::config::Config;
-use slm_engine::engine::{Engine, FinishReason, RequestOutput};
+use slm_engine::engine::{AsyncLLM, FinishReason, RequestOutput};
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::models::{self, qwen35};
 use slm_engine::sampling::{RequestOutputKind, SamplingParams};
 use slm_engine::tokenizer::Tokenizer;
 use slm_engine::weights::Weights;
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 fn prompts() -> (String, String) {
     let fixture: serde_json::Value = serde_json::from_str(
@@ -40,53 +42,17 @@ fn tokens(output: &RequestOutput) -> &[u32] {
     &output.outputs[0].token_ids
 }
 
-/// Runs requests to the end and returns each request's generated tokens by request id.
-fn run_to_the_end(engine: &mut Engine<'_>) -> Vec<(u64, Vec<u32>)> {
-    let mut finished = Vec::new();
-    for _ in 0..40 {
-        for output in engine.step().unwrap() {
-            if output.finished {
-                finished.push((output.request_id, tokens(&output).to_vec()));
-            }
-        }
-        if !engine.has_requests() {
-            return finished;
+/// Reads a request's outputs until it stops and returns its final output.
+fn to_the_end(
+    engine: &mut AsyncLLM,
+    collector: &slm_engine::engine::RequestOutputCollector,
+) -> RequestOutput {
+    loop {
+        let output = engine.get(collector).unwrap();
+        if output.finished {
+            return output;
         }
     }
-    finished
-}
-
-#[test]
-fn two_requests_share_steps_and_generate_what_each_generates_alone() {
-    let (first, second) = prompts();
-    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
-    let weights = Weights::from_gguf(&gguf).unwrap();
-
-    let mut alone = Vec::new();
-    for prompt in [&first, &second] {
-        let model = models::from_gguf(&gguf, &weights).unwrap();
-        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-        let mut engine = Engine::new(model, tokenizer, &config(None)).unwrap();
-        let request_id = engine.add_request(prompt, greedy(4)).unwrap();
-        let finished = run_to_the_end(&mut engine);
-        assert_eq!(finished.len(), 1);
-        assert_eq!(finished[0].0, request_id);
-        alone.push(finished[0].1.clone());
-    }
-
-    let model = models::from_gguf(&gguf, &weights).unwrap();
-    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(model, tokenizer, &config(Some(8))).unwrap();
-    let first_id = engine.add_request(&first, greedy(4)).unwrap();
-    let second_id = engine.add_request(&second, greedy(4)).unwrap();
-    let mut finished = run_to_the_end(&mut engine);
-    finished.sort_by_key(|&(id, _)| id);
-    assert_eq!(finished.len(), 2, "both requests finish");
-    assert_eq!(finished[0].0, first_id);
-    assert_eq!(finished[1].0, second_id);
-    assert_eq!(finished[0].1, alone[0]);
-    assert_eq!(finished[1].1, alone[1]);
-    assert_eq!(engine.get_num_unfinished_requests(), 0);
 }
 
 #[test]
@@ -96,7 +62,7 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
     let weights = Weights::from_gguf(&gguf).unwrap();
     let model = models::from_gguf(&gguf, &weights).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(model, tokenizer, &config(Some(8))).unwrap();
+    let mut engine = AsyncLLM::new(model, tokenizer, &config(Some(8))).unwrap();
     assert_eq!(engine.config().scheduler.max_num_batched_tokens, 8);
 
     let params = SamplingParams {
@@ -134,7 +100,6 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
         err.to_string(),
         "sampling: temperature is below 0; use 0 for the most likely token"
     );
-    assert!(!engine.has_requests());
 }
 
 #[test]
@@ -143,7 +108,7 @@ fn a_seeded_request_repeats_its_tokens_and_generate_all_matches_streaming() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let new_engine = || {
-        Engine::new(
+        AsyncLLM::new(
             models::from_gguf(&gguf, &weights).unwrap(),
             Tokenizer::from_gguf(&gguf).unwrap(),
             &config(Some(8)),
@@ -185,7 +150,7 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
     let weights = Weights::from_gguf(&gguf).unwrap();
     let model = models::from_gguf(&gguf, &weights).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(model, tokenizer, &config(Some(8))).unwrap();
+    let mut engine = AsyncLLM::new(model, tokenizer, &config(Some(8))).unwrap();
     let base = SamplingParams {
         temperature: 0.0,
         max_tokens: 4,
@@ -233,71 +198,17 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
 }
 
 #[test]
-fn one_step_serves_every_request_and_its_outputs_are_read_per_request() {
-    let (first, second) = prompts();
-    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
-    let weights = Weights::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
-        Tokenizer::from_gguf(&gguf).unwrap(),
-        &config(Some(8)),
-    )
-    .unwrap();
-
-    // The caller steps: each step reports every request that produced a token.
-    let first_id = engine.add_request(&first, greedy(2)).unwrap();
-    let second_id = engine.add_request(&second, greedy(2)).unwrap();
-    let mut from_steps = 0;
-    let mut steps = 0;
-    while engine.has_requests() {
-        for output in engine.step().unwrap() {
-            assert!([first_id, second_id].contains(&output.request_id));
-            from_steps += 1;
-        }
-        steps += 1;
-        assert!(steps < 40);
-    }
-    assert_eq!(from_steps, 4);
-    assert!(engine.step().unwrap().is_empty());
-
-    // A stream drives the engine; the outputs of the requests it did not add are kept
-    // for `step` and `output` to hand over.
-    let third_id = engine.add_request(&first, greedy(2)).unwrap();
-    let streamed: Vec<RequestOutput> = engine
-        .generate(&second, greedy(2))
-        .unwrap()
-        .map(|output| output.unwrap())
-        .collect();
-    assert_eq!(streamed.len(), 2);
-    assert_eq!(tokens(&streamed[1]).len(), 2);
-    let mut read = Vec::new();
-    while let Some(output) = engine.output(third_id) {
-        read.push(tokens(&output).to_vec());
-    }
-    read.extend(
-        engine
-            .step()
-            .unwrap()
-            .into_iter()
-            .map(|output| tokens(&output).to_vec()),
-    );
-    assert_eq!(read.len(), 2);
-    assert_eq!(read[1].len(), 2);
-    assert_eq!(engine.get_num_unfinished_requests(), 0);
-}
-
-#[test]
-fn an_aborted_request_ends_its_stream_with_an_abort_output() {
+fn an_aborted_request_ends_with_an_abort_output() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(
+    let mut engine = AsyncLLM::new(
         models::from_gguf(&gguf, &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
     .unwrap();
-    let request_id = engine
+    let collector = engine
         .add_request(
             &prompt,
             SamplingParams {
@@ -308,9 +219,133 @@ fn an_aborted_request_ends_its_stream_with_an_abort_output() {
         )
         .unwrap();
     engine.step().unwrap();
-    engine.abort(&[request_id]);
-    assert!(!engine.has_requests());
+    engine.abort(&[collector.request_id()]);
+    let output = engine.get(&collector).unwrap();
+    assert!(output.finished);
+    assert_eq!(output.outputs[0].finish_reason, Some(FinishReason::Aborted));
     assert_eq!(engine.get_num_unfinished_requests(), 0);
+}
+
+#[test]
+fn two_requests_added_together_are_both_read_to_the_end() {
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = AsyncLLM::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    let a = engine.add_request(&first, greedy(3)).unwrap();
+    let b = engine.add_request(&second, greedy(3)).unwrap();
+    let mut outputs = Vec::new();
+    for collector in [&a, &b] {
+        loop {
+            let output = engine.get(collector).unwrap();
+            let last = output.finished;
+            outputs.push((output.request_id, tokens(&output).to_vec()));
+            if last {
+                break;
+            }
+        }
+    }
+    let finished: Vec<_> = outputs.iter().filter(|(_, t)| t.len() == 3).collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(engine.get_num_unfinished_requests(), 0);
+}
+
+#[test]
+fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run() {
+    use slm_engine::engine::{EngineCore, EngineCoreRequest};
+    use std::time::{Duration, Instant};
+
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let engine_config = config(None).resolve(model.as_ref()).unwrap();
+    let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
+    assert_ne!(client.thread(), std::thread::current().id());
+
+    // Idle: the core waits on its queue and produces nothing.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(outputs.try_recv(), Err(TryRecvError::Empty)));
+    assert!(!thread.is_finished());
+
+    // Requests from another thread are stepped while they run, and each finished request
+    // reports its last token.
+    let sender = std::thread::spawn(move || {
+        for (id, prompt) in [(0u64, first), (1, second)] {
+            let tokens = tokenizer.encode(&prompt).unwrap();
+            client.add_request(EngineCoreRequest {
+                request_id: id,
+                prompt_token_ids: tokens,
+                params: greedy(3),
+            });
+        }
+        client
+    });
+    let started = Instant::now();
+    let mut finished = Vec::new();
+    read_finished(&outputs, &mut finished);
+    let client = sender.join().unwrap();
+    finished.sort();
+    assert_eq!(finished, [(0, 3), (1, 3)]);
+    assert!(started.elapsed() < Duration::from_secs(120));
+
+    // Dropping the last handle closes the queue; the core ends once nothing is left.
+    drop(client);
+    assert!(thread.join().unwrap().is_ok());
+}
+
+/// Reads step outputs until two requests finished, counting their tokens.
+fn read_finished(
+    outputs: &Receiver<Result<slm_engine::engine::EngineCoreOutputs, slm_engine::error::Error>>,
+    finished: &mut Vec<(u64, usize)>,
+) {
+    let mut tokens: HashMap<u64, usize> = HashMap::new();
+    while finished.len() < 2 {
+        let step = outputs.recv().unwrap().unwrap();
+        for output in step.outputs {
+            *tokens.entry(output.request_id).or_default() += output.new_token_ids.len();
+            if output.finished() {
+                finished.push((output.request_id, tokens[&output.request_id]));
+            }
+        }
+    }
+}
+
+#[test]
+fn two_requests_together_generate_what_each_generates_alone() {
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+
+    let mut alone = Vec::new();
+    for prompt in [&first, &second] {
+        let mut engine = AsyncLLM::new(
+            models::from_gguf(&gguf, &weights).unwrap(),
+            Tokenizer::from_gguf(&gguf).unwrap(),
+            &config(None),
+        )
+        .unwrap();
+        alone.push(tokens(&engine.generate_all(prompt, greedy(4)).unwrap()).to_vec());
+    }
+
+    let mut engine = AsyncLLM::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    let a = engine.add_request(&first, greedy(4)).unwrap();
+    let b = engine.add_request(&second, greedy(4)).unwrap();
+    let final_a = to_the_end(&mut engine, &a);
+    let final_b = to_the_end(&mut engine, &b);
+    assert_eq!(tokens(&final_a), alone[0]);
+    assert_eq!(tokens(&final_b), alone[1]);
 }
 
 #[test]
@@ -318,7 +353,7 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(
+    let mut engine = AsyncLLM::new(
         models::from_gguf(&gguf, &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
@@ -383,7 +418,7 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(
+    let mut engine = AsyncLLM::new(
         models::from_gguf(&gguf, &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
@@ -411,57 +446,4 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     );
     // The stop token is part of the output.
     assert_eq!(tokens(&stopped), &tokens(&full)[..4]);
-}
-
-#[test]
-fn the_busy_loop_takes_requests_from_a_queue_and_waits_when_idle() {
-    let (first, second) = prompts();
-    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
-    let weights = Weights::from_gguf(&gguf).unwrap();
-    let mut engine = Engine::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
-        Tokenizer::from_gguf(&gguf).unwrap(),
-        &config(Some(8)),
-    )
-    .unwrap();
-
-    // A closed queue and an idle engine return nothing at once.
-    let (sender, closed) = std::sync::mpsc::channel();
-    drop(sender);
-    assert!(engine.step_with_batch_queue(&closed).unwrap().is_empty());
-
-    // Requests arrive from another thread while the loop runs; the loop ends when the
-    // queue closes and the last request finished.
-    let (sender, requests) = std::sync::mpsc::channel();
-    let sending = std::thread::spawn(move || {
-        sender
-            .send(slm_engine::engine::EngineRequest {
-                prompt: first.clone(),
-                params: greedy(3),
-            })
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        sender
-            .send(slm_engine::engine::EngineRequest {
-                prompt: second.clone(),
-                params: greedy(3),
-            })
-            .unwrap();
-    });
-    let mut finished = Vec::new();
-    let started = std::time::Instant::now();
-    engine
-        .run_busy_loop(&requests, |outputs| {
-            for output in outputs.unwrap() {
-                if output.finished {
-                    finished.push((output.request_id, tokens(&output).to_vec()));
-                }
-            }
-        })
-        .unwrap();
-    sending.join().unwrap();
-    assert_eq!(finished.len(), 2);
-    assert!(finished.iter().all(|(_, tokens)| tokens.len() == 3));
-    assert!(started.elapsed() < std::time::Duration::from_secs(120));
-    assert!(!engine.has_requests());
 }

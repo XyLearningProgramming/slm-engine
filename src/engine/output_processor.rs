@@ -1,13 +1,12 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::engine::sequence::{FinishReason, StopReason};
 use crate::error::Result;
 use crate::sampling::{RequestOutputKind, SamplingParams};
 use crate::tokenizer::Tokenizer;
 
-use super::core::{EngineCoreOutput, EngineCoreOutputs};
+use super::core::EngineCoreOutputs;
 
 /// The output of one completion. A request has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,14 +145,26 @@ struct RequestState {
 /// one before the reader took the last.
 #[derive(Clone, Default)]
 pub struct RequestOutputCollector {
-    output: Rc<RefCell<Option<RequestOutput>>>,
+    request_id: u64,
+    output: Arc<Mutex<Option<RequestOutput>>>,
 }
 
 impl RequestOutputCollector {
+    pub fn new(request_id: u64) -> Self {
+        Self {
+            request_id,
+            output: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
     /// Offers an output without waiting. The reader keeps the collector after the request
     /// finished, so the processor and the reader share it.
     pub fn put(&self, output: RequestOutput, aggregate: bool) {
-        let mut slot = self.output.borrow_mut();
+        let mut slot = self.output.lock().unwrap();
         match slot.as_mut() {
             None => *slot = Some(output),
             Some(earlier) => earlier.add(output, aggregate),
@@ -162,7 +173,7 @@ impl RequestOutputCollector {
 
     /// Takes the output offered, without waiting.
     pub fn get_nowait(&self) -> Option<RequestOutput> {
-        self.output.borrow_mut().take()
+        self.output.lock().unwrap().take()
     }
 }
 
@@ -340,11 +351,4 @@ fn find_stop_string<'a>(
         }
     }
     found
-}
-
-impl EngineCoreOutput {
-    /// Whether the request stopped in this output.
-    pub fn finished(&self) -> bool {
-        self.finish_reason.is_some()
-    }
 }

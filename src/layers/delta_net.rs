@@ -158,12 +158,12 @@ impl DeltaNetScratch {
     }
 }
 
-pub struct GatedDeltaNet<'a> {
-    pub qkv: Linear<'a>,
-    pub gate: Linear<'a>,
-    pub alpha: Linear<'a>,
-    pub beta: Linear<'a>,
-    pub out: Linear<'a>,
+pub struct GatedDeltaNet {
+    pub qkv: Linear,
+    pub gate: Linear,
+    pub alpha: Linear,
+    pub beta: Linear,
+    pub out: Linear,
     pub dt_bias: Vec<f32>,
     pub a: Vec<f32>,
     pub conv_weight: Vec<f32>,
@@ -176,7 +176,7 @@ pub struct GatedDeltaNet<'a> {
     pub eps: f32,
 }
 
-impl GatedDeltaNet<'_> {
+impl GatedDeltaNet {
     /// One layer over the whole step: the projections run for every token, then each sequence's
     /// state is brought forward through its tokens in order. A sequence reads the state from
     /// before the step in one page and writes the new state into its other page, so the state

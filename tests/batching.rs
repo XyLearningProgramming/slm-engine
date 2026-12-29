@@ -129,7 +129,7 @@ fn a_mixed_step_matches_each_sequence_alone() {
 /// Reads a prompt through the scheduler and the runner as the engine does and returns the
 /// logits of its last token and the number of tokens the cache spared.
 fn read_prompt(
-    runner: &mut ModelRunner<'_>,
+    runner: &mut ModelRunner,
     scheduler: &mut slm_engine::engine::Scheduler,
     sequence: &mut Sequence,
 ) -> (Vec<f32>, usize) {

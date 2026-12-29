@@ -6,8 +6,8 @@ use crate::error::Result;
 use crate::models::{Model, ModelInfo};
 
 /// One copy of the model and the caches it runs on; each `forward` is one step.
-pub struct ModelRunner<'a> {
-    model: Box<dyn Model + 'a>,
+pub struct ModelRunner {
+    model: Box<dyn Model>,
     info: ModelInfo,
     config: EngineConfig,
     cache: KVCacheManager,
@@ -47,8 +47,8 @@ impl Step {
     }
 }
 
-impl<'a> ModelRunner<'a> {
-    pub fn new(model: Box<dyn Model + 'a>, config: EngineConfig) -> Result<Self> {
+impl ModelRunner {
+    pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
         let info = model.info();
         let cache = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
         Ok(Self {

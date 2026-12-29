@@ -15,6 +15,6 @@ pub mod tokenizer;
 pub mod weights;
 
 pub use config::{Config, EngineConfig};
-pub use engine::{Engine, RequestOutput};
+pub use engine::{AsyncLLM, RequestOutput};
 pub use error::{Error, Result};
 pub use sampling::{Rng, SamplingParams};

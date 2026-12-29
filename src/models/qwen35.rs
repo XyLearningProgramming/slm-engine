@@ -81,18 +81,18 @@ impl Qwen35Config {
     }
 }
 
-enum Mixer<'a> {
-    Attention(GatedAttention<'a>),
-    Delta(GatedDeltaNet<'a>),
+enum Mixer {
+    Attention(GatedAttention),
+    Delta(GatedDeltaNet),
 }
 
-struct DecoderBlock<'a> {
+struct DecoderBlock {
     attn_norm: RmsNorm,
-    mixer: Mixer<'a>,
+    mixer: Mixer,
     post_norm: RmsNorm,
-    ffn_gate: Linear<'a>,
-    ffn_up: Linear<'a>,
-    ffn_down: Linear<'a>,
+    ffn_gate: Linear,
+    ffn_up: Linear,
+    ffn_down: Linear,
 }
 
 struct Scratch {
@@ -152,19 +152,19 @@ impl Scratch {
     }
 }
 
-pub struct Qwen35<'a> {
+pub struct Qwen35 {
     config: Qwen35Config,
-    embed: EmbedHead<'a>,
+    embed: EmbedHead,
     output_norm: RmsNorm,
-    blocks: Vec<DecoderBlock<'a>>,
+    blocks: Vec<DecoderBlock>,
     n_attn: usize,
     n_delta: usize,
     scratch: Scratch,
     model_bytes: u64,
 }
 
-impl<'a> Qwen35<'a> {
-    pub fn new(config: Qwen35Config, weights: &'a Weights) -> Result<Self> {
+impl Qwen35 {
+    pub fn new(config: Qwen35Config, weights: &Weights) -> Result<Self> {
         let embd = config.embedding_length as usize;
         let ffn = config.feed_forward_length as usize;
         let eps = config.attention_layer_norm_rms_epsilon;
@@ -291,7 +291,7 @@ impl<'a> Qwen35<'a> {
     }
 }
 
-impl Model for Qwen35<'_> {
+impl Model for Qwen35 {
     fn info(&self) -> ModelInfo {
         ModelInfo {
             context_length: self.config.context_length,
@@ -433,12 +433,7 @@ fn add(x: &mut [f32], o: &[f32]) {
     }
 }
 
-fn check<'a>(
-    weights: &'a Weights,
-    name: &str,
-    in_dim: usize,
-    out_dim: usize,
-) -> Result<Tensor<'a>> {
+fn check(weights: &Weights, name: &str, in_dim: usize, out_dim: usize) -> Result<Tensor> {
     let t = weights.get(name)?;
     if t.in_dim() != in_dim || t.out_dim() != out_dim {
         return Err(Error::ModelConfig(format!(

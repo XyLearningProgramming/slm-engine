@@ -7,7 +7,7 @@ const QK8_0: usize = 32;
 
 /// `out[tokens][out_dim]` is `x[tokens][in_dim]` times the weight rows: each token's activations are
 /// rounded once, and every weight row is read once for all the tokens.
-pub fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: Tensor) {
+pub fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
     let in_dim = weight.in_dim();
     let out_dim = weight.out_dim();
     assert_eq!(
@@ -45,7 +45,7 @@ trait RowDot {
     fn dot(row: &[u8], activations: &Self::Activations) -> f32;
 }
 
-fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight: Tensor) {
+fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
     let in_dim = weight.in_dim();
     let out_dim = weight.out_dim();
     let activations: Vec<Q::Activations> = (0..tokens)
@@ -462,13 +462,13 @@ mod tests {
             .flatten()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let weight = Tensor::from_parts(Quant::F32, 4, 2, &bytes);
+        let weight = Tensor::from_parts(Quant::F32, 4, 2, bytes.to_vec());
         let x: Vec<f32> = (0..12).map(|i| i as f32 * 0.25).collect();
         let mut out = vec![0.0; 6];
-        matmul(&mut out, &x, 3, weight);
+        matmul(&mut out, &x, 3, &weight);
         for t in 0..3 {
             let mut one = vec![0.0; 2];
-            matmul(&mut one, &x[t * 4..][..4], 1, weight);
+            matmul(&mut one, &x[t * 4..][..4], 1, &weight);
             assert_eq!(one, out[t * 2..][..2], "token {t}");
         }
         assert_eq!(out[0], 0.25 * -2.0 + 0.5 * 3.0 + 0.75 * 0.5);

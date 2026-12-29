@@ -47,15 +47,28 @@ impl Quant {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Tensor<'a> {
+/// The bytes behind tensors: the file's memory map, or a buffer in tests. It is shared, so a
+/// tensor owns its view of them and a model holding tensors can move to another thread.
+#[derive(Clone)]
+struct Bytes(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl Bytes {
+    fn get(&self) -> &[u8] {
+        AsRef::<[u8]>::as_ref(&*self.0)
+    }
+}
+
+#[derive(Clone)]
+pub struct Tensor {
+    data: Bytes,
+    start: usize,
+    len: usize,
     format: Quant,
     in_dim: usize,
     out_dim: usize,
-    bytes: &'a [u8],
 }
 
-impl<'a> Tensor<'a> {
+impl Tensor {
     pub fn format(&self) -> Quant {
         self.format
     }
@@ -68,32 +81,30 @@ impl<'a> Tensor<'a> {
         self.out_dim
     }
 
-    pub fn bytes(&self) -> &'a [u8] {
-        self.bytes
+    pub fn bytes(&self) -> &[u8] {
+        &self.data.get()[self.start..][..self.len]
     }
 
-    pub fn row(&self, r: usize) -> &'a [u8] {
+    pub fn row(&self, r: usize) -> &[u8] {
         let len = self.row_len();
-        &self.bytes[r * len..][..len]
+        &self.bytes()[r * len..][..len]
     }
 
     #[cfg(test)]
-    pub(crate) fn from_parts(
-        format: Quant,
-        in_dim: usize,
-        out_dim: usize,
-        bytes: &'a [u8],
-    ) -> Self {
+    pub(crate) fn from_parts(format: Quant, in_dim: usize, out_dim: usize, bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
         Self {
+            data: Bytes(std::sync::Arc::new(bytes)),
+            start: 0,
+            len,
             format,
             in_dim,
             out_dim,
-            bytes,
         }
     }
 
-    pub fn rows(&self) -> impl Iterator<Item = &'a [u8]> {
-        self.bytes.chunks_exact(self.row_len())
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        self.bytes().chunks_exact(self.row_len())
     }
 
     fn row_len(&self) -> usize {
@@ -110,7 +121,7 @@ struct Entry {
 }
 
 pub struct Weights {
-    data: Mmap,
+    data: Bytes,
     tensors: HashMap<String, Entry>,
 }
 
@@ -118,10 +129,10 @@ impl Weights {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let file = std::fs::File::open(gguf.path())?;
         // The file is never modified while it is mapped.
-        let data = unsafe { Mmap::map(&file)? };
+        let data = Bytes(std::sync::Arc::new(unsafe { Mmap::map(&file)? }));
         let data_start = usize::try_from(gguf.data_offset())
             .map_err(|_| Error::Gguf("the data offset overflows usize".into()))?;
-        if data_start > data.len() {
+        if data_start > data.get().len() {
             return Err(Error::Gguf(
                 "the tensor data starts past the end of the file".into(),
             ));
@@ -167,7 +178,10 @@ impl Weights {
                         .map_err(|_| Error::Gguf("a tensor offset overflows usize".into()))?,
                 )
                 .ok_or_else(|| Error::Gguf(format!("`{}` overflows its offset", t.name)))?;
-            if start.checked_add(len).is_none_or(|end| end > data.len()) {
+            if start
+                .checked_add(len)
+                .is_none_or(|end| end > data.get().len())
+            {
                 return Err(Error::Gguf(format!("`{}` overruns the file", t.name)));
             }
             if tensors
@@ -190,16 +204,18 @@ impl Weights {
         Ok(Self { data, tensors })
     }
 
-    pub fn get(&self, name: &str) -> Result<Tensor<'_>> {
+    pub fn get(&self, name: &str) -> Result<Tensor> {
         let e = self
             .tensors
             .get(name)
             .ok_or_else(|| Error::Gguf(format!("no tensor `{name}`")))?;
         Ok(Tensor {
+            data: self.data.clone(),
+            start: e.start,
+            len: e.len,
             format: e.format,
             in_dim: e.in_dim,
             out_dim: e.out_dim,
-            bytes: &self.data[e.start..e.start + e.len],
         })
     }
 
