@@ -71,7 +71,7 @@ Layout rules:
 - `Engine` is the single public entry type; no separate `LLM` wrapper.
 - `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.
 - Dot products follow llama.cpp's CPU path: the activations are rounded to 8-bit integers per 256 values and multiplied with integer arithmetic; the attention key/value cache is 16-bit by default.
-- A weight format is chosen once per operation from `Quant`, and each format is one type behind the kernels' `Quantized` trait (block sizes, activation rounding, row dot, dequantization); `matmul` and `dequantize` share one generic driver over that trait. The block sizes come from `Quant`.
+- A weight format is chosen once per operation from `Quant`, and each format is one type behind two kernel traits: `RowDot` (block bytes, activation rounding, row dot) drives `matmul` and `Dequantize` (block sizes, dequantization) drives `dequantize`, each through one generic driver. The block sizes come from `Quant`.
 - `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and a splitting rule supplied by the model: `Tokenizer::from_gguf(gguf, pattern)`, `encode`, `decode`. Chat templates are rendered by the caller.
 - Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
 - `metrics` defines and records metrics only; no HTTP endpoint.
