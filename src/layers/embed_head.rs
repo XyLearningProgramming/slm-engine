@@ -14,8 +14,8 @@ impl<'a> EmbedHead<'a> {
         kernels::dequantize(self.weight.row(token as usize), self.weight.format(), out);
     }
 
-    pub fn logits(&self, out: &mut [f32], x: &[f32]) {
-        kernels::matmul(out, x, self.weight);
+    pub fn logits(&self, out: &mut [f32], x: &[f32], tokens: usize) {
+        kernels::matmul(out, x, tokens, self.weight);
     }
 
     pub fn in_dim(&self) -> usize {

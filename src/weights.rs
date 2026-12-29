@@ -77,6 +77,21 @@ impl<'a> Tensor<'a> {
         &self.bytes[r * len..][..len]
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        format: Quant,
+        in_dim: usize,
+        out_dim: usize,
+        bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            format,
+            in_dim,
+            out_dim,
+            bytes,
+        }
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = &'a [u8]> {
         self.bytes.chunks_exact(self.row_len())
     }

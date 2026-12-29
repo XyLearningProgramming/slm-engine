@@ -1,4 +1,5 @@
 mod activation;
+mod attention;
 mod dequantize;
 mod formats;
 mod matmul;
@@ -8,6 +9,7 @@ mod norm;
 mod fixtures;
 
 pub use activation::{sigmoid, silu, softplus};
+pub use attention::{attention, kv_store};
 pub use dequantize::dequantize;
 pub use matmul::{dot_f32, matmul};
 pub use norm::{l2_norm, rms_norm};

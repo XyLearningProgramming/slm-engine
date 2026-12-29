@@ -6,6 +6,7 @@ pub enum Error {
     Gguf(String),
     Tokenizer(String),
     Hub(String),
+    Cache(String),
     ModelConfig(String),
     Sampling(String),
 }
@@ -17,6 +18,7 @@ impl fmt::Display for Error {
             Self::Gguf(e) => write!(f, "gguf: {e}"),
             Self::Tokenizer(e) => write!(f, "tokenizer: {e}"),
             Self::Hub(e) => write!(f, "hub: {e}"),
+            Self::Cache(e) => write!(f, "cache: {e}"),
             Self::ModelConfig(e) => write!(f, "model config: {e}"),
             Self::Sampling(e) => write!(f, "sampling: {e}"),
         }

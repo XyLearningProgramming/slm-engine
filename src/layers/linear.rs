@@ -10,7 +10,7 @@ impl<'a> Linear<'a> {
         Self { weight }
     }
 
-    pub fn forward(&self, out: &mut [f32], x: &[f32]) {
-        kernels::matmul(out, x, self.weight);
+    pub fn forward(&self, out: &mut [f32], x: &[f32], tokens: usize) {
+        kernels::matmul(out, x, tokens, self.weight);
     }
 }

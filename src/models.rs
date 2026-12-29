@@ -1,42 +1,40 @@
 pub mod qwen35;
 
+use crate::engine::{CacheSpec, CacheStore, ForwardContext};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
-use crate::models::qwen35::{Qwen35, Qwen35Caches, Qwen35Config};
-use crate::tokenizer::Tokenizer;
+use crate::models::qwen35::{Qwen35, Qwen35Config};
 use crate::weights::Weights;
 
-pub enum Model<'a> {
-    Qwen35(Qwen35<'a>),
+/// A loaded model: its layers, built from its config and the weights.
+pub trait Model {
+    fn info(&self) -> ModelInfo;
+
+    fn cache_specs(&self) -> Vec<CacheSpec>;
+
+    /// Runs one step over the tokens in `ctx` and writes one row of `vocab_size` logits into
+    /// `logits` for every entry of `ctx.logits_indices`.
+    fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]);
 }
 
-impl<'a> Model<'a> {
-    pub fn from_gguf(gguf: &Gguf, weights: &'a Weights) -> Result<Self> {
-        match gguf.string("general.architecture")? {
-            "qwen35" => {
-                let config = Qwen35Config::from_gguf(gguf)?;
-                Ok(Self::Qwen35(Qwen35::new(config, weights)?))
-            }
-            architecture => Err(Error::ModelConfig(format!(
-                "general.architecture `{architecture}`, only `qwen35` is supported"
-            ))),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// The longest sequence the model was built for, in tokens.
+    pub context_length: u32,
+    /// The token that ends the model's output.
+    pub eos_token_id: u32,
+    pub vocab_size: u32,
+}
 
-    pub fn forward(
-        &self,
-        tokens: &[u32],
-        start_pos: u32,
-        caches: &mut Qwen35Caches,
-    ) -> Result<Vec<f32>> {
-        match self {
-            Self::Qwen35(model) => model.forward(tokens, start_pos, caches),
-        }
-    }
-
-    pub fn tokenizer(&self, gguf: &Gguf) -> Result<Tokenizer> {
-        match self {
-            Self::Qwen35(_) => qwen35::tokenizer(gguf),
-        }
+/// Builds the model that the file's `general.architecture` names.
+pub fn from_gguf<'a>(gguf: &Gguf, weights: &'a Weights) -> Result<Box<dyn Model + 'a>> {
+    match gguf.string("general.architecture")? {
+        "qwen35" => Ok(Box::new(Qwen35::new(
+            Qwen35Config::from_gguf(gguf)?,
+            weights,
+        )?)),
+        architecture => Err(Error::ModelConfig(format!(
+            "general.architecture `{architecture}`, only `qwen35` is supported"
+        ))),
     }
 }

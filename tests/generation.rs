@@ -1,9 +1,14 @@
 use serde_json::Value;
+use slm_engine::config::Config;
+use slm_engine::engine::ModelRunner;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
-use slm_engine::models::Model;
-use slm_engine::models::qwen35::{self, Qwen35Caches};
+use slm_engine::models::{self, qwen35};
 use slm_engine::weights::Weights;
+
+mod common;
+
+use common::prefill;
 
 const CLEAR_GAP: f64 = 0.3;
 const MEDIAN_DRIFT: f64 = 0.05;
@@ -23,8 +28,10 @@ fn matches_llama_cpp_token_by_token() {
     .unwrap();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = Model::from_gguf(&gguf, &weights).unwrap();
-    let Model::Qwen35(m) = &model;
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    drop(gguf);
+    let config = Config::default();
+    let mut runner = ModelRunner::new(model, &config).unwrap();
 
     let mut drifts = Vec::new();
     let mut disagreements = Vec::new();
@@ -34,18 +41,16 @@ fn matches_llama_cpp_token_by_token() {
         let prompt_ids = ids(case, "prompt_ids");
         let reference = ids(case, "tokens");
 
-        let mut caches = Qwen35Caches::new(m.config());
-        let mut logits = m.forward(&prompt_ids, 0, &mut caches).unwrap();
-        let positions = prompt_ids.len() as u32..;
-        for (pos, (step, (&token, top))) in
-            positions.zip(reference.iter().zip(top(case)).enumerate())
-        {
-            let ours = top_choice(&logits);
+        let mut sequence = runner.add(prompt_ids).unwrap();
+        let mut logits_row = prefill(&mut runner, &mut sequence);
+        for (step, (&token, top)) in reference.iter().zip(top(case)).enumerate() {
+            let logits = runner.logits(logits_row);
+            let ours = top_choice(logits);
             let theirs = Choice {
                 id: top[0][0].as_u64().unwrap() as u32,
                 logprob: top[0][1].as_f64().unwrap(),
             };
-            drifts.push((logprob(&logits, theirs.id) - theirs.logprob).abs());
+            drifts.push((logprob(logits, theirs.id) - theirs.logprob).abs());
             let gap = match top.get(1) {
                 Some(second) => theirs.logprob - second[1].as_f64().unwrap(),
                 None => f64::INFINITY,
@@ -62,10 +67,13 @@ fn matches_llama_cpp_token_by_token() {
                     ours.id, ours.logprob, theirs.id, theirs.logprob
                 ));
             }
-            logits = m
-                .forward(std::slice::from_ref(&token), pos, &mut caches)
+            sequence.push(token);
+            let done = runner
+                .forward(std::slice::from_mut(&mut sequence), &[1])
                 .unwrap();
+            logits_row = done[0].1;
         }
+        runner.remove(sequence);
     }
 
     drifts.sort_by(f64::total_cmp);

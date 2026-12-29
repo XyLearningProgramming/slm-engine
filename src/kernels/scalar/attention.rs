@@ -1,0 +1,331 @@
+use crate::kernels::{CacheFormat, KvLayout, KvView, sigmoid};
+use half::f16;
+
+/// One storage format of the key/value cache: how a token's keys and values are packed, and
+/// how one query head reads them back.
+trait CacheValues {
+    fn pack(dst: &mut [u8], src: &[f32]);
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        out: &mut [f32],
+        q: &[f32],
+        cache: &KvView,
+        kv: usize,
+        block_table: &[u32],
+        end: usize,
+        scale: f32,
+        work: &mut [f32],
+    );
+}
+
+struct F16;
+
+impl CacheValues for F16 {
+    fn pack(dst: &mut [u8], src: &[f32]) {
+        for (bytes, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+            bytes.copy_from_slice(&f16::from_f32(value).to_le_bytes());
+        }
+    }
+
+    fn attend(
+        out: &mut [f32],
+        q: &[f32],
+        cache: &KvView,
+        kv: usize,
+        block_table: &[u32],
+        end: usize,
+        scale: f32,
+        work: &mut [f32],
+    ) {
+        let hd = cache.layout.head_dim;
+        let (query, gate) = q.split_at(hd);
+        let (vkq, rounded) = work.split_at_mut(hd);
+        for (r, &value) in rounded.iter_mut().zip(query) {
+            *r = f16::from_f32(value).to_f32();
+        }
+        vkq.fill(0.0);
+        let head_bytes = hd * cache.layout.format.bytes_per_value();
+        let mut m = f32::NEG_INFINITY;
+        let mut sum = 0.0f32;
+        for t in 0..=end {
+            let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
+            let keys = &cache.k[offset..][..head_bytes];
+            let mut dot = 0.0f64;
+            for (i, &r) in rounded.iter().enumerate() {
+                dot += f64::from(value(keys, i) * r);
+            }
+            let score = dot as f32 * scale;
+            let (ms, vs);
+            if score > m {
+                let old = m;
+                m = score;
+                ms = (old - m).exp();
+                vs = 1.0;
+                for value in vkq.iter_mut() {
+                    *value *= ms;
+                }
+            } else {
+                ms = 1.0;
+                vs = (score - m).exp();
+            }
+            let values = &cache.v[offset..][..head_bytes];
+            for (i, acc) in vkq.iter_mut().enumerate() {
+                *acc += value(values, i) * vs;
+            }
+            sum = sum * ms + vs;
+        }
+        let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+        for i in 0..hd {
+            out[i] = vkq[i] * inv * sigmoid(gate[i]);
+        }
+    }
+}
+
+fn value(bytes: &[u8], i: usize) -> f32 {
+    f16::from_bits(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])).to_f32()
+}
+
+/// Writes the keys and values of the tokens at positions `first_pos..` into a sequence's cache
+/// rows. `k_rows` and `v_rows` hold one row of `n_kv_heads * head_dim` values per token.
+pub fn kv_store(
+    k: &mut [u8],
+    v: &mut [u8],
+    layout: &KvLayout,
+    block_table: &[u32],
+    first_pos: usize,
+    k_rows: &[f32],
+    v_rows: &[f32],
+) {
+    let row = layout.n_kv_heads * layout.head_dim;
+    let tokens = k_rows.len() / row;
+    assert_eq!(k_rows.len(), tokens * row, "the key rows are not whole");
+    assert_eq!(v_rows.len(), k_rows.len(), "the key and value rows differ");
+    let bytes = layout.row_bytes();
+    for t in 0..tokens {
+        let offset = layout.row_offset(block_table, first_pos + t);
+        match layout.format {
+            CacheFormat::F16 => {
+                F16::pack(&mut k[offset..][..bytes], &k_rows[t * row..][..row]);
+                F16::pack(&mut v[offset..][..bytes], &v_rows[t * row..][..row]);
+            }
+        }
+    }
+}
+
+/// Attention of one sequence over its own cache. `q` holds, per query token and head, the query
+/// followed by its gate: `[q_len][n_heads][2 * head_dim]`; `out` receives
+/// `[q_len][n_heads][head_dim]`, each head scaled by `sigmoid(gate)`. Query token `i` of the
+/// chunk attends to positions `0..=seq_len - q_len + i`, so a decoding sequence passes one
+/// query token and a prefilling one passes its chunk. `work` holds `2 * head_dim` values.
+pub fn attention(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    n_heads: usize,
+    block_table: &[u32],
+    seq_len: usize,
+    work: &mut [f32],
+) {
+    let hd = cache.layout.head_dim;
+    let per_token = n_heads * 2 * hd;
+    let q_len = q.len() / per_token;
+    assert_eq!(q.len(), q_len * per_token, "the query rows are not whole");
+    assert!(
+        q_len > 0 && q_len <= seq_len,
+        "a chunk of {q_len} query tokens cannot attend to a sequence of {seq_len} tokens"
+    );
+    assert_eq!(
+        out.len(),
+        q_len * n_heads * hd,
+        "the output rows differ from the query rows"
+    );
+    assert_eq!(
+        work.len(),
+        2 * hd,
+        "the work buffer holds {} values, not {}",
+        work.len(),
+        2 * hd
+    );
+    let group = n_heads / cache.layout.n_kv_heads;
+    assert_eq!(
+        group * cache.layout.n_kv_heads,
+        n_heads,
+        "{n_heads} query heads do not divide evenly over {} key/value heads",
+        cache.layout.n_kv_heads
+    );
+    let scale = 1.0 / (hd as f32).sqrt();
+    for i in 0..q_len {
+        let end = seq_len - q_len + i;
+        for h in 0..n_heads {
+            let row = (i * n_heads + h) * hd;
+            match cache.layout.format {
+                CacheFormat::F16 => F16::attend(
+                    &mut out[row..row + hd],
+                    &q[row * 2..row * 2 + 2 * hd],
+                    cache,
+                    h / group,
+                    block_table,
+                    end,
+                    scale,
+                    work,
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KV_HEADS: usize = 1;
+    const HEADS: usize = 2;
+    const HD: usize = 4;
+    const BLOCK_TOKENS: usize = 2;
+
+    fn layout() -> KvLayout {
+        KvLayout {
+            n_kv_heads: KV_HEADS,
+            head_dim: HD,
+            block_tokens: BLOCK_TOKENS,
+            format: CacheFormat::F16,
+        }
+    }
+
+    fn table() -> Vec<u32> {
+        vec![2, 0, 1]
+    }
+
+    fn slab(blocks: usize) -> Vec<u8> {
+        vec![0; blocks * layout().block_bytes()]
+    }
+
+    fn keys(pos: usize) -> Vec<f32> {
+        (0..KV_HEADS * HD)
+            .map(|i| ((pos + 1) * 10 + i) as f32 * 0.25 - 3.0)
+            .collect()
+    }
+
+    fn query(pos: usize) -> Vec<f32> {
+        (0..HEADS * 2 * HD)
+            .map(|i| ((pos + 3) * 7 + i) as f32 * 0.5 - 4.0)
+            .collect()
+    }
+
+    fn store(k: &mut [u8], v: &mut [u8], tokens: usize) {
+        let mut k_rows = Vec::new();
+        let mut v_rows = Vec::new();
+        for pos in 0..tokens {
+            k_rows.extend(keys(pos));
+            v_rows.extend(keys(pos + 100));
+        }
+        kv_store(k, v, &layout(), &table(), 0, &k_rows, &v_rows);
+    }
+
+    fn attend(q: &[f32], k: &[u8], v: &[u8], seq_len: usize) -> Vec<f32> {
+        let rows = q.len() / (HEADS * 2 * HD);
+        let mut out = vec![0.0; rows * HEADS * HD];
+        let mut work = vec![0.0; 2 * HD];
+        attention(
+            &mut out,
+            q,
+            &KvView {
+                k,
+                v,
+                layout: layout(),
+            },
+            HEADS,
+            &table(),
+            seq_len,
+            &mut work,
+        );
+        out
+    }
+
+    #[test]
+    fn packs_rows_as_f16() {
+        let mut k = slab(3);
+        let mut v = slab(3);
+        let row = vec![0.5, -0.25, 2.0, 1.0];
+        kv_store(&mut k, &mut v, &layout(), &table(), 3, &row, &row);
+        let expected: Vec<u8> = row
+            .iter()
+            .flat_map(|&x| f16::from_f32(x).to_le_bytes())
+            .collect();
+        let offset = layout().row_offset(&table(), 3);
+        assert_eq!(&k[offset..][..8], &expected[..]);
+        assert_eq!(&v[offset..][..8], &expected[..]);
+    }
+
+    #[test]
+    fn a_chunk_equals_the_same_tokens_one_at_a_time() {
+        let mut k = slab(3);
+        let mut v = slab(3);
+        store(&mut k, &mut v, 6);
+        let mut chunk = query(4);
+        chunk.extend(query(5));
+        let together = attend(&chunk, &k, &v, 6);
+        let mut apart = attend(&query(4), &k, &v, 5);
+        apart.extend(attend(&query(5), &k, &v, 6));
+        assert_eq!(together, apart);
+    }
+
+    #[test]
+    fn a_chunk_reads_no_position_after_its_own() {
+        let mut k = slab(3);
+        let mut v = slab(3);
+        store(&mut k, &mut v, 6);
+        let mut chunk = query(2);
+        chunk.extend(query(3));
+        let before = attend(&chunk, &k, &v, 4);
+        let mut k_rows = Vec::new();
+        let mut v_rows = Vec::new();
+        for pos in 4..6 {
+            k_rows.extend(keys(pos + 7));
+            v_rows.extend(keys(pos + 70));
+        }
+        kv_store(&mut k, &mut v, &layout(), &table(), 4, &k_rows, &v_rows);
+        assert_eq!(before, attend(&chunk, &k, &v, 4));
+    }
+
+    #[test]
+    fn matches_a_hand_computed_softmax() {
+        let mut k = slab(3);
+        let mut v = slab(3);
+        store(&mut k, &mut v, 4);
+        let q = query(3);
+        let got = attend(&q, &k, &v, 4);
+        let scale = 1.0 / (HD as f64).sqrt();
+        for h in 0..HEADS {
+            let query: Vec<f64> = (0..HD)
+                .map(|i| f16::from_f32(q[h * 2 * HD + i]).to_f32() as f64)
+                .collect();
+            let scores: Vec<f64> = (0..4)
+                .map(|pos| {
+                    keys(pos)
+                        .iter()
+                        .zip(&query)
+                        .map(|(&k, &q)| f64::from(k * q as f32))
+                        .sum::<f64>()
+                        * scale
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            let gate: Vec<f64> = (0..HD)
+                .map(|i| 1.0 / (1.0 + (-(q[h * 2 * HD + HD + i] as f64)).exp()))
+                .collect();
+            for i in 0..HD {
+                let mut expected = 0.0;
+                for (pos, &weight) in weights.iter().enumerate() {
+                    let v = f16::from_f32(keys(pos + 100)[i]).to_f32() as f64;
+                    expected += weight / total * v;
+                }
+                expected *= gate[i];
+                let delta = (expected - got[h * HD + i] as f64).abs();
+                assert!(delta < 1e-5, "head {h}, value {i}: {delta}");
+            }
+        }
+    }
+}

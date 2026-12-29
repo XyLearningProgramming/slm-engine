@@ -33,7 +33,7 @@ slm-engine/
 │   │   └── context.rs          # ForwardContext
 │   ├── layers.rs
 │   ├── layers/
-│   │   ├── attention.rs        # gated attention with key/value cache
+│   │   ├── attention.rs        # gated attention over the key/value blocks
 │   │   ├── delta_net.rs        # linear attention with per-request state
 │   │   ├── activation.rs
 │   │   ├── embed_head.rs
@@ -41,12 +41,13 @@ slm-engine/
 │   │   ├── linear.rs
 │   │   ├── rotary_embedding.rs
 │   │   └── sampler.rs
-│   ├── models.rs
+│   ├── models.rs              # Model trait and registry
 │   ├── models/
 │   │   └── qwen35.rs           # qwen3.rs next
-│   ├── kernels.rs              # safe API + CPU dispatch
+│   ├── kernels.rs              # safe API: cache format and key/value layout, CPU dispatch
 │   ├── kernels/
 │   │   ├── scalar.rs           # reference implementation
+│   │   ├── scalar/             # one file per kernel
 │   │   └── avx2.rs             # 256-bit AVX2 + FMA
 │   ├── gguf.rs                 # GGUF metadata and tensor headers
 │   ├── hub.rs                  # Hugging Face cache and download
@@ -57,7 +58,9 @@ slm-engine/
 │   ├── Cargo.toml
 │   └── src/main.rs            # test CLI: generate / bench
 ├── tests/
+│   ├── common/                # helpers shared by the integration tests
 │   ├── fixtures/
+│   ├── batching.rs            # chunked and mixed steps equal one-token steps
 │   └── engine.rs
 └── benches/
     └── generation.rs
@@ -72,12 +75,16 @@ Layout rules:
 - `kernels` picks scalar or AVX2+FMA at runtime; scalar is the reference path. No global `target-cpu=native` or AVX2 compile flags.
 - Dot products follow llama.cpp's CPU path: the activations are rounded to 8-bit integers per 256 values and multiplied with integer arithmetic; the attention key/value cache is 16-bit by default.
 - A weight format is chosen once per operation from `Quant`, and each format is one type behind two kernel traits: `RowDot` (block bytes, activation rounding, row dot) drives `matmul` and `Dequantize` (block sizes, dequantization) drives `dequantize`, each through one generic driver. The block sizes come from `Quant`.
-- `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and a splitting rule supplied by the model: `Tokenizer::from_gguf(gguf, pattern)`, `encode`, `decode`. Chat templates are rendered by the caller.
+- `tokenizer` builds a byte-level BPE tokenizer from the GGUF file's tokenizer metadata and the splitting rule named in `tokenizer.ggml.pre`, which `tokenizer.rs` keeps a table of: `Tokenizer::from_gguf(gguf)`, `encode`, `decode`. Chat templates are rendered by the caller.
 - The weights stay in one read-only memory map and are never copied; the `Gguf` header is read only while loading and is dropped once the model and tokenizer are built, since it holds the tokenizer strings (32 MiB for Qwen3.5-0.8B, measured 2026-12-29).
-- Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model file and its tokenizer splitting rule live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` only builds a tokenizer from GGUF metadata and a rule it is given.
+- Domain cleanliness: a module holds only what belongs to its own area, and a generic module carries no knowledge of a specific model. Example: the Qwen3.5 model and the default model file live in `models/qwen35.rs`; `hub.rs` only downloads and caches, and `tokenizer.rs` builds a tokenizer from the GGUF metadata and the splitting rule it keeps under the name used in `tokenizer.ggml.pre`.
 - `metrics` defines and records metrics only; no HTTP endpoint.
 - `#![deny(unsafe_code)]` stays at the crate root; only the `weights` and `kernels` modules allow unsafe code, locally.
-- `models::Model` is an enum, one variant per supported model, chosen by `general.architecture` from the GGUF file, as vLLM's registry does. `Model::from_gguf(gguf, weights)` builds that model's config from the file and hands the config and the weights to the model's constructor (`Qwen35::new(config, weights)`), as vLLM and transformers build a model from its config; the model itself never reads the file. The engine owns the tokenizer and asks the loaded model for its splitting rule. `Config` holds engine settings only; a model's own config comes from its GGUF file.
+- `models::Model` is a trait (`info`, `cache_specs`, `forward`) that a model file implements. `models::from_gguf(gguf, weights)` builds the model named by `general.architecture` and returns it as `Box<dyn Model>`, as vLLM's registry returns one model object. It builds that model's config from the file and hands the config and the weights to the model's constructor (`Qwen35::new(config, weights)`); the model itself never reads the file. A model is its config, its layers and a forward over one step; it holds no tokenizer and owns no cache. `Config` holds engine settings only; a model's own config comes from its GGUF file.
+- `Model::forward` runs one step: the tokens of several sequences, grouped by sequence in a `ForwardContext` (`tokens`, `positions`, per-sequence `queries`, `seq_lens`, `block_tables`, `state_blocks`, and `logits_indices`). Every projection takes a token count (`matmul(out, x, tokens, weight)`), so each weight row is read once per step; attention and the delta state move forward one sequence at a time. Logits are computed only for `logits_indices`. Each token's arithmetic is the same as in a one-token step, so a result does not depend on how tokens are grouped into steps.
+- The key/value cache is paged: blocks of `Config::block_tokens` tokens (16), one block table per sequence, and one block id standing for a block in every attention layer. The cache holds bytes in a cache format (`kernels::CacheFormat`, 16-bit only for now); the kernels pack and read it and nothing else knows the layout, as with `Quant` for weights. A model declares what its layers need through `CacheSpec`: `FullAttention` for paged key/value blocks and `State` for one fixed block per sequence, handed out zeroed. This follows vLLM v1, which groups layers by their `KVCacheSpec`.
+- `kernels::attention` is one function for decoding and prompt reading. It takes a sequence's chunk of query tokens, its key/value blocks and its length; query token `i` of the chunk attends to positions `0..=seq_len - q_len + i`. A KV connector is not built; the prefix lookup and the per-layer block access each sit behind one method, so one can be added later.
+- `kernels/scalar/` holds one file per kernel (`matmul`, `attention`, `dequantize`, `norm`, `activation`), plus `formats.rs` for the weight formats two kernels read and `fixtures.rs` for test blocks they share.
 - Unit tests are colocated; integration tests live in `tests/`; short speed checks in `benches/` and `slm-cli`.
 
 ## Working process
@@ -107,11 +114,11 @@ Layout rules:
 | # | Builds | Gate | Status | Decisions |
 |---|---|---|---|---|
 | 0 | Cargo skeleton, CI, local AVX2 probe | CI green on Ubuntu; local `cargo test` passes | done 2026-12-28 | The kernel selection is made inside the kernels module at runtime and is added together with the kernels in Phase 2 |
-| 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | done 2026-12-28 | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule |
+| 1 | GGUF reader, tokenizer, Qwen3.5 model config, model lookup | Tokenizer matches llama.cpp on fixed prompts with Qwen3.5-0.8B | done 2026-12-28 | The first model is Qwen3.5-0.8B. A model is a local GGUF path or `owner/repo@commit:file.gguf` on Hugging Face, downloaded once into the Hugging Face cache and reused, as vLLM does. The text-splitting rule before BPE and the default model file live in `models/qwen35.rs`; the rule is kept under the name in `tokenizer.ggml.pre` (only `qwen35`), as llama.cpp does, because the GGUF stores the name and not the rule. Changed 2026-12-29: the model no longer builds the tokenizer, and the rule table lives in `tokenizer.rs` |
 | 2 | Scalar Qwen3.5 forward: weights, layers, kernels, model registry, greedy sampler, CLI | Same next token as llama.cpp wherever its top two candidates are 0.3 or more apart, with the drift limits under Testing; memory measured | done 2026-12-28 | Weights stay quantized in a memory map and are converted block by block during each multiply. Sampling is per request (`SamplingParams`, temperature default 1.0, as in vLLM); this phase builds greedy sampling only. The cache precision is an option; this phase builds one precision only. Each not-yet-built option carries a `TODO` naming the phase that builds it (temperature above 0: Phase 3; 4-bit cache: Phase 5). Generation is streamed as an iterator and also available as a collected result. The attention key/value cache is 16-bit by default, as llama.cpp's is; other precisions are Phase 5 options. Dot products use llama.cpp's integer path. The parity set is 8 prompts of 32 tokens from llama.cpp's server at temperature 0. The test command has vLLM's command-line shape: a command, the model as a positional argument, then long options (`slm generate <model> --prompt <text> --max-tokens <n>`). The query is rounded to 16-bit in attention, as in llama.cpp's default attention path. Measured on the Mac in release mode with one thread: 2.2 tokens/s and 670 MB peak resident memory for 16 tokens. Changed 2026-12-28: the command-line tool is its own package `slm-cli` in the workspace and parses arguments with `clap`; it moves to `Engine` in Phase 3 |
-| 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | pending | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design |
+| 3 | Engine core: scheduler, block manager, prefix cache, continuous batching, streaming | Scheduling and cache tests; same result for any thread count | in progress since 2026-12-29 | Sampling supports temperature 0 and temperature above 0; details are settled in the Phase 3 design. Built 2026-12-29 ahead of the scheduler: the model trait and registry, `Config`, the block manager with paged key/value blocks and zeroed state blocks, `ForwardContext`, the batched forward and `ModelRunner`; the scheduler, `Engine`, streaming and the prefix cache follow. The generation parity after the change is the same as in Phase 2: 234 of 234 clear steps, median drift 0.009, largest 0.36 |
 | 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | |
-| 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node. The attention kernel takes the key/value cache and its length, so one function serves both prompt reading and generation |
+| 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node. The attention kernel takes the key/value cache and its length, so one function serves both prompt reading and generation. Built in Phase 3: the cache format (16-bit only) and the single attention kernel; the 4-bit format and the AVX2 versions plug into them |
 | 6 | Python binding for slm_server and release pipeline | slm_server runs on the engine; the crate release is published | pending | The release credential stays outside the repository; how it reaches CI is decided in this phase |
 | 7 | Qwen3-0.6B | Compared against llama.cpp | pending | |
 

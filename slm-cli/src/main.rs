@@ -1,11 +1,13 @@
 use clap::{Parser, Subcommand};
+use slm_engine::config::Config;
+use slm_engine::engine::ModelRunner;
 use slm_engine::error::Result;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
 use slm_engine::layers::sampler;
-use slm_engine::models::Model;
-use slm_engine::models::qwen35::Qwen35Caches;
+use slm_engine::models;
 use slm_engine::sampling::SamplingParams;
+use slm_engine::tokenizer::Tokenizer;
 use slm_engine::weights::Weights;
 use std::process::ExitCode;
 
@@ -63,11 +65,13 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     let path = hub::model_path(model)?;
     let gguf = Gguf::open(&path)?;
     let weights = Weights::from_gguf(&gguf)?;
-    let model = Model::from_gguf(&gguf, &weights)?;
-    let tokenizer = model.tokenizer(&gguf)?;
+    let model = models::from_gguf(&gguf, &weights)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
     // The header holds the tokenizer strings (32 MiB) and nothing reads it past this point.
     drop(gguf);
-    let Model::Qwen35(m) = &model;
+    let config = Config::default();
+    let mut runner = ModelRunner::new(model, &config)?;
+    let info = runner.info();
 
     let prompt_ids = tokenizer.encode(prompt)?;
     if prompt_ids.is_empty() {
@@ -75,21 +79,32 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
             "the prompt encodes to no tokens".into(),
         ));
     }
-    let mut caches = Qwen35Caches::new(m.config());
+    let mut sequence = runner.add(prompt_ids)?;
+    let mut remaining = sequence.tokens();
+    let mut row = None;
+    while remaining > 0 {
+        let count = remaining.min(config.max_tokens_per_step);
+        let done = runner.forward(std::slice::from_mut(&mut sequence), &[count])?;
+        if let Some(&(_, logits_row)) = done.first() {
+            row = Some(logits_row);
+        }
+        remaining -= count;
+    }
+    let mut logits = runner.logits(row.expect("the last prompt token gets logits"));
+
     let mut generated = Vec::new();
-    let mut logits = m.forward(&prompt_ids, 0, &mut caches)?;
-    let mut pos = prompt_ids.len() as u32;
     loop {
-        let token = sampler::sample(&logits, params)?;
-        if !params.ignore_eos && token == m.config().eos_token_id {
+        let token = sampler::sample(logits, params)?;
+        if !params.ignore_eos && token == info.eos_token_id {
             break;
         }
         generated.push(token);
         if generated.len() as u32 == params.max_tokens {
             break;
         }
-        logits = m.forward(std::slice::from_ref(&token), pos, &mut caches)?;
-        pos += 1;
+        sequence.push(token);
+        let done = runner.forward(std::slice::from_mut(&mut sequence), &[1])?;
+        logits = runner.logits(done[0].1);
     }
     tokenizer.decode(&generated)
 }

@@ -1,30 +1,19 @@
+use crate::engine::CacheSpec;
+use crate::engine::{CacheStore, ForwardContext};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::kernels;
-use crate::layers::attention::{AttentionScratch, GatedAttention, KvCache};
+use crate::layers::attention::{AttentionScratch, GatedAttention};
 use crate::layers::delta_net::{DeltaNetScratch, DeltaNetState, GatedDeltaNet};
 use crate::layers::embed_head::EmbedHead;
 use crate::layers::layernorm::RmsNorm;
 use crate::layers::linear::Linear;
 use crate::layers::rotary_embedding::RotaryEmbedding;
-use crate::tokenizer::Tokenizer;
+use crate::models::{Model, ModelInfo};
 use crate::weights::{Tensor, Weights};
 
 pub const MODEL_QWEN3_5_0_8B: &str =
     "unsloth/Qwen3.5-0.8B-GGUF@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0:Qwen3.5-0.8B-Q4_K_M.gguf";
-
-// The GGUF stores only the name of this rule (`tokenizer.ggml.pre` = "qwen35"), not the rule itself, so it is copied here from the model's tokenizer.json.
-const PRE_TOKENIZER_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-
-pub fn tokenizer(gguf: &Gguf) -> Result<Tokenizer> {
-    let pre = gguf.string("tokenizer.ggml.pre")?;
-    if pre != "qwen35" {
-        return Err(Error::Tokenizer(format!(
-            "tokenizer.ggml.pre `{pre}`, only `qwen35` is supported"
-        )));
-    }
-    Tokenizer::from_gguf(gguf, PRE_TOKENIZER_PATTERN)
-}
 
 pub struct Qwen35Config {
     pub block_count: u32,
@@ -78,6 +67,18 @@ impl Qwen35Config {
     fn uses_full_attention(&self, layer: u32) -> bool {
         (layer + 1).is_multiple_of(self.full_attention_interval)
     }
+
+    fn delta_heads(&self) -> usize {
+        self.ssm_time_step_rank as usize
+    }
+
+    fn delta_head_dim(&self) -> usize {
+        self.ssm_state_size as usize
+    }
+
+    fn delta_conv_width(&self) -> usize {
+        (2 * self.ssm_group_count as usize + self.delta_heads()) * self.delta_head_dim()
+    }
 }
 
 enum Mixer<'a> {
@@ -94,6 +95,56 @@ struct DecoderBlock<'a> {
     ffn_down: Linear<'a>,
 }
 
+struct Scratch {
+    tokens: usize,
+    hidden: usize,
+    ffn: usize,
+    x: Vec<f32>,
+    normed: Vec<f32>,
+    block_out: Vec<f32>,
+    ffn_gate: Vec<f32>,
+    ffn_up: Vec<f32>,
+    attn: AttentionScratch,
+    gdn: DeltaNetScratch,
+}
+
+impl Scratch {
+    fn new(config: &Qwen35Config) -> Self {
+        Self {
+            tokens: 0,
+            hidden: config.embedding_length as usize,
+            ffn: config.feed_forward_length as usize,
+            x: Vec::new(),
+            normed: Vec::new(),
+            block_out: Vec::new(),
+            ffn_gate: Vec::new(),
+            ffn_up: Vec::new(),
+            attn: AttentionScratch::new(
+                config.attention_head_count as usize,
+                config.attention_head_count_kv as usize,
+                config.attention_key_length as usize,
+            ),
+            gdn: DeltaNetScratch::new(
+                config.delta_heads(),
+                config.delta_head_dim(),
+                config.ssm_inner_size as usize,
+                config.delta_conv_width(),
+            ),
+        }
+    }
+
+    fn fit(&mut self, tokens: usize) {
+        self.x.resize(tokens * self.hidden, 0.0);
+        self.normed.resize(tokens * self.hidden, 0.0);
+        self.block_out.resize(tokens * self.hidden, 0.0);
+        self.ffn_gate.resize(tokens * self.ffn, 0.0);
+        self.ffn_up.resize(tokens * self.ffn, 0.0);
+        self.attn.fit(tokens);
+        self.gdn.fit(tokens);
+        self.tokens = tokens;
+    }
+}
+
 pub struct Qwen35<'a> {
     config: Qwen35Config,
     embed: EmbedHead<'a>,
@@ -101,101 +152,7 @@ pub struct Qwen35<'a> {
     blocks: Vec<DecoderBlock<'a>>,
     n_attn: usize,
     n_delta: usize,
-}
-
-pub struct Qwen35Caches {
-    // TODO(Phase 5): key/value cache precisions other than 16-bit (the default).
-    pub kv: Vec<KvCache>,
-    pub delta: Vec<DeltaNetState>,
-}
-
-impl Qwen35Caches {
-    pub fn new(config: &Qwen35Config) -> Self {
-        let mut kv = Vec::new();
-        let mut delta = Vec::new();
-        for i in 0..config.block_count {
-            if config.uses_full_attention(i) {
-                kv.push(KvCache::new(
-                    config.attention_head_count_kv as usize,
-                    config.attention_key_length as usize,
-                ));
-            } else {
-                let head_dim = config.ssm_state_size as usize;
-                let n_heads = config.ssm_time_step_rank as usize;
-                let conv_width = (2 * config.ssm_group_count as usize + n_heads) * head_dim;
-                delta.push(DeltaNetState::new(
-                    n_heads,
-                    head_dim,
-                    conv_width,
-                    config.ssm_conv_kernel as usize,
-                ));
-            }
-        }
-        Self { kv, delta }
-    }
-}
-
-struct Scratch {
-    normed: Vec<f32>,
-    block_out: Vec<f32>,
-    ffn_gate_out: Vec<f32>,
-    ffn_up_out: Vec<f32>,
-    attn: AttentionScratch,
-    gdn: DeltaNetScratch,
-}
-
-impl Scratch {
-    fn new(config: &Qwen35Config) -> Self {
-        let n_gdn_heads = config.ssm_time_step_rank as usize;
-        let gdn_head_dim = config.ssm_state_size as usize;
-        Self {
-            normed: vec![0.0; config.embedding_length as usize],
-            block_out: vec![0.0; config.embedding_length as usize],
-            ffn_gate_out: vec![0.0; config.feed_forward_length as usize],
-            ffn_up_out: vec![0.0; config.feed_forward_length as usize],
-            attn: AttentionScratch::new(
-                config.attention_head_count as usize,
-                config.attention_head_count_kv as usize,
-                config.attention_key_length as usize,
-            ),
-            gdn: DeltaNetScratch::new(
-                n_gdn_heads,
-                gdn_head_dim,
-                n_gdn_heads * gdn_head_dim,
-                (2 * config.ssm_group_count as usize + n_gdn_heads) * gdn_head_dim,
-            ),
-        }
-    }
-}
-
-fn check<'a>(
-    weights: &'a Weights,
-    name: &str,
-    in_dim: usize,
-    out_dim: usize,
-) -> Result<Tensor<'a>> {
-    let t = weights.get(name)?;
-    if t.in_dim() != in_dim || t.out_dim() != out_dim {
-        return Err(Error::ModelConfig(format!(
-            "`{name}` is {}x{}, expected {in_dim}x{out_dim}",
-            t.in_dim(),
-            t.out_dim()
-        )));
-    }
-    Ok(t)
-}
-
-fn f32_vec(weights: &Weights, name: &str, len: usize) -> Result<Vec<f32>> {
-    let t = weights.get(name)?;
-    if t.in_dim() * t.out_dim() != len {
-        return Err(Error::ModelConfig(format!(
-            "`{name}` holds {} values, expected {len}",
-            t.in_dim() * t.out_dim()
-        )));
-    }
-    let mut out = vec![0.0; len];
-    kernels::dequantize(t.bytes(), t.format(), &mut out);
-    Ok(out)
+    scratch: Scratch,
 }
 
 impl<'a> Qwen35<'a> {
@@ -261,11 +218,11 @@ impl<'a> Qwen35<'a> {
                     head_dim,
                 })
             } else {
-                let head_dim = config.ssm_state_size as usize;
-                let n_heads = config.ssm_time_step_rank as usize;
+                let head_dim = config.delta_head_dim();
+                let n_heads = config.delta_heads();
                 let n_k_heads = config.ssm_group_count as usize;
                 let kernel = config.ssm_conv_kernel as usize;
-                let conv_width = (2 * n_k_heads + n_heads) * head_dim;
+                let conv_width = config.delta_conv_width();
                 Mixer::Delta(GatedDeltaNet {
                     qkv: Linear::new(check(weights, &name("attn_qkv.weight"), embd, conv_width)?),
                     gate: Linear::new(check(
@@ -312,6 +269,7 @@ impl<'a> Qwen35<'a> {
             .filter(|b| matches!(b.mixer, Mixer::Attention(_)))
             .count();
         let n_delta = blocks.len() - n_attn;
+        let scratch = Scratch::new(&config);
         Ok(Self {
             config,
             embed,
@@ -319,79 +277,172 @@ impl<'a> Qwen35<'a> {
             blocks,
             n_attn,
             n_delta,
+            scratch,
         })
     }
+}
 
-    pub fn config(&self) -> &Qwen35Config {
-        &self.config
+impl Model for Qwen35<'_> {
+    fn info(&self) -> ModelInfo {
+        ModelInfo {
+            context_length: self.config.context_length,
+            eos_token_id: self.config.eos_token_id,
+            vocab_size: self.embed.vocab_size() as u32,
+        }
     }
 
-    pub fn forward(
-        &self,
-        tokens: &[u32],
-        start_pos: u32,
-        caches: &mut Qwen35Caches,
-    ) -> Result<Vec<f32>> {
-        assert!(!tokens.is_empty(), "forward needs at least one token");
-        assert_eq!(caches.kv.len(), self.n_attn, "wrong number of kv caches");
+    fn cache_specs(&self) -> Vec<CacheSpec> {
+        let mut specs = Vec::new();
+        if self.n_attn > 0 {
+            specs.push(CacheSpec::FullAttention {
+                layers: self.n_attn,
+                kv_heads: self.config.attention_head_count_kv as usize,
+                head_dim: self.config.attention_key_length as usize,
+            });
+        }
+        if self.n_delta > 0 {
+            specs.push(CacheSpec::State {
+                layers: self.n_delta,
+                bytes_per_sequence: 4 * DeltaNetState::floats(
+                    self.config.delta_heads(),
+                    self.config.delta_head_dim(),
+                    self.config.delta_conv_width(),
+                    self.config.ssm_conv_kernel as usize,
+                ),
+            });
+        }
+        specs
+    }
+
+    fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]) {
+        let tokens = ctx.tokens.len();
+        let hidden = self.config.embedding_length as usize;
+        let vocab = self.embed.vocab_size();
         assert_eq!(
-            caches.delta.len(),
-            self.n_delta,
-            "wrong number of delta states"
+            logits.len(),
+            ctx.logits_indices.len() * vocab,
+            "logits holds {} values, not one row of {vocab} per index",
+            logits.len()
         );
-
-        let mut s = Scratch::new(&self.config);
-        let mut x = vec![0.0; self.config.embedding_length as usize];
-        for (t, &token) in tokens.iter().enumerate() {
-            let pos = start_pos + t as u32;
-            self.embed.embed(&mut x, token);
-            let mut kv_i = 0;
-            let mut delta_i = 0;
-            for block in &self.blocks {
-                s.normed.copy_from_slice(&x);
-                block.attn_norm.forward(&mut s.normed);
-                match &block.mixer {
-                    Mixer::Attention(a) => {
-                        a.forward(
-                            &mut s.block_out,
-                            &s.normed,
-                            pos,
-                            &mut caches.kv[kv_i],
-                            &mut s.attn,
-                        );
-                        kv_i += 1;
-                    }
-                    Mixer::Delta(d) => {
-                        d.forward(
-                            &mut s.block_out,
-                            &s.normed,
-                            &mut caches.delta[delta_i],
-                            &mut s.gdn,
-                        );
-                        delta_i += 1;
-                    }
+        let Self {
+            scratch,
+            embed,
+            output_norm,
+            blocks,
+            ..
+        } = self;
+        scratch.fit(tokens);
+        for (i, &token) in ctx.tokens.iter().enumerate() {
+            embed.embed(&mut scratch.x[i * hidden..][..hidden], token);
+        }
+        let mut kv_i = 0;
+        let mut delta_i = 0;
+        for block in blocks.iter() {
+            for i in 0..tokens {
+                let normed = &mut scratch.normed[i * hidden..][..hidden];
+                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
+                block.attn_norm.forward(normed);
+            }
+            match &block.mixer {
+                Mixer::Attention(a) => {
+                    a.forward(
+                        &mut scratch.block_out,
+                        &scratch.normed,
+                        ctx,
+                        caches,
+                        kv_i,
+                        &mut scratch.attn,
+                    );
+                    kv_i += 1;
                 }
-                for (v, o) in x.iter_mut().zip(&s.block_out) {
-                    *v += o;
-                }
-
-                s.normed.copy_from_slice(&x);
-                block.post_norm.forward(&mut s.normed);
-                block.ffn_up.forward(&mut s.ffn_up_out, &s.normed);
-                block.ffn_gate.forward(&mut s.ffn_gate_out, &s.normed);
-                for (g, &u) in s.ffn_gate_out.iter_mut().zip(&s.ffn_up_out) {
-                    *g = kernels::silu(*g) * u;
-                }
-                block.ffn_down.forward(&mut s.block_out, &s.ffn_gate_out);
-                for (v, o) in x.iter_mut().zip(&s.block_out) {
-                    *v += o;
+                Mixer::Delta(d) => {
+                    d.forward(
+                        &mut scratch.block_out,
+                        &scratch.normed,
+                        ctx,
+                        caches,
+                        delta_i,
+                        &mut scratch.gdn,
+                    );
+                    delta_i += 1;
                 }
             }
-        }
+            for i in 0..tokens {
+                add(
+                    &mut scratch.x[i * hidden..][..hidden],
+                    &scratch.block_out[i * hidden..][..hidden],
+                );
+            }
 
-        self.output_norm.forward(&mut x);
-        let mut logits = vec![0.0; self.embed.vocab_size()];
-        self.embed.logits(&mut logits, &x);
-        Ok(logits)
+            for i in 0..tokens {
+                let normed = &mut scratch.normed[i * hidden..][..hidden];
+                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
+                block.post_norm.forward(normed);
+            }
+            block
+                .ffn_up
+                .forward(&mut scratch.ffn_up, &scratch.normed, tokens);
+            block
+                .ffn_gate
+                .forward(&mut scratch.ffn_gate, &scratch.normed, tokens);
+            for (g, &u) in scratch.ffn_gate.iter_mut().zip(&scratch.ffn_up) {
+                *g = kernels::silu(*g) * u;
+            }
+            block
+                .ffn_down
+                .forward(&mut scratch.block_out, &scratch.ffn_gate, tokens);
+            for i in 0..tokens {
+                add(
+                    &mut scratch.x[i * hidden..][..hidden],
+                    &scratch.block_out[i * hidden..][..hidden],
+                );
+            }
+        }
+        for i in 0..tokens {
+            output_norm.forward(&mut scratch.x[i * hidden..][..hidden]);
+        }
+        for (row, &index) in ctx.logits_indices.iter().enumerate() {
+            embed.logits(
+                &mut logits[row * vocab..][..vocab],
+                &scratch.x[index as usize * hidden..][..hidden],
+                1,
+            );
+        }
     }
+}
+
+fn add(x: &mut [f32], o: &[f32]) {
+    for (v, o) in x.iter_mut().zip(o) {
+        *v += o;
+    }
+}
+
+fn check<'a>(
+    weights: &'a Weights,
+    name: &str,
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<Tensor<'a>> {
+    let t = weights.get(name)?;
+    if t.in_dim() != in_dim || t.out_dim() != out_dim {
+        return Err(Error::ModelConfig(format!(
+            "`{name}` is {}x{}, expected {in_dim}x{out_dim}",
+            t.in_dim(),
+            t.out_dim()
+        )));
+    }
+    Ok(t)
+}
+
+fn f32_vec(weights: &Weights, name: &str, len: usize) -> Result<Vec<f32>> {
+    let t = weights.get(name)?;
+    if t.in_dim() * t.out_dim() != len {
+        return Err(Error::ModelConfig(format!(
+            "`{name}` holds {} values, expected {len}",
+            t.in_dim() * t.out_dim()
+        )));
+    }
+    let mut out = vec![0.0; len];
+    kernels::dequantize(t.bytes(), t.format(), &mut out);
+    Ok(out)
 }

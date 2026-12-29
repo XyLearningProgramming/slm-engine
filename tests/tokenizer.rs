@@ -2,6 +2,7 @@ use serde_json::Value;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::models::qwen35;
+use slm_engine::tokenizer::Tokenizer;
 
 const CONTROL: i32 = 3;
 
@@ -12,7 +13,7 @@ fn tokenizer_matches_llama_cpp() {
     let fixture: Value = serde_json::from_str(&fixture).unwrap();
 
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
-    let tokenizer = qwen35::tokenizer(&gguf).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
 
     let special_tokens: Vec<&str> = gguf
         .string_array("tokenizer.ggml.tokens")

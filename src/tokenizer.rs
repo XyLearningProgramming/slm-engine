@@ -17,8 +17,26 @@ pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
 }
 
+/// The text-splitting rules named in `tokenizer.ggml.pre`; the GGUF stores the name, not the rule.
+const SPLIT_RULES: &[(&str, &str)] = &[(
+    "qwen35",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)];
+
 impl Tokenizer {
-    pub fn from_gguf(gguf: &Gguf, pattern: &str) -> Result<Self> {
+    pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
+        let pre = gguf.string("tokenizer.ggml.pre")?;
+        let known: Vec<&str> = SPLIT_RULES.iter().map(|(name, _)| *name).collect();
+        let pattern = SPLIT_RULES
+            .iter()
+            .find(|(name, _)| *name == pre)
+            .map(|(_, pattern)| *pattern)
+            .ok_or_else(|| {
+                Error::Tokenizer(format!(
+                    "tokenizer.ggml.pre `{pre}`, only {} is supported",
+                    known.join(", ")
+                ))
+            })?;
         let model = gguf.string("tokenizer.ggml.model")?;
         if model != "gpt2" {
             return Err(Error::Tokenizer(format!(
