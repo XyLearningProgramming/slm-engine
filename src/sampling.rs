@@ -10,7 +10,7 @@ pub enum RequestOutputKind {
 }
 
 /// The sampling settings of one request, as in vLLM.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SamplingParams {
     /// 0 picks the most likely token; above 0, a random token by the softmax at this temperature.
     pub temperature: f32,
@@ -21,6 +21,12 @@ pub struct SamplingParams {
     /// same tokens. Default: none, drawing from the engine's generator.
     pub seed: Option<u64>,
     pub output_kind: RequestOutputKind,
+    /// Strings that end the request as soon as the output text contains one of them; the
+    /// text ends before the string unless `include_stop_str_in_output` is set.
+    pub stop: Vec<String>,
+    /// Token ids that end the request when one of them is sampled.
+    pub stop_token_ids: Vec<u32>,
+    pub include_stop_str_in_output: bool,
 }
 
 impl Default for SamplingParams {
@@ -31,6 +37,9 @@ impl Default for SamplingParams {
             ignore_eos: false,
             seed: None,
             output_kind: RequestOutputKind::Cumulative,
+            stop: Vec::new(),
+            stop_token_ids: Vec::new(),
+            include_stop_str_in_output: false,
         }
     }
 }

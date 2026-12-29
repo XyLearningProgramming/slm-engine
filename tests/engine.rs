@@ -106,7 +106,7 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
         ..SamplingParams::default()
     };
     let outputs: Vec<RequestOutput> = engine
-        .generate(&prompt, params)
+        .generate(&prompt, params.clone())
         .unwrap()
         .map(|output| output.unwrap())
         .collect();
@@ -159,15 +159,15 @@ fn a_seeded_request_repeats_its_tokens_and_generate_all_matches_streaming() {
         seed: Some(42),
         ..SamplingParams::default()
     };
-    let a = first.generate_all(&prompt, seeded).unwrap();
-    let b = second.generate_all(&prompt, seeded).unwrap();
+    let a = first.generate_all(&prompt, seeded.clone()).unwrap();
+    let b = second.generate_all(&prompt, seeded.clone()).unwrap();
     assert!(a.finished);
     assert_eq!(tokens(&a), tokens(&b));
     assert_eq!(tokens(&a).len(), 12);
 
     // The non-streaming call gives the last output the streaming one gives.
     let streamed: Vec<RequestOutput> = second
-        .generate(&prompt, seeded)
+        .generate(&prompt, seeded.clone())
         .unwrap()
         .map(|output| output.unwrap())
         .collect();
@@ -198,7 +198,7 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
             &prompt,
             SamplingParams {
                 output_kind: RequestOutputKind::Delta,
-                ..base
+                ..base.clone()
             },
         )
         .unwrap()
@@ -213,7 +213,7 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
             &prompt,
             SamplingParams {
                 output_kind: RequestOutputKind::FinalOnly,
-                ..base
+                ..base.clone()
             },
         )
         .unwrap()
@@ -221,7 +221,7 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
         .collect::<Vec<_>>();
     assert_eq!(final_only.len(), 1);
     assert_eq!(tokens(&final_only[0]).len(), 4);
-    let cumulative = engine.generate_all(&prompt, base).unwrap();
+    let cumulative = engine.generate_all(&prompt, base.clone()).unwrap();
     assert_eq!(tokens(&cumulative), tokens(&final_only[0]));
     assert_eq!(
         delta
@@ -311,4 +311,157 @@ fn an_aborted_request_ends_its_stream_with_an_abort_output() {
     engine.abort(&[request_id]);
     assert!(!engine.has_requests());
     assert_eq!(engine.get_num_unfinished_requests(), 0);
+}
+
+#[test]
+fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
+    let (prompt, _) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    // Greedy output for this prompt: "The capital of France is located in the south of the".
+    let full = engine
+        .generate_all(
+            &prompt,
+            SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                ignore_eos: true,
+                ..SamplingParams::default()
+            },
+        )
+        .unwrap();
+    let text = full.outputs[0].text.clone();
+    let stop_at = text
+        .find(" south")
+        .expect("the output contains the stop string");
+    let stopped = engine
+        .generate_all(
+            &prompt,
+            SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                ignore_eos: true,
+                stop: vec![" south".to_string()],
+                ..SamplingParams::default()
+            },
+        )
+        .unwrap();
+    let output = &stopped.outputs[0];
+    assert_eq!(output.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(
+        output.stop_reason,
+        Some(slm_engine::engine::StopReason::String(" south".to_string()))
+    );
+    assert_eq!(output.text, &text[..stop_at]);
+    assert!(output.token_ids.len() < tokens(&full).len());
+
+    // The stop string can be kept in the text.
+    let kept = engine
+        .generate_all(
+            &prompt,
+            SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                ignore_eos: true,
+                stop: vec![" south".to_string()],
+                include_stop_str_in_output: true,
+                ..SamplingParams::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(kept.outputs[0].text, &text[..stop_at + " south".len()]);
+}
+
+#[test]
+fn a_stop_token_id_ends_the_request_when_sampled() {
+    let (prompt, _) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    let full = engine.generate_all(&prompt, greedy(6)).unwrap();
+    assert_eq!(tokens(&full).len(), 6);
+    let fourth = tokens(&full)[3];
+    let stopped = engine
+        .generate_all(
+            &prompt,
+            SamplingParams {
+                temperature: 0.0,
+                max_tokens: 6,
+                stop_token_ids: vec![fourth],
+                ..SamplingParams::default()
+            },
+        )
+        .unwrap();
+    let output = &stopped.outputs[0];
+    assert_eq!(output.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(
+        output.stop_reason,
+        Some(slm_engine::engine::StopReason::TokenId(fourth))
+    );
+    // The stop token is part of the output.
+    assert_eq!(tokens(&stopped), &tokens(&full)[..4]);
+}
+
+#[test]
+fn the_busy_loop_takes_requests_from_a_queue_and_waits_when_idle() {
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+
+    // A closed queue and an idle engine return nothing at once.
+    let (sender, closed) = std::sync::mpsc::channel();
+    drop(sender);
+    assert!(engine.step_with_batch_queue(&closed).unwrap().is_empty());
+
+    // Requests arrive from another thread while the loop runs; the loop ends when the
+    // queue closes and the last request finished.
+    let (sender, requests) = std::sync::mpsc::channel();
+    let sending = std::thread::spawn(move || {
+        sender
+            .send(slm_engine::engine::EngineRequest {
+                prompt: first.clone(),
+                params: greedy(3),
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sender
+            .send(slm_engine::engine::EngineRequest {
+                prompt: second.clone(),
+                params: greedy(3),
+            })
+            .unwrap();
+    });
+    let mut finished = Vec::new();
+    let started = std::time::Instant::now();
+    engine
+        .run_busy_loop(&requests, |outputs| {
+            for output in outputs.unwrap() {
+                if output.finished {
+                    finished.push((output.request_id, tokens(&output).to_vec()));
+                }
+            }
+        })
+        .unwrap();
+    sending.join().unwrap();
+    assert_eq!(finished.len(), 2);
+    assert!(finished.iter().all(|(_, tokens)| tokens.len() == 3));
+    assert!(started.elapsed() < std::time::Duration::from_secs(120));
+    assert!(!engine.has_requests());
 }

@@ -125,4 +125,10 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         Ok(self.inner.decode(ids, &DecodeOptions::default())?)
     }
+
+    /// How many bytes one token stands for. The tokenizer's vocabulary is byte-level, so
+    /// every character of a token's spelling is one byte.
+    pub fn token_bytes(&self, id: u32) -> Option<usize> {
+        self.inner.id_to_token(id).map(|token| token.len())
+    }
 }

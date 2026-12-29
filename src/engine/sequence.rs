@@ -11,6 +11,14 @@ pub enum FinishReason {
     Aborted,
 }
 
+/// What ended a request that stopped before its length: a stop string in its text or a
+/// sampled token id, as vLLM's `stop_reason`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    String(String),
+    TokenId(u32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceStatus {
     Waiting,
@@ -44,6 +52,7 @@ pub struct Sequence {
 
 impl Sequence {
     pub fn new(request_id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
+        let rng = params.seed.map(Rng::new);
         Self {
             request_id,
             params,
@@ -57,7 +66,7 @@ impl Sequence {
             block_hashes: Vec::new(),
             checkpoint: None,
             num_cached_tokens: 0,
-            rng: params.seed.map(Rng::new),
+            rng,
         }
     }
 

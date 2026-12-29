@@ -14,13 +14,14 @@ pub use output_processor::{
     CompletionOutput, OutputProcessor, RequestOutput, RequestOutputCollector,
 };
 pub use scheduler::{Scheduler, SchedulerOutput};
-pub use sequence::{FinishReason, Sequence, SequenceStatus};
+pub use sequence::{FinishReason, Sequence, SequenceStatus, StopReason};
 
 use crate::config::{Config, EngineConfig};
 use crate::error::Result;
 use crate::models::Model;
 use crate::sampling::SamplingParams;
 use crate::tokenizer::Tokenizer;
+use std::sync::mpsc::Receiver;
 
 /// One model with its engine core and its output processor. A caller that steps the engine
 /// itself adds requests with `add_request` and reads `step`; a caller that wants one request's
@@ -91,12 +92,8 @@ impl<'a> Engine<'a> {
         Self::check(&params)?;
         let request_id = self.request_id();
         let prompt_token_ids = self.encode(prompt)?;
-        self.output_processor.add_request(
-            request_id,
-            prompt_token_ids.clone(),
-            params.output_kind,
-            None,
-        );
+        self.output_processor
+            .add_request(request_id, prompt_token_ids.clone(), &params, None);
         self.core.add_request(EngineCoreRequest {
             request_id,
             prompt_token_ids,
@@ -137,7 +134,7 @@ impl<'a> Engine<'a> {
         self.output_processor.add_request(
             request_id,
             prompt_token_ids.clone(),
-            params.output_kind,
+            &params,
             Some(queue.clone()),
         );
         self.core.add_request(EngineCoreRequest {
@@ -164,11 +161,62 @@ impl<'a> Engine<'a> {
         Ok(last.expect("a request that was added produces a final output"))
     }
 
+    /// Runs `step_with_batch_queue` until the request queue closes and the last request
+    /// finished, giving each step's outputs to `on_outputs`.
+    pub fn run_busy_loop(
+        &mut self,
+        requests: &Receiver<EngineRequest>,
+        mut on_outputs: impl FnMut(Result<Vec<RequestOutput>>),
+    ) -> Result<()> {
+        loop {
+            let outputs = self.step_with_batch_queue(requests)?;
+            if outputs.is_empty() && !self.core.has_requests() {
+                return Ok(());
+            }
+            if !outputs.is_empty() {
+                on_outputs(Ok(outputs));
+            }
+        }
+    }
+
     /// Takes requests out of the engine; each one's stream ends with an output that says it
     /// was aborted.
     pub fn abort(&mut self, request_ids: &[u64]) {
         self.core
             .abort_requests(&self.output_processor.abort_requests(request_ids));
+    }
+
+    /// Adds every request waiting on the queue. When `block` is set and nothing has arrived
+    /// yet, waits for one; returns whether the queue is still open.
+    fn take_requests(&mut self, requests: &Receiver<EngineRequest>, block: bool) -> Result<bool> {
+        if block {
+            match requests.recv() {
+                Err(_) => return Ok(false),
+                Ok(request) => {
+                    self.add_request(&request.prompt, request.params)?;
+                }
+            }
+        }
+        while let Ok(request) = requests.try_recv() {
+            self.add_request(&request.prompt, request.params)?;
+        }
+        Ok(true)
+    }
+
+    /// One turn of the loop around `step`, as vLLM v1 runs its engine core: every request that
+    /// has arrived on `requests` is added, then one step runs and its outputs are returned.
+    /// When nothing is waiting or running, the call waits on the queue for the first request
+    /// instead of stepping an idle engine; while requests run, no request waits to be added
+    /// and no step is delayed. A closed queue with nothing left to run returns nothing.
+    pub fn step_with_batch_queue(
+        &mut self,
+        requests: &Receiver<EngineRequest>,
+    ) -> Result<Vec<RequestOutput>> {
+        if !self.core.has_requests() && !self.take_requests(requests, true)? {
+            return Ok(Vec::new());
+        }
+        self.take_requests(requests, false)?;
+        self.step()
     }
 
     /// Takes one request's output waiting from a step a stream ran, without stepping.
@@ -179,6 +227,13 @@ impl<'a> Engine<'a> {
             .position(|o| o.request_id == request_id)?;
         Some(self.unread.remove(index))
     }
+}
+
+/// A request as a caller sends it over a queue from any thread: its text and sampling settings.
+#[derive(Debug, Clone)]
+pub struct EngineRequest {
+    pub prompt: String,
+    pub params: SamplingParams,
 }
 
 /// The outputs of one request in the order the engine produced them, as vLLM's `generate`

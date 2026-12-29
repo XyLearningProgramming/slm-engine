@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::engine::sequence::FinishReason;
+use crate::engine::sequence::{FinishReason, StopReason};
 use crate::error::Result;
-use crate::sampling::RequestOutputKind;
+use crate::sampling::{RequestOutputKind, SamplingParams};
 use crate::tokenizer::Tokenizer;
 
 use super::core::{EngineCoreOutput, EngineCoreOutputs};
@@ -18,6 +18,8 @@ pub struct CompletionOutput {
     pub token_ids: Vec<u32>,
     /// Set in the output in which the request stops.
     pub finish_reason: Option<FinishReason>,
+    /// The stop string or stop token id that stopped the request, when one did.
+    pub stop_reason: Option<StopReason>,
 }
 
 /// What one step produced for one request, as vLLM's `RequestOutput`.
@@ -57,6 +59,8 @@ struct IncrementalDetokenizer {
     token_ids: Vec<u32>,
     prefix_offset: usize,
     read_offset: usize,
+    /// The text of the tokens before `prefix_offset`.
+    text: String,
 }
 
 impl IncrementalDetokenizer {
@@ -88,14 +92,34 @@ impl IncrementalDetokenizer {
         } else {
             self.read_offset
         };
-        let text = if delta {
-            tokenizer.decode(&self.token_ids[self.prefix_offset..end])?
-        } else {
-            tokenizer.decode(&self.token_ids[..end])?
-        };
+        let text = tokenizer.decode(&self.token_ids[..end])?;
+        let delta_text = text[self.text.len()..].to_string();
+        self.text = text;
         self.prefix_offset = end;
         self.read_offset = end;
-        Ok(text)
+        Ok(if delta { delta_text } else { self.text.clone() })
+    }
+
+    /// Keeps only the tokens whose text lies before byte `cut` of the text, and ends the
+    /// text there; returns how many tokens were dropped.
+    fn truncate(&mut self, tokenizer: &Tokenizer, cut: usize) -> usize {
+        let mut bytes = 0;
+        let mut kept = 0;
+        for &token in &self.token_ids {
+            match tokenizer.token_bytes(token) {
+                Some(len) if bytes + len <= cut => {
+                    bytes += len;
+                    kept += 1;
+                }
+                _ => break,
+            }
+        }
+        let dropped = self.token_ids.len() - kept;
+        self.token_ids.truncate(kept);
+        self.text.truncate(cut);
+        self.prefix_offset = kept;
+        self.read_offset = kept;
+        dropped
     }
 }
 
@@ -112,6 +136,8 @@ struct RequestState {
     detokenizer: IncrementalDetokenizer,
     num_cached_tokens: usize,
     output_kind: RequestOutputKind,
+    stop: Vec<String>,
+    include_stop_str: bool,
     queue: Option<RequestOutputCollector>,
 }
 
@@ -151,7 +177,7 @@ impl OutputProcessor {
         &mut self,
         request_id: u64,
         prompt_token_ids: Vec<u32>,
-        output_kind: RequestOutputKind,
+        params: &SamplingParams,
         queue: Option<RequestOutputCollector>,
     ) {
         self.request_states.insert(
@@ -162,9 +188,12 @@ impl OutputProcessor {
                     token_ids: Vec::new(),
                     prefix_offset: 0,
                     read_offset: 0,
+                    text: String::new(),
                 },
                 num_cached_tokens: 0,
-                output_kind,
+                output_kind: params.output_kind,
+                stop: params.stop.clone(),
+                include_stop_str: params.include_stop_str_in_output,
                 queue,
             },
         );
@@ -204,6 +233,7 @@ impl OutputProcessor {
                                 text: String::new(),
                                 token_ids: state.detokenizer.token_ids,
                                 finish_reason: Some(FinishReason::Aborted),
+                                stop_reason: None,
                             }],
                             finished: true,
                             num_cached_tokens: state.num_cached_tokens,
@@ -230,20 +260,40 @@ impl OutputProcessor {
                 // The output of a request that was aborted.
                 continue;
             };
-            let finished = output.finish_reason.is_some();
+            let mut finish_reason = output.finish_reason;
+            let mut stop_reason = output.stop_reason.clone();
             if output.num_cached_tokens > 0 || state.detokenizer.token_ids.is_empty() {
                 state.num_cached_tokens = output.num_cached_tokens;
             }
+            let text_before = state.detokenizer.text.len();
+            let tokens_before = state.detokenizer.token_ids.len();
             state.detokenizer.update(&output.new_token_ids);
+            state
+                .detokenizer
+                .get_next_output_text(tokenizer, finish_reason.is_some(), false)?;
+            // A stop string ends the text where it appears, dropping the tokens past it.
+            if let Some((at, stop)) = find_stop_string(state.stop.iter(), &state.detokenizer.text) {
+                let cut = at
+                    + if state.include_stop_str {
+                        stop.len()
+                    } else {
+                        0
+                    };
+                state.detokenizer.truncate(tokenizer, cut);
+                finish_reason = Some(FinishReason::Stop);
+                stop_reason = Some(StopReason::String(stop.to_string()));
+            }
+            let finished = finish_reason.is_some();
             if !finished && state.output_kind == RequestOutputKind::FinalOnly {
                 continue;
             }
-            let delta = state.output_kind == RequestOutputKind::Delta;
-            let text = state
-                .detokenizer
-                .get_next_output_text(tokenizer, finished, delta)?;
-            let token_ids = if delta {
-                output.new_token_ids.clone()
+            let text = if state.output_kind == RequestOutputKind::Delta {
+                state.detokenizer.text[text_before.min(state.detokenizer.text.len())..].to_string()
+            } else {
+                state.detokenizer.text.clone()
+            };
+            let token_ids = if state.output_kind == RequestOutputKind::Delta {
+                state.detokenizer.token_ids[tokens_before..].to_vec()
             } else {
                 state.detokenizer.token_ids.clone()
             };
@@ -254,13 +304,17 @@ impl OutputProcessor {
                     index: 0,
                     text,
                     token_ids,
-                    finish_reason: output.finish_reason,
+                    finish_reason,
+                    stop_reason,
                 }],
                 finished,
                 num_cached_tokens: state.num_cached_tokens,
             };
             if let Some(queue) = &state.queue {
-                queue.put(request_output, delta);
+                queue.put(
+                    request_output,
+                    state.output_kind == RequestOutputKind::Delta,
+                );
             } else {
                 request_outputs.push(request_output);
             }
@@ -270,6 +324,22 @@ impl OutputProcessor {
         }
         Ok(request_outputs)
     }
+}
+
+/// The first stop string in `text`: where it starts and which it is.
+fn find_stop_string<'a>(
+    stop: impl Iterator<Item = &'a String>,
+    text: &str,
+) -> Option<(usize, &'a str)> {
+    let mut found: Option<(usize, &str)> = None;
+    for string in stop {
+        if let Some(at) = text.find(string.as_str())
+            && found.is_none_or(|(best, _)| at < best)
+        {
+            found = Some((at, string.as_str()));
+        }
+    }
+    found
 }
 
 impl EngineCoreOutput {

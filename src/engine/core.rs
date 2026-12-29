@@ -5,7 +5,7 @@ use crate::sampling::{Rng, SamplingParams};
 
 use super::model_runner::ModelRunner;
 use super::scheduler::{Scheduler, SchedulerOutput};
-use super::sequence::{FinishReason, Sequence, SequenceStatus};
+use super::sequence::{FinishReason, Sequence, SequenceStatus, StopReason};
 
 /// A request as the engine core takes it: its tokens, not its text.
 pub struct EngineCoreRequest {
@@ -21,6 +21,8 @@ pub struct EngineCoreOutput {
     pub request_id: u64,
     pub new_token_ids: Vec<u32>,
     pub finish_reason: Option<FinishReason>,
+    /// The stop string or stop token id that ended the request, when one did.
+    pub stop_reason: Option<StopReason>,
     /// Prompt tokens a prefix cache hit spared the request; reported once its prompt is read.
     pub num_cached_tokens: usize,
 }
@@ -146,7 +148,13 @@ impl<'a> EngineCore<'a> {
             if !stopped {
                 sequence.push(token);
             }
-            let reason = if stopped {
+            // A stop token id ends the request unless it only repeats the prompt's last token.
+            let stop_token = (!stopped
+                && sequence.params.stop_token_ids.contains(&token)
+                && !(sequence.output_token_ids().len() == 1
+                    && sequence.prompt_token_ids().last() == Some(&token)))
+            .then_some(StopReason::TokenId(token));
+            let reason = if stopped || stop_token.is_some() {
                 Some(FinishReason::Stop)
             } else if sequence.output_token_ids().len() >= sequence.params.max_tokens as usize
                 || sequence.tokens() >= max_model_len
@@ -160,6 +168,7 @@ impl<'a> EngineCore<'a> {
                 request_id: sequence.request_id,
                 new_token_ids: if stopped { Vec::new() } else { vec![token] },
                 finish_reason: reason,
+                stop_reason: stop_token,
                 num_cached_tokens: if first_token {
                     sequence.num_cached_tokens
                 } else {

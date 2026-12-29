@@ -78,7 +78,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     };
     let mut engine = Engine::new(model, tokenizer, &config)?;
     let mut text = String::new();
-    for output in engine.generate(prompt, *params)? {
+    for output in engine.generate(prompt, params.clone())? {
         text = output?.outputs.remove(0).text;
     }
     Ok(text)
