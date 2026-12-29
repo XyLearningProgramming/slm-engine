@@ -218,7 +218,9 @@ fn an_aborted_request_ends_with_an_abort_output() {
             },
         )
         .unwrap();
-    engine.step().unwrap();
+    // The request has produced one token when it is aborted; its reader gets a final output.
+    let first = engine.get(&collector).unwrap();
+    assert!(!first.finished);
     engine.abort(&[collector.request_id()]);
     let output = engine.get(&collector).unwrap();
     assert!(output.finished);
