@@ -50,6 +50,7 @@ fn main() -> ExitCode {
         temperature,
         max_tokens,
         ignore_eos,
+        ..SamplingParams::default()
     };
     match generate(&model, &prompt, &params) {
         Ok(text) => {
@@ -78,7 +79,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     let mut engine = Engine::new(model, tokenizer, &config)?;
     let mut text = String::new();
     for output in engine.generate(prompt, *params)? {
-        text = output?.text;
+        text = output?.outputs.remove(0).text;
     }
     Ok(text)
 }

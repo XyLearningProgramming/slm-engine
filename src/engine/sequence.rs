@@ -69,6 +69,11 @@ impl Sequence {
         &self.output
     }
 
+    /// Whether the sequence stopped, by its end-of-text token or its length.
+    pub fn is_finished(&self) -> bool {
+        matches!(self.status, SequenceStatus::Finished(_))
+    }
+
     pub fn num_prompt_tokens(&self) -> usize {
         self.prompt.len()
     }

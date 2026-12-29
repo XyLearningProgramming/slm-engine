@@ -1,3 +1,14 @@
+/// What a request's outputs hold, as vLLM's `RequestOutputKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutputKind {
+    /// Every output holds every token generated so far and their text.
+    Cumulative,
+    /// Every output holds the tokens generated since the output before and their text.
+    Delta,
+    /// Only the output in which the request stops is produced, holding every token.
+    FinalOnly,
+}
+
 /// The sampling settings of one request, as in vLLM.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
@@ -9,6 +20,7 @@ pub struct SamplingParams {
     /// Makes this request's random draws repeat: the same seed, prompt and settings give the
     /// same tokens. Default: none, drawing from the engine's generator.
     pub seed: Option<u64>,
+    pub output_kind: RequestOutputKind,
 }
 
 impl Default for SamplingParams {
@@ -18,6 +30,7 @@ impl Default for SamplingParams {
             max_tokens: 16,
             ignore_eos: false,
             seed: None,
+            output_kind: RequestOutputKind::Cumulative,
         }
     }
 }

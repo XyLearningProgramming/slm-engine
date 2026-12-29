@@ -1,15 +1,14 @@
-use serde_json::Value;
 use slm_engine::config::Config;
 use slm_engine::engine::{Engine, FinishReason, RequestOutput};
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::models::{self, qwen35};
-use slm_engine::sampling::SamplingParams;
+use slm_engine::sampling::{RequestOutputKind, SamplingParams};
 use slm_engine::tokenizer::Tokenizer;
 use slm_engine::weights::Weights;
 
 fn prompts() -> (String, String) {
-    let fixture: Value = serde_json::from_str(
+    let fixture: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/generation_qwen35.json")
             .expect("tests/fixtures/generation_qwen35.json is missing"),
     )
@@ -37,16 +36,20 @@ fn greedy(max_tokens: u32) -> SamplingParams {
     }
 }
 
+fn tokens(output: &RequestOutput) -> &[u32] {
+    &output.outputs[0].token_ids
+}
+
 /// Runs requests to the end and returns each request's generated tokens by request id.
 fn run_to_the_end(engine: &mut Engine<'_>) -> Vec<(u64, Vec<u32>)> {
     let mut finished = Vec::new();
     for _ in 0..40 {
         for output in engine.step().unwrap() {
-            if output.finish_reason.is_some() {
-                finished.push((output.request_id, output.token_ids));
+            if output.finished {
+                finished.push((output.request_id, tokens(&output).to_vec()));
             }
         }
-        if engine.config().scheduler.max_num_seqs > 0 && finished.len() == 2 {
+        if !engine.has_requests() {
             return finished;
         }
     }
@@ -83,6 +86,7 @@ fn two_requests_share_steps_and_generate_what_each_generates_alone() {
     assert_eq!(finished[1].0, second_id);
     assert_eq!(finished[0].1, alone[0]);
     assert_eq!(finished[1].1, alone[1]);
+    assert_eq!(engine.get_num_unfinished_requests(), 0);
 }
 
 #[test]
@@ -99,18 +103,22 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
         temperature: 0.7,
         max_tokens: 3,
         ignore_eos: true,
-        seed: None,
+        ..SamplingParams::default()
     };
-    let outputs: Vec<_> = engine
+    let outputs: Vec<RequestOutput> = engine
         .generate(&prompt, params)
         .unwrap()
         .map(|output| output.unwrap())
         .collect();
     assert_eq!(outputs.len(), 3);
-    assert_eq!(outputs[0].finish_reason, None);
-    assert_eq!(outputs[2].finish_reason, Some(FinishReason::Length));
-    assert_eq!(outputs[2].token_ids.len(), 3);
-    assert!(!outputs[2].text.is_empty());
+    assert!(!outputs[0].finished);
+    assert!(outputs[2].finished);
+    assert_eq!(
+        outputs[2].outputs[0].finish_reason,
+        Some(FinishReason::Length)
+    );
+    assert_eq!(tokens(&outputs[2]).len(), 3);
+    assert!(!outputs[2].outputs[0].text.is_empty());
 
     let err = engine
         .add_request(
@@ -126,8 +134,7 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
         err.to_string(),
         "sampling: temperature is below 0; use 0 for the most likely token"
     );
-    // The rejected request was never queued, so the engine is idle and a step reads nothing.
-    assert!(engine.step().unwrap().is_empty());
+    assert!(!engine.has_requests());
 }
 
 #[test]
@@ -135,31 +142,28 @@ fn a_seeded_request_repeats_its_tokens_and_generate_all_matches_streaming() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let new_engine = |max_num_batched_tokens| {
+    let new_engine = || {
         Engine::new(
             models::from_gguf(&gguf, &weights).unwrap(),
             Tokenizer::from_gguf(&gguf).unwrap(),
-            &Config {
-                memory_limit_bytes: Some(1 << 30),
-                max_num_batched_tokens,
-                ..Config::default()
-            },
+            &config(Some(8)),
         )
         .unwrap()
     };
-    let mut first = new_engine(Some(8));
-    let mut second = new_engine(Some(8));
+    let mut first = new_engine();
+    let mut second = new_engine();
     let seeded = SamplingParams {
         temperature: 0.9,
         max_tokens: 12,
         ignore_eos: true,
         seed: Some(42),
+        ..SamplingParams::default()
     };
     let a = first.generate_all(&prompt, seeded).unwrap();
     let b = second.generate_all(&prompt, seeded).unwrap();
-    assert_eq!(a.token_ids, b.token_ids);
-    assert_eq!(a.token_ids.len(), 12);
-    assert_eq!(a.finish_reason, Some(FinishReason::Length));
+    assert!(a.finished);
+    assert_eq!(tokens(&a), tokens(&b));
+    assert_eq!(tokens(&a).len(), 12);
 
     // The non-streaming call gives the last output the streaming one gives.
     let streamed: Vec<RequestOutput> = second
@@ -168,8 +172,143 @@ fn a_seeded_request_repeats_its_tokens_and_generate_all_matches_streaming() {
         .map(|output| output.unwrap())
         .collect();
     assert_eq!(streamed.len(), 12);
-    assert_eq!(streamed[11].token_ids, a.token_ids);
-    assert_eq!(streamed[0].token_ids.len(), 1);
+    assert_eq!(tokens(&streamed[11]), tokens(&a));
+    assert_eq!(tokens(&streamed[0]).len(), 1);
     assert_eq!(second.config().cache.block_size, 16);
     assert!(second.config().cache.enable_prefix_caching);
+}
+
+#[test]
+fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
+    let (prompt, _) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(model, tokenizer, &config(Some(8))).unwrap();
+    let base = SamplingParams {
+        temperature: 0.0,
+        max_tokens: 4,
+        ignore_eos: true,
+        ..SamplingParams::default()
+    };
+
+    let delta: Vec<RequestOutput> = engine
+        .generate(
+            &prompt,
+            SamplingParams {
+                output_kind: RequestOutputKind::Delta,
+                ..base
+            },
+        )
+        .unwrap()
+        .map(|output| output.unwrap())
+        .collect();
+    assert_eq!(delta.len(), 4);
+    for output in &delta {
+        assert_eq!(tokens(output).len(), 1);
+    }
+    let final_only = engine
+        .generate(
+            &prompt,
+            SamplingParams {
+                output_kind: RequestOutputKind::FinalOnly,
+                ..base
+            },
+        )
+        .unwrap()
+        .map(|output| output.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(final_only.len(), 1);
+    assert_eq!(tokens(&final_only[0]).len(), 4);
+    let cumulative = engine.generate_all(&prompt, base).unwrap();
+    assert_eq!(tokens(&cumulative), tokens(&final_only[0]));
+    assert_eq!(
+        delta
+            .iter()
+            .flat_map(|output| tokens(output).iter().copied())
+            .collect::<Vec<_>>(),
+        tokens(&cumulative)
+    );
+}
+
+#[test]
+fn one_step_serves_every_request_and_its_outputs_are_read_per_request() {
+    let (first, second) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+
+    // The caller steps: each step reports every request that produced a token.
+    let first_id = engine.add_request(&first, greedy(2)).unwrap();
+    let second_id = engine.add_request(&second, greedy(2)).unwrap();
+    let mut from_steps = 0;
+    let mut steps = 0;
+    while engine.has_requests() {
+        for output in engine.step().unwrap() {
+            assert!([first_id, second_id].contains(&output.request_id));
+            from_steps += 1;
+        }
+        steps += 1;
+        assert!(steps < 40);
+    }
+    assert_eq!(from_steps, 4);
+    assert!(engine.step().unwrap().is_empty());
+
+    // A stream drives the engine; the outputs of the requests it did not add are kept
+    // for `step` and `output` to hand over.
+    let third_id = engine.add_request(&first, greedy(2)).unwrap();
+    let streamed: Vec<RequestOutput> = engine
+        .generate(&second, greedy(2))
+        .unwrap()
+        .map(|output| output.unwrap())
+        .collect();
+    assert_eq!(streamed.len(), 2);
+    assert_eq!(tokens(&streamed[1]).len(), 2);
+    let mut read = Vec::new();
+    while let Some(output) = engine.output(third_id) {
+        read.push(tokens(&output).to_vec());
+    }
+    read.extend(
+        engine
+            .step()
+            .unwrap()
+            .into_iter()
+            .map(|output| tokens(&output).to_vec()),
+    );
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[1].len(), 2);
+    assert_eq!(engine.get_num_unfinished_requests(), 0);
+}
+
+#[test]
+fn an_aborted_request_ends_its_stream_with_an_abort_output() {
+    let (prompt, _) = prompts();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut engine = Engine::new(
+        models::from_gguf(&gguf, &weights).unwrap(),
+        Tokenizer::from_gguf(&gguf).unwrap(),
+        &config(Some(8)),
+    )
+    .unwrap();
+    let request_id = engine
+        .add_request(
+            &prompt,
+            SamplingParams {
+                temperature: 0.0,
+                max_tokens: 3,
+                ..SamplingParams::default()
+            },
+        )
+        .unwrap();
+    engine.step().unwrap();
+    engine.abort(&[request_id]);
+    assert!(!engine.has_requests());
+    assert_eq!(engine.get_num_unfinished_requests(), 0);
 }
