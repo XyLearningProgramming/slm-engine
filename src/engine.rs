@@ -1,19 +1,25 @@
 mod async_llm;
-mod block_manager;
+mod block_pool;
 mod context;
+mod coordinator;
 mod core;
+mod kv_bytes;
+mod kv_cache_manager;
 mod model_runner;
 mod output_processor;
 mod scheduler;
 mod sequence;
 
 pub use async_llm::{AsyncLLM, Generate, MemoryUsage};
-pub use block_manager::{CacheSpec, CacheStore, KVBytes, KVCacheManager, StatePage};
+pub use block_pool::{BlockHash, BlockTable, StatePage, hash_block_tokens};
 pub use context::ForwardContext;
+pub use coordinator::CacheSpec;
 pub use core::{
     EngineCore, EngineCoreClient, EngineCoreMessage, EngineCoreOutput, EngineCoreOutputQueue,
     EngineCoreOutputs, EngineCoreRequest,
 };
+pub use kv_bytes::{CacheStore, KVBytes};
+pub use kv_cache_manager::{KVCacheManager, StateBlocks};
 pub use model_runner::{Batch, BatchEntry, ModelRunner};
 pub use output_processor::{
     CompletionOutput, OutputProcessor, RequestOutput, RequestOutputCollector,

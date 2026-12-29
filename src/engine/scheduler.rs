@@ -1,5 +1,5 @@
 use crate::config::SchedulerConfig;
-use crate::engine::block_manager::{KVCacheManager, StateBlocks, StatePage};
+use crate::engine::{KVCacheManager, StateBlocks, StatePage};
 
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
 const MAX_STEPS_IN_FLIGHT: usize = 2;

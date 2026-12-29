@@ -7,10 +7,10 @@ use crate::error::{Error, Result};
 use crate::models::Model;
 use crate::sampling::{Rng, SamplingParams};
 
-use super::block_manager::{KVCacheManager, StatePage};
 use super::model_runner::{Batch, BatchEntry, ExecutorOutput, ModelRunner};
 use super::scheduler::{Scheduler, SchedulerOutput};
 use super::sequence::{FinishReason, Sequence, SequenceStatus, StopReason};
+use super::{KVCacheManager, StatePage};
 
 /// Steps that may be prepared at once: one running on the model and one waiting for it, as
 /// vLLM v1's `max_concurrent_batches` defaults to two.

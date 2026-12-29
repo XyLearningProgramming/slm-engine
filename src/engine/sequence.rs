@@ -1,4 +1,4 @@
-use crate::engine::block_manager::{BlockHash, BlockTable, StateBlocks, hash_block_tokens};
+use crate::engine::{BlockHash, BlockTable, StateBlocks, hash_block_tokens};
 use crate::sampling::{Rng, SamplingParams};
 
 /// Why a sequence stopped.

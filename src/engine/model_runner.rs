@@ -1,5 +1,5 @@
 use crate::config::EngineConfig;
-use crate::engine::block_manager::{KVBytes, KVCacheManager, StateBlocks, StatePage};
+use crate::engine::{KVBytes, KVCacheManager, StateBlocks, StatePage};
 
 use crate::engine::context::ForwardContext;
 use crate::engine::sequence::Sequence;
