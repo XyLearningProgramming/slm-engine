@@ -39,7 +39,7 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
     for config in [
         Config::default(),
         Config {
-            max_tokens_per_step: 1,
+            max_num_batched_tokens: 1,
             ..Config::default()
         },
     ] {
@@ -61,7 +61,7 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
 fn a_mixed_step_matches_each_sequence_alone() {
     let (prompt_a, prompt_b) = prompt_ids();
     let config = Config {
-        max_tokens_per_step: 16,
+        max_num_batched_tokens: 16,
         ..Config::default()
     };
     let params = SamplingParams {
@@ -98,7 +98,7 @@ fn a_mixed_step_matches_each_sequence_alone() {
     let mut remaining = sequences[1].tokens();
     let mut mixed = (None, None);
     while remaining > 0 {
-        let count = remaining.min(config.max_tokens_per_step - 1);
+        let count = remaining.min(config.max_num_batched_tokens - 1);
         let done = runner.forward(&mut sequences, &[1, count]).unwrap();
         for &(sequence, row) in &done {
             let logits = runner.logits(row).to_vec();

@@ -83,7 +83,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     let mut remaining = sequence.tokens();
     let mut row = None;
     while remaining > 0 {
-        let count = remaining.min(config.max_tokens_per_step);
+        let count = remaining.min(config.max_num_batched_tokens);
         let done = runner.forward(std::slice::from_mut(&mut sequence), &[count])?;
         if let Some(&(_, logits_row)) = done.first() {
             row = Some(logits_row);

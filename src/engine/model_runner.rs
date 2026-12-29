@@ -96,9 +96,9 @@ impl<'a> ModelRunner<'a> {
         );
         let total: usize = counts.iter().sum();
         assert!(
-            total <= self.config.max_tokens_per_step,
+            total <= self.config.max_num_batched_tokens,
             "a step reads {total} tokens, more than the {} allowed",
-            self.config.max_tokens_per_step
+            self.config.max_num_batched_tokens
         );
         for (sequence, &count) in sequences.iter_mut().zip(counts) {
             assert!(

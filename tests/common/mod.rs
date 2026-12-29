@@ -6,7 +6,7 @@ pub fn prefill(runner: &mut ModelRunner<'_>, sequence: &mut Sequence) -> usize {
     let mut remaining = sequence.tokens();
     let mut row = None;
     while remaining > 0 {
-        let count = remaining.min(runner.config().max_tokens_per_step);
+        let count = remaining.min(runner.config().max_num_batched_tokens);
         let done = runner
             .forward(std::slice::from_mut(sequence), &[count])
             .unwrap();

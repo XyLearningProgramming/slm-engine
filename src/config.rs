@@ -4,7 +4,7 @@ use crate::kernels::CacheFormat;
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The most tokens one step reads, over all sequences.
-    pub max_tokens_per_step: usize,
+    pub max_num_batched_tokens: usize,
     /// The most sequences that hold cache blocks at once.
     pub max_sequences: usize,
     /// Tokens per key/value block; a block is also the unit of prefix reuse.
@@ -18,7 +18,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            max_tokens_per_step: 8,
+            max_num_batched_tokens: 8,
             max_sequences: 4,
             block_tokens: 16,
             kv_blocks: 128,
