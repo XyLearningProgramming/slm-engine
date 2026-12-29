@@ -12,10 +12,9 @@ impl CacheFormat {
     }
 }
 
-/// The key or the value cache of one attention layer: blocks of `block_tokens` rows, one row per
-/// token, holding that token's `n_kv_heads` values of `head_dim` numbers. A pool block holds
-/// `pages_per_block` pages, one per key or value of each attention layer, so a layer's page of
-/// pool block `b` is the `b * pages_per_block` page of the pool.
+/// The key or value cache of one attention layer: blocks of `block_tokens` rows, one row per
+/// token, of `n_kv_heads * head_dim` numbers. A pool block holds `pages_per_block` pages, one per
+/// key or value of each attention layer.
 #[derive(Debug, Clone, Copy)]
 pub struct KvLayout {
     pub n_kv_heads: usize,
@@ -34,7 +33,6 @@ impl KvLayout {
         self.block_tokens * self.row_bytes()
     }
 
-    /// Where the row of position `pos` starts in a sequence's cache with this block table.
     pub fn row_offset(&self, block_table: &[u32], pos: usize) -> usize {
         (block_table[pos / self.block_tokens] as usize * self.pages_per_block * self.block_tokens
             + pos % self.block_tokens)
@@ -42,8 +40,7 @@ impl KvLayout {
     }
 }
 
-/// Views bytes that hold 32-bit floats as those floats. The bytes must start at a multiple of
-/// four bytes, as every part of a cache block does.
+/// Views bytes that hold 32-bit floats as those floats; the bytes must start at a multiple of four bytes.
 pub fn as_f32(bytes: &mut [u8]) -> &mut [f32] {
     assert_eq!(bytes.len() % 4, 0, "a float view needs whole floats");
     assert_eq!(

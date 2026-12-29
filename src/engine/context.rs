@@ -31,8 +31,7 @@ impl ForwardContext<'_> {
         &self.block_tables[sequence * stride..][..stride]
     }
 
-    /// The state pages of state group `group` that this step reads and writes for `sequence`,
-    /// in that order.
+    /// The state pages of group `group` that this step reads and then writes for `sequence`.
     pub fn state_blocks_of(&self, sequence: usize, group: usize) -> (&[u32], &[u32]) {
         let per_group = 2 * self.state_page;
         let start = (sequence * self.state_groups + group) * per_group;

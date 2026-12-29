@@ -39,33 +39,25 @@ pub struct Config {
     pub kv_connector: Option<String>,
 }
 
-/// The settings the engine runs with, after `Config` is reconciled with the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub cache: CacheConfig,
     pub scheduler: SchedulerConfig,
-    /// Threads the model's operations are split over.
     pub num_threads: usize,
-    /// The KV connector's name, when one is set.
     pub kv_connector: Option<String>,
 }
 
-/// The cache pool, sized from the memory limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
-    /// Bytes in one block of the pool. Every group of layers draws its blocks from this one
-    /// pool, so a block has the same size whether it holds key/value rows or a sequence's
-    /// recurrent state.
+    /// Bytes in one block of the pool. Every group of layers draws its blocks from this one pool, so a
+    /// block has the same size whether it holds key/value rows or a recurrent state.
     pub bytes_per_block: usize,
-    /// Tokens of key/value rows in one block.
     pub block_size: usize,
     pub kv_cache_dtype: CacheFormat,
-    /// Blocks in the pool, over all sequences and all groups of layers.
     pub num_blocks: usize,
     pub enable_prefix_caching: bool,
 }
 
-/// The step budget and the limits of a sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerConfig {
     pub max_model_len: u32,
@@ -193,10 +185,9 @@ impl Config {
     }
 }
 
-/// Sizes a pool block as one page of key/value rows of `block_size` tokens, over all the
-/// model's attention layers. Every state group's page is split into whole blocks of that
-/// size, so the key/value setting sets the block and a recurrent state takes several blocks.
-/// Returns the key/value tokens per block and the bytes per block.
+/// Sizes a pool block as one page of key/value rows of `block_size` tokens over all attention
+/// layers; every state group's page is split into whole blocks of that size, so a recurrent
+/// state takes several blocks.
 fn unify_pages(
     specs: &[CacheSpec],
     block_size: usize,
@@ -250,7 +241,6 @@ fn state_pages(specs: &[CacheSpec], bytes_per_block: usize) -> usize {
         .sum()
 }
 
-/// The memory limit of the process's cgroup, when the operating system sets one.
 fn cgroup_memory_limit() -> Option<u64> {
     let v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
     let text = v2.trim();

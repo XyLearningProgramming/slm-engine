@@ -22,14 +22,12 @@ use std::collections::HashSet;
 /// token: the model runner fills it from that step's sample.
 pub const PLACEHOLDER: u32 = u32::MAX;
 
-/// One scheduled sequence in a batch: its index among the engine's sequences, how many tokens
-/// the step reads, which step of the sequence it is, and how many tokens the sequence holds
-/// when the batch is prepared. A position at or past that many reads the token the step
+/// One scheduled sequence in a batch. A position at or past `known` reads the token the step
 /// before samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchEntry {
     pub index: usize,
-    /// The request's id, which the model runner knows a sequence by across batches.
+    /// The runner knows the sequence by this id across batches, since slots are reused.
     pub request_id: u64,
     pub count: usize,
     pub step: usize,
@@ -55,13 +53,11 @@ struct SampleRule {
     prompt_len: usize,
 }
 
-/// One model call, prepared by the engine core and run by the model runner: the tokens of
-/// several sequences grouped by sequence, the blocks they read and write, and how each row of
-/// logits is sampled.
+/// One model call: the tokens of several sequences grouped by sequence, the blocks they read
+/// and write, and how each row of logits is sampled.
 pub struct Batch {
     id: u64,
     entries: Vec<BatchEntry>,
-    /// Fresh state pages, which start at zero.
     zero: Vec<StatePage>,
     tokens: Vec<u32>,
     positions: Vec<u32>,
@@ -72,18 +68,15 @@ pub struct Batch {
     state_groups: usize,
     state_page: usize,
     state_blocks: Vec<u32>,
-    /// The sampling rule of each row, in the order of the entries that sample.
+    /// One per entry that samples, in that order.
     rules: Vec<SampleRule>,
-    /// What the connector's halves do with this batch.
     connector_meta: ConnectorMeta,
 }
 
 impl Batch {
-    /// Prepares the step that `scheduled` describes: for each sequence, its index and how many
-    /// tokens it reads, which may be the one token the step before has not sampled yet. Every
-    /// sequence gets the cache blocks its tokens need and the state pages of its step, which
-    /// follow from how many steps it has run, and each sequence whose tokens are then all read
-    /// gets a row of logits.
+    /// Prepares the step that `scheduled` describes. Every sequence gets the cache blocks its
+    /// tokens need and the state pages of its step, which follow from how many steps it has run,
+    /// and each sequence whose tokens are then all read gets a row of logits.
     pub fn prepare(
         cache: &mut KVCacheManager,
         sequences: &mut [Sequence],
@@ -200,30 +193,25 @@ impl Batch {
         Ok(batch)
     }
 
-    /// The batch's id.
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    /// The entries, each with the index of its sequence, how many tokens it reads and which
-    /// step of the sequence it is.
     pub fn entries(&self) -> &[BatchEntry] {
         &self.entries
     }
 
-    /// Adds state pages the executor zeroes before it runs the batch.
     pub fn add_zero_pages(&mut self, pages: Vec<StatePage>) {
         self.zero.extend(pages);
     }
 
-    /// Sets what the connector's halves do with this batch.
     pub fn set_connector_meta(&mut self, meta: ConnectorMeta) {
         self.connector_meta = meta;
     }
 }
 
-/// What the model runner sampled for one sequence in one batch: the token, whether that token
-/// ends the sequence, and the generator's state after the draw.
+/// What the model runner sampled for one sequence in one batch: the token, whether it ends the
+/// sequence, and the generator's state after the draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
     pub index: usize,
@@ -248,9 +236,7 @@ pub struct ExecutorOutput {
 }
 
 /// One copy of the model and the cache bytes it runs on, as vLLM v1's model runner on the
-/// worker. `execute` runs one batch: it zeroes the fresh state pages, fills each placeholder
-/// token from the sample of the step before it, drops the sequences that step already ended,
-/// runs the model and samples a token for each row, remembering what each sequence sampled.
+/// worker; `execute` runs one batch.
 pub struct ModelRunner {
     model: Box<dyn Model>,
     info: ModelInfo,
@@ -261,9 +247,7 @@ pub struct ModelRunner {
     /// The last token each request sampled and how many it has sampled, by request id, which
     /// stays the request's own when a sequence's slot is taken over by another request.
     samples: HashMap<u64, (u32, usize)>,
-    /// The requests whose last sample ended them.
     finished: HashSet<u64>,
-    /// The executor's half of the KV connector, if one is set.
     worker: Option<Box<dyn WorkerConnector>>,
 }
 
@@ -301,8 +285,6 @@ impl Step {
 }
 
 impl ModelRunner {
-    /// Builds the runner over the model and the cache bytes, and the cache manager that the
-    /// engine core keeps.
     pub fn new(
         model: Box<dyn Model>,
         config: EngineConfig,
@@ -334,7 +316,6 @@ impl ModelRunner {
         &self.config
     }
 
-    /// The cache bytes the runner owns.
     pub fn bytes(&self) -> usize {
         self.bytes.bytes()
     }
@@ -346,7 +327,6 @@ impl ModelRunner {
         &self.logits[row * vocab..][..vocab]
     }
 
-    /// Runs one batch and samples its rows.
     pub fn execute(&mut self, batch: &Batch) -> Result<ExecutorOutput> {
         self.bytes.zero_state_pages(&batch.zero);
         if let Some(worker) = &mut self.worker {

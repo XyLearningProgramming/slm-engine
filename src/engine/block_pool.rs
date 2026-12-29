@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 
-/// The key of one full block of tokens: the hash of its tokens and of every token before
-/// them, so a chain of hashes names a prefix.
+/// The key of one full block of tokens: the hash of its tokens and of every token before them.
 pub type BlockHash = u128;
 
-/// Hashes a full block of tokens together with the hash of the blocks before it.
 pub fn hash_block_tokens(parent: BlockHash, tokens: &[u32]) -> BlockHash {
     // Two independent 64-bit streams make the 128-bit hash; each starts from the parent
     // hash, so a block's hash depends on its whole prefix.
@@ -27,10 +25,8 @@ pub fn hash_block_tokens(parent: BlockHash, tokens: &[u32]) -> BlockHash {
 /// The pool blocks a sequence's key/value rows lie in, one per `block_size` tokens.
 pub type BlockTable = Vec<u32>;
 
-/// The pool blocks holding one recurrent state page.
 pub type StatePage = Vec<u32>;
 
-/// A block of the pool: how many sequences hold it, and its place in the free queue.
 struct Block {
     refs: u32,
     /// The hash of the full block of tokens a released key/value block still holds.
@@ -49,7 +45,6 @@ struct FreeQueue {
 }
 
 impl FreeQueue {
-    /// Puts a block at the end, as the most recently released.
     fn push_back(&mut self, blocks: &mut [Block], id: usize) {
         let link = blocks.get_mut(id).expect("a block of the pool");
         link.prev_free = self.tail;
@@ -63,7 +58,6 @@ impl FreeQueue {
         self.len += 1;
     }
 
-    /// Takes the least recently released block.
     fn pop_front(&mut self, blocks: &mut [Block]) -> Option<usize> {
         let id = self.head?;
         let next = blocks[id].next_free;
@@ -78,7 +72,6 @@ impl FreeQueue {
         Some(id)
     }
 
-    /// Takes a block out of the queue wherever it is.
     fn remove(&mut self, blocks: &mut [Block], id: usize) {
         let (prev, next) = (blocks[id].prev_free, blocks[id].next_free);
         match prev {
@@ -106,10 +99,9 @@ impl FreeQueue {
 }
 
 /// The pool of equally sized blocks every cache group draws from, as vLLM v1's block pool:
-/// how many sequences hold each block, the free queue in release order, and the dictionary
-/// of the key/value blocks kept for reuse under their hashes. A block is free when nothing
-/// holds it, and a free block that still holds a cached prefix is taken only after the free
-/// blocks that hold nothing.
+/// how many sequences hold each block, the free queue in release order, and the key/value blocks
+/// kept for reuse under their hashes. A cached free block is taken only after the free blocks
+/// that hold nothing.
 pub struct BlockPool {
     blocks: Vec<Block>,
     free: FreeQueue,
@@ -168,7 +160,6 @@ impl BlockPool {
         self.blocks[id].refs += 1;
     }
 
-    /// The block cached under `hash`, when the cache still holds it.
     pub(super) fn cached_block(&self, hash: BlockHash) -> Option<usize> {
         self.hashes.get(&hash).copied()
     }
@@ -186,12 +177,10 @@ impl BlockPool {
         self.free.len
     }
 
-    /// How many key/value blocks are kept for reuse.
     pub(super) fn num_cached(&self) -> usize {
         self.hashes.len()
     }
 
-    /// The free blocks in the order they are handed out next.
     pub(super) fn free_order(&self) -> Vec<u32> {
         self.free
             .order(&self.blocks)

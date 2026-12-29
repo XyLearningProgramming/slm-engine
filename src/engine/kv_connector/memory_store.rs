@@ -16,8 +16,7 @@ use std::sync::Mutex;
 
 /// A connector that keeps blocks in this process's memory under their hashes: the simplest
 /// store, and the shape of one that keeps them on a local drive. A finished request's full
-/// key/value blocks and the recurrent state it kept at a block boundary are stored, and a
-/// later request whose tokens match starts from them instead of reading them again.
+/// key/value blocks and the state it kept at its last block boundary are stored for later requests.
 #[derive(Debug, Default)]
 pub struct MemoryStore;
 
@@ -53,10 +52,8 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    /// How many whole blocks of a prefix the store holds: the key/value blocks of the first
-    /// `n` blocks and the state of every recurrent group at the end of block `n`, for the
-    /// longest such `n`. A sequence stores its state at its last block boundary only, so that
-    /// is where a later request with the same tokens can start.
+    /// How many whole blocks of a prefix the store holds, the key/value blocks and the state at a
+    /// block boundary together, for the longest such prefix.
     fn matched_blocks(&self, hashes: &[BlockHash]) -> usize {
         let store = self.store.lock().expect("the store");
         // The last block is always read again, as in the local prefix cache, to get its logits.

@@ -33,52 +33,42 @@ use super::sequence::StopReason;
 /// vLLM v1's `max_concurrent_batches` defaults to two.
 const MAX_CONCURRENT_BATCHES: usize = 2;
 
-/// Why a step fails when no request fits the cache pool, even when it runs alone.
 const NO_REQUEST_FITS: &str =
     "no request can be scheduled: one needs more cache blocks than the pool holds";
 
-/// A request as the engine core takes it: its tokens, not its text.
 pub struct EngineCoreRequest {
     pub request_id: u64,
     pub prompt_token_ids: Vec<u32>,
     pub params: SamplingParams,
 }
 
-/// What goes onto the engine core's input queue.
 pub enum EngineCoreMessage {
     Add(EngineCoreRequest),
     Abort(Vec<u64>),
 }
 
-/// What one step produced for one request: the tokens it sampled in that step and, when the
-/// request stopped, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCoreOutput {
     pub request_id: u64,
     pub new_token_ids: Vec<u32>,
     pub finish_reason: Option<FinishReason>,
-    /// The stop string or stop token id that ended the request, when one did.
     pub stop_reason: Option<StopReason>,
     /// Prompt tokens a prefix cache hit spared the request; reported once its prompt is read.
     pub num_cached_tokens: usize,
 }
 
 impl EngineCoreOutput {
-    /// Whether the request stopped in this output.
     pub fn finished(&self) -> bool {
         self.finish_reason.is_some()
     }
 }
 
-/// What one step produced, for every request that sampled a token in it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EngineCoreOutputs {
     pub outputs: Vec<EngineCoreOutput>,
 }
 
-/// The handle on the engine core from other threads, as vLLM's `EngineCoreClient`: requests
-/// and aborts go onto the core's input queue, and whatever it produces comes back on the
-/// output queue the core was started with.
+/// The handle on the engine core from other threads, as vLLM's `EngineCoreClient`.
 #[derive(Clone)]
 pub struct EngineCoreClient {
     input: Sender<EngineCoreMessage>,
@@ -159,13 +149,10 @@ impl Execute {
     }
 }
 
-/// The engine core, as in vLLM v1: the scheduler, the cache manager and the sampler, stepping
-/// over every request, with the model run by the executor. Built in process, `step` runs each
-/// batch on the calling thread as it is scheduled. Started on its own thread, the core hands
-/// each batch to an executor thread and may prepare the next step while the model runs, with
-/// a placeholder token where the step before has not sampled yet; `step_with_batch_queue` is
-/// its loop body, and `run_busy_loop` repeats it, blocking on the input queue when nothing is
-/// scheduled.
+/// The scheduler, the cache manager and the sampler, stepping over every request, as in vLLM v1.
+/// Built in process, `step` runs each batch on the calling thread; started on its own thread,
+/// the core hands each batch to the executor thread and may prepare the next step while the
+/// model runs.
 pub struct EngineCore {
     execute: Execute,
     cache: KVCacheManager,
@@ -181,7 +168,6 @@ pub struct EngineCore {
     in_flight: VecDeque<(u64, Vec<BatchEntry>)>,
     /// Fresh state pages the scheduler handed out, zeroed by the next batch.
     pending_zero_pages: Vec<StatePage>,
-    /// The scheduler's half of the KV connector, if one is set.
     connector: Box<dyn SchedulerConnector>,
 }
 
@@ -232,9 +218,9 @@ impl EngineCore {
         })
     }
 
-    /// Starts the core on its own thread, with an executor thread that runs the model, and
-    /// returns the handle on it, the queue of its outputs and its thread. The core keeps
-    /// running until every handle on it is dropped and its last request finished.
+    /// Starts the core on its own thread, with an executor thread that runs the model, and returns
+    /// the handle on it, the queue of its outputs and its thread. The core keeps running until every
+    /// handle on it is dropped and its last request finished.
     pub fn start(
         model: Box<dyn Model>,
         config: EngineConfig,
@@ -296,17 +282,14 @@ impl EngineCore {
         Ok((client, outputs, thread))
     }
 
-    /// The settings the core runs with.
     pub fn config(&self) -> &EngineConfig {
         &self.config
     }
 
-    /// The bytes of the cache pool the executor owns.
     pub fn cache_bytes(&self) -> usize {
         self.execute.bytes()
     }
 
-    /// Whether any request is waiting or running.
     pub fn has_requests(&self) -> bool {
         !self.scheduler.is_idle()
     }
@@ -319,7 +302,6 @@ impl EngineCore {
             .unwrap_or_else(|| Rng::new(self.rng.next_u64()))
     }
 
-    /// Places a request for the next step.
     pub fn add_request(&mut self, request: EngineCoreRequest) -> Result<()> {
         let max_model_len = self.config.scheduler.max_model_len as usize;
         if request.prompt_token_ids.is_empty() {
@@ -353,8 +335,7 @@ impl EngineCore {
         Ok(())
     }
 
-    /// Takes requests out of the scheduler; their blocks go back once no step in flight
-    /// reads them.
+    /// Requests taken out keep their blocks until no step in flight reads them.
     pub fn abort_requests(&mut self, request_ids: &[u64]) {
         for index in 0..self.sequences.len() {
             if !request_ids.contains(&self.sequences[index].request_id) {
@@ -370,8 +351,6 @@ impl EngineCore {
         }
     }
 
-    /// Gives a finished sequence's blocks back when no step in flight reads them, and frees
-    /// its slot.
     fn release_if_idle(&mut self, index: usize) {
         let sequence = &mut self.sequences[index];
         if sequence.in_flight > 0 || !sequence.status.finished() || sequence.held_for_save {
@@ -381,7 +360,6 @@ impl EngineCore {
         self.free_slots.push(index);
     }
 
-    /// Schedules the next step and keeps its fresh state pages for the next batch.
     fn schedule(&mut self, may_preempt: bool) -> Result<Vec<(usize, usize)>> {
         let SchedulerOutput {
             num_scheduled_tokens,
@@ -397,7 +375,6 @@ impl EngineCore {
         Ok(num_scheduled_tokens)
     }
 
-    /// Prepares one batch from a scheduled step and gives it to the executor.
     fn submit_batch(&mut self, scheduled: &[(usize, usize)]) -> Result<()> {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
@@ -416,7 +393,6 @@ impl EngineCore {
         Ok(())
     }
 
-    /// Runs one step: schedules a batch, runs it and books what it produced.
     pub fn step(&mut self) -> Result<EngineCoreOutputs> {
         let scheduled = self.schedule(true)?;
         if scheduled.is_empty() {
@@ -490,9 +466,6 @@ impl EngineCore {
         }
     }
 
-    /// Books what one batch produced: its sequences' steps are computed, the tokens sampled
-    /// are appended, a request that stopped is finished, and a finished sequence's blocks go
-    /// back once no step in flight reads them.
     fn book(
         &mut self,
         entries: Vec<BatchEntry>,

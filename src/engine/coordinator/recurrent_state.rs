@@ -5,10 +5,8 @@ use super::super::kv_bytes::StateGroup;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
-/// A sequence's two live state pages of one group, once the sequence holds any. A sequence's
-/// steps alternate between the two: step `s` reads the page in slot `s % 2` and writes the
-/// other, so which page a step uses follows from how many steps the sequence has run, and a
-/// step scheduled ahead of the one before it already knows its pages.
+/// A sequence's two live state pages of one group. Step `s` reads the page in slot `s % 2` and
+/// writes the other, so a step scheduled ahead of the one before it already knows its pages.
 #[derive(Debug, Clone, Default)]
 pub struct StateBlocks {
     live: Option<[StatePage; 2]>,
@@ -23,7 +21,6 @@ impl StateBlocks {
         Some((&live[step % 2], &live[1 - step % 2]))
     }
 
-    /// Whether the page step `step` writes is a kept checkpoint.
     pub fn write_pinned(&self, step: usize) -> bool {
         self.pinned[1 - step % 2]
     }
@@ -36,7 +33,6 @@ impl StateBlocks {
         std::mem::replace(&mut live[step % 2], page)
     }
 
-    /// The page kept as a checkpoint, if either is.
     pub fn kept_page(&self) -> Option<&StatePage> {
         let live = self.live.as_ref()?;
         (0..2)
@@ -44,21 +40,18 @@ impl StateBlocks {
             .map(|slot| &live[slot])
     }
 
-    /// The page step `step` wrote.
     fn written(&self, step: usize) -> Option<&StatePage> {
         self.live.as_ref().map(|live| &live[1 - step % 2])
     }
 
-    /// Marks the page step `step` wrote as a kept checkpoint.
     fn pin_written(&mut self, step: usize) {
         self.pinned[1 - step % 2] = true;
     }
 }
 
-/// The policy of the recurrent state groups' cache, as vLLM v1's `MambaManager`: a sequence
-/// holds two live state pages per group and each step reads one and writes the other; the
-/// pages a step wrote at a block boundary are kept under the boundary's hash, with the
-/// key/value blocks of the same tokens, until a later sequence restores them.
+/// The policy of the recurrent state groups' cache, as vLLM v1's `MambaManager`: the pages a
+/// step wrote at a block boundary are kept under the boundary's hash, with the key/value blocks
+/// of the same tokens, until a later sequence restores them.
 pub(super) struct RecurrentStateManager {
     /// The state pages kept for each block boundary, one page per state group.
     checkpoints: HashMap<BlockHash, Vec<StatePage>>,
@@ -166,7 +159,6 @@ impl RecurrentStateManager {
         Some(fresh)
     }
 
-    /// Releases the live state pages of every group.
     pub(super) fn free_state(pool: &mut BlockPool, states: &mut [StateBlocks]) {
         for state in states {
             if let Some(live) = state.live.take() {
@@ -183,9 +175,8 @@ impl RecurrentStateManager {
         }
     }
 
-    /// Keeps the state pages a sequence wrote this step for the block boundary named by
-    /// `hash`, replacing the boundary the sequence kept before. The pages stay held by the
-    /// cache until they are evicted.
+    /// Keeps the state pages a sequence wrote this step for the block boundary named by `hash`,
+    /// replacing the boundary the sequence kept before.
     pub(super) fn keep_checkpoint(
         &mut self,
         pool: &mut BlockPool,
@@ -250,7 +241,6 @@ impl RecurrentStateManager {
         true
     }
 
-    /// How many block boundaries have their state kept.
     pub(super) fn num_checkpoints(&self) -> usize {
         self.checkpoints.len()
     }

@@ -3,9 +3,8 @@ use std::sync::atomic::Ordering;
 
 static COUNT: AtomicUsize = AtomicUsize::new(1);
 
-/// How many threads the kernels split an operation over. One runs everything on the calling
-/// thread, and every count gives the same result, since each piece is computed whole on one
-/// thread.
+/// How many threads the kernels split an operation over; one runs everything on the calling
+/// thread, and every count gives the same result.
 pub fn count() -> usize {
     COUNT.load(Ordering::Relaxed)
 }
@@ -24,7 +23,6 @@ pub fn default_count(available: usize) -> usize {
     cgroup_cpu_quota().unwrap_or(available).max(1)
 }
 
-/// The CPU quota of the process's cgroup in v2, in whole CPUs.
 fn cgroup_cpu_quota() -> Option<usize> {
     let text = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
     let mut parts = text.split_whitespace();
@@ -37,16 +35,15 @@ fn cgroup_cpu_quota() -> Option<usize> {
     (period > 0).then(|| quota.div_ceil(period) as usize)
 }
 
-/// Splits `[0, len)` into at most `count()` contiguous pieces and runs `piece` on each: the
-/// first on the calling thread and one thread each for the others, all finished before it
-/// returns. Pieces are numbered from the first and are never empty, so a piece's number tells
-/// it which scratch it may use.
+/// Splits `[0, len)` into at most `count()` contiguous pieces and runs `piece` on each, the first
+/// on the calling thread, all finished before it returns. Pieces are numbered from the first and
+/// never empty.
 pub fn for_chunks(len: usize, piece: &(dyn Fn(usize, usize, usize) + Sync)) {
     for_chunks_by(count(), len, piece);
 }
 
-/// `for_chunks` over at most `by` pieces, for a caller whose scratch limits how many threads
-/// can run a piece at once.
+/// `for_chunks` over at most `by` pieces, for a caller whose scratch limits how many threads run
+/// a piece at once.
 pub fn for_chunks_by(by: usize, len: usize, piece: &(dyn Fn(usize, usize, usize) + Sync)) {
     let count = by.min(len).max(1);
     let chunk = len.div_ceil(count);

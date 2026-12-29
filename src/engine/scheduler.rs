@@ -15,8 +15,7 @@ use std::collections::VecDeque;
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
 const MAX_STEPS_IN_FLIGHT: usize = 2;
 
-/// What one step reads: for each scheduled sequence, its index among the engine's sequences
-/// and how many tokens it reads.
+/// What one step reads: each scheduled sequence's index and how many tokens it reads.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SchedulerOutput {
     pub num_scheduled_tokens: Vec<(usize, usize)>,
@@ -47,25 +46,20 @@ impl Scheduler {
         self.waiting.push_back(index);
     }
 
-    /// Takes a sequence out of both queues, for example when it finished.
     pub fn remove(&mut self, index: usize) {
         self.waiting.retain(|&i| i != index);
         self.running.retain(|&i| i != index);
     }
 
-    /// Whether no sequence is waiting or running.
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.running.is_empty()
     }
 
-    /// Schedules one step: running sequences come first in arrival order, then waiting ones
-    /// are admitted, all within the token budget. A running sequence reads the tokens no step
-    /// has read yet, or, when every token it holds is already in a step, one token that the
-    /// step before it samples, as vLLM v1 schedules a decoding request ahead with a
-    /// placeholder token; a sequence has at most two steps in flight and never a step past
-    /// its length. When `may_preempt` is clear, a sequence that cannot get a block waits for
-    /// a step in flight to return instead of taking blocks from another, since the blocks a
-    /// step is still reading cannot be freed.
+    /// Running sequences come first in arrival order, then waiting ones are admitted, all within
+    /// the token budget. A sequence with every token already in a step reads the token the step
+    /// before it samples, as vLLM v1 schedules a decoding request ahead with a placeholder token.
+    /// With `may_preempt` clear, a sequence that cannot get a block waits instead of taking blocks
+    /// from another, since the blocks a step in flight reads cannot be freed.
     pub fn schedule(
         &mut self,
         sequences: &mut [Sequence],
@@ -201,8 +195,6 @@ impl Scheduler {
         Ok(output)
     }
 
-    /// Frees a sequence's blocks and puts it back at the head of the waiting queue; it is
-    /// computed again when it is admitted next.
     fn preempt(&mut self, index: usize, sequences: &mut [Sequence], cache: &mut KVCacheManager) {
         sequences[index].status = SequenceStatus::Preempted;
         cache.free_sequence(&mut sequences[index]);
@@ -211,10 +203,9 @@ impl Scheduler {
     }
 }
 
-/// Starts a sequence from the connector's store: it holds the first `external` tokens, so the
-/// sequence takes local blocks for their key/value rows and fresh state pages, all of which
-/// the executor fills from the store, and counts them as read. Returns the fresh state pages
-/// handed out, which the runner zeroes before the load overwrites the ones it fills.
+/// Starts a sequence from the connector's store with the first `external` tokens counted as read:
+/// it takes local blocks for their key/value rows and fresh state pages, which the executor
+/// fills from the store. Returns the fresh state pages, which the runner zeroes first.
 fn admit_from_connector(
     cache: &mut KVCacheManager,
     sequence: &mut Sequence,

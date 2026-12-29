@@ -151,7 +151,6 @@ impl Scratch {
         self.tokens = tokens;
     }
 
-    /// The bytes of step buffers one more token in a step needs.
     fn bytes_per_token(&self) -> usize {
         4 * (3 * self.hidden + 2 * self.ffn)
             + self.attn.bytes_per_token()

@@ -11,17 +11,15 @@ mod memory_store;
 
 pub use memory_store::MemoryStore;
 
-/// What one pool block a connector stores or loads holds: the key/value rows of one block of
-/// tokens, or part of the recurrent state a delta layer group kept at a block boundary. Every
-/// pool block has the same bytes, so a connector moves blocks without knowing their layout.
+/// What one pool block a connector stores or loads holds: key/value rows, or the recurrent state a
+/// delta layer group kept at a block boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     KeyValue,
     State { group: usize },
 }
 
-/// One pool block a connector stores or loads: which block, and the hash of the tokens it
-/// belongs to.
+/// One pool block a connector stores or loads, with the hash of the tokens it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRef {
     pub block_id: u32,
@@ -29,10 +27,8 @@ pub struct BlockRef {
     pub kind: BlockKind,
 }
 
-/// What a request's answer from the connector's store is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matched {
-    /// The store holds nothing of the request.
     None,
     /// The store holds this many tokens of the request, a whole number of blocks.
     Tokens(usize),
@@ -40,9 +36,8 @@ pub enum Matched {
     Pending,
 }
 
-/// The work the scheduler side hands the executor side with a batch: blocks to fill from the
-/// store before the model reads them, and finished requests whose blocks to store, which stay
-/// in the pool until that is done.
+/// The work the scheduler side hands the executor side with a batch: blocks to fill from the store
+/// before the model reads them, and finished requests whose blocks to store.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConnectorMeta {
     pub loads: Vec<BlockRef>,
@@ -50,24 +45,22 @@ pub struct ConnectorMeta {
 }
 
 impl ConnectorMeta {
-    /// Whether there is nothing to do.
     pub fn is_empty(&self) -> bool {
         self.loads.is_empty() && self.saves.is_empty()
     }
 }
 
-/// The scheduler's half of a connector, as vLLM v1's connector in the scheduler role: it runs
-/// on the engine core's thread and decides what comes from and goes to the store.
+/// The scheduler's half of a connector, as vLLM v1's connector in the scheduler role; it runs on
+/// the engine core's thread and decides what comes from and goes to the store.
 pub trait SchedulerConnector: Send {
-    /// Tells the connector the cache's shape once: how many recurrent state groups share the
-    /// pool and how many tokens one key/value block holds.
+    /// Tells the connector the cache's shape once: the number of recurrent state groups and the
+    /// tokens in one key/value block.
     fn bind_cache_layout(&mut self, _state_groups: usize, _block_size: usize) {}
     /// How many tokens of a request the store holds: a prefix of its block hashes, a whole
     /// number of blocks. Asked before the request is admitted.
     fn get_num_new_matched_tokens(&mut self, request_id: u64, hashes: &[BlockHash]) -> Matched;
 
-    /// Notes the blocks of a request that the executor fills from the store, chosen when the
-    /// request was admitted.
+    /// The blocks of a request that the executor fills from the store.
     fn schedule_load(&mut self, request_id: u64, blocks: Vec<BlockRef>);
 
     /// A request finished. Returns whether the connector takes its blocks: they then stay in
@@ -85,9 +78,8 @@ pub trait SchedulerConnector: Send {
     fn has_pending_saves(&self) -> bool;
 }
 
-/// The executor's half of a connector, as vLLM v1's connector in the worker role: it runs on
-/// the executor's thread, next to the cache bytes, and moves blocks between the pool and the
-/// store. Both operations finish before they return.
+/// The executor's half of a connector, as vLLM v1's connector in the worker role; it runs on the
+/// executor's thread, beside the cache bytes. Both operations finish before they return.
 pub trait WorkerConnector: Send {
     /// Takes the work of the next batch.
     fn bind_connector_meta(&mut self, meta: ConnectorMeta);
@@ -99,10 +91,8 @@ pub trait WorkerConnector: Send {
     fn wait_for_save(&mut self, bytes: &KVBytes) -> Result<Vec<u64>>;
 }
 
-/// The two halves of a connector, built for one engine.
 pub type ConnectorPair = (Box<dyn SchedulerConnector>, Box<dyn WorkerConnector>);
 
-/// Builds a connector's halves from the engine's settings.
 pub type ConnectorFactory = fn(&EngineConfig) -> Result<ConnectorPair>;
 
 /// A connector that does nothing, the engine's default.
@@ -145,7 +135,6 @@ impl WorkerConnector for NoopConnector {
     }
 }
 
-/// The connectors that `Config::kv_connector` can name, by name.
 fn registry() -> &'static Mutex<HashMap<&'static str, ConnectorFactory>> {
     static REGISTRY: OnceLock<Mutex<HashMap<&'static str, ConnectorFactory>>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
@@ -163,7 +152,6 @@ pub fn register(name: &'static str, factory: ConnectorFactory) {
         .insert(name, factory);
 }
 
-/// Builds the connector the settings name, or the one that does nothing.
 pub fn build(config: &EngineConfig) -> Result<ConnectorPair> {
     let Some(name) = &config.kv_connector else {
         return Ok((Box::new(NoopConnector), Box::new(NoopConnector)));

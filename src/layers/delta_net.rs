@@ -4,8 +4,7 @@ use crate::kernels;
 use crate::layers::layernorm::RmsNorm;
 use crate::layers::linear::Linear;
 
-/// Part of a state piece that lies in one pool block; the piece may run on into the next
-/// block, which is `rest`.
+/// Part of a state piece in one pool block; the piece may run on into the next block, `rest`.
 struct Piece<'a> {
     first: &'a mut [f32],
     rest: &'a mut [f32],
@@ -45,7 +44,6 @@ pub struct DeltaNetState<'a> {
 }
 
 impl<'a> DeltaNetState<'a> {
-    /// The floats of one sequence's state in one layer.
     pub fn floats(n_heads: usize, head_dim: usize, conv_width: usize, conv_kernel: usize) -> usize {
         n_heads * head_dim * head_dim + (conv_kernel - 1) * conv_width
     }
@@ -80,7 +78,6 @@ impl<'a> DeltaNetState<'a> {
         (self.conv_kernel - 1) * self.conv_width
     }
 
-    /// The `len` floats at `offset`.
     fn piece(&mut self, offset: usize, len: usize) -> Piece<'_> {
         let (block, at) = (offset / self.chunk, offset % self.chunk);
         let first_len = (self.chunk - at).min(len);
@@ -98,7 +95,6 @@ impl<'a> DeltaNetState<'a> {
         self.chunks[offset / self.chunk][offset % self.chunk]
     }
 
-    /// The `head_dim` floats at `offset`, which may run from one block into the next.
     fn row(&self, offset: usize) -> (&[f32], &[f32]) {
         let (block, at) = (offset / self.chunk, offset % self.chunk);
         let first = &self.chunks[block][at..];
@@ -144,7 +140,6 @@ impl DeltaNetScratch {
         }
     }
 
-    /// The bytes one more token in a step needs here.
     pub fn bytes_per_token(&self) -> usize {
         4 * (self.width + 2 * self.value_dim + 2 * self.n_heads)
     }
@@ -178,11 +173,9 @@ pub struct GatedDeltaNet {
 }
 
 impl GatedDeltaNet {
-    /// One layer over the whole step: the projections run for every token, then each sequence's
-    /// state is brought forward through its tokens in order. A sequence reads the state from
-    /// before the step in one page and writes the new state into its other page, so the state
-    /// from before the step stays untouched. `state` is this layer's state group and its
-    /// index in it.
+    /// One layer over the whole step: the projections run for every token, then each sequence's state
+    /// is brought forward through its tokens in order, read from the page before the step and written
+    /// to its other page. `state` is this layer's state group and its index in it.
     pub fn forward(
         &self,
         out: &mut [f32],

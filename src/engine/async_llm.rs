@@ -15,9 +15,8 @@ use crate::sampling::SamplingParams;
 use crate::tokenizer::Tokenizer;
 use std::sync::mpsc::TryRecvError;
 
-/// The front end, as vLLM v1's `AsyncLLM`. Requests go to the engine core's thread over its
-/// input queue; the core steps as fast as it has work and waits on its queue when idle. Outputs
-/// come back on the core's output queue and are turned into each request's outputs here.
+/// The front end, as vLLM v1's `AsyncLLM`: requests go to the engine core's thread over its
+/// input queue, and outputs come back on the core's output queue.
 pub struct AsyncLLM {
     core: Option<EngineCoreClient>,
     outputs: EngineCoreOutputQueue,
@@ -31,7 +30,6 @@ pub struct AsyncLLM {
 }
 
 impl AsyncLLM {
-    /// Loads the model into an engine core on its own thread.
     pub fn new(model: Box<dyn Model>, tokenizer: Tokenizer, config: &Config) -> Result<Self> {
         let engine_config = config.resolve(model.as_ref())?;
         let memory = MemoryUsage {
@@ -57,12 +55,10 @@ impl AsyncLLM {
         })
     }
 
-    /// What the engine holds in memory, in bytes.
     pub fn memory(&self) -> MemoryUsage {
         self.memory
     }
 
-    /// The settings the engine runs with, after reconciling the client's with the model.
     pub fn config(&self) -> &EngineConfig {
         &self.config
     }
@@ -71,7 +67,6 @@ impl AsyncLLM {
         self.output_processor.get_num_unfinished_requests()
     }
 
-    /// The id of the thread the engine core runs on.
     pub fn core_thread(&self) -> Option<std::thread::ThreadId> {
         self.core.as_ref().map(EngineCoreClient::thread)
     }
@@ -104,8 +99,8 @@ impl AsyncLLM {
         Ok(prompt)
     }
 
-    /// Adds a request and returns where its outputs arrive. Read them with `get`, or block on
-    /// each with the collector's `get_nowait` after `step`.
+    /// Adds a request and returns where its outputs arrive; read them with `get` or with the
+    /// collector's `get_nowait`.
     pub fn add_request(
         &mut self,
         prompt: &str,
@@ -167,9 +162,8 @@ impl AsyncLLM {
         }
     }
 
-    /// Waits for the engine core's next step and turns its outputs into request outputs,
-    /// as the front end's output handler waits on the core's output queue. Returns false
-    /// when the core stopped.
+    /// Waits for the engine core's next step and turns its outputs into request outputs; returns
+    /// false when the core stopped.
     fn wait_for_outputs(&mut self) -> Result<bool> {
         match self.outputs.recv() {
             Ok(Ok(outputs)) => {
@@ -188,9 +182,8 @@ impl AsyncLLM {
         }
     }
 
-    /// Turns everything the core has produced since the call before into request outputs,
-    /// without waiting, as the front end's output handler does between waits; returns how
-    /// many steps that was.
+    /// Turns everything the core has produced since the call before into request outputs, without
+    /// waiting; returns how many steps that was.
     pub fn process_outputs(&mut self) -> Result<usize> {
         let mut steps = 0;
         loop {
@@ -234,8 +227,7 @@ impl AsyncLLM {
         )
     }
 
-    /// Takes requests out of the engine; each one's reader gets a final output that says it
-    /// was aborted.
+    /// Each request's reader gets a final output that says it was aborted.
     pub fn abort(&mut self, request_ids: &[u64]) {
         let aborted = self.output_processor.abort_requests(request_ids);
         if let Some(core) = &self.core {
@@ -253,7 +245,7 @@ impl Drop for AsyncLLM {
 }
 
 /// The outputs of one request in the order the engine produced them, as vLLM's `generate`
-/// stream: what the collector holds, or the engine's next step when it holds nothing.
+/// stream: what the collector holds, or the engine's next step.
 pub struct Generate<'e> {
     llm: &'e mut AsyncLLM,
     collector: RequestOutputCollector,
@@ -298,10 +290,9 @@ impl Iterator for Generate<'_> {
     }
 }
 
-/// What the engine holds in memory while it runs, in bytes: the model's weights in one
-/// read-only memory map, the cache pool of blocks that every sequence's keys, values and
-/// state share, and the step buffers that one step of the token budget fills. A host checks
-/// the total against the memory its process may use.
+/// What the engine holds in memory while it runs, in bytes: the model's weights in one read-only
+/// memory map, the cache pool that every sequence's keys, values and state share, and the step
+/// buffers that one step fills. A host checks the total against the memory its process may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryUsage {
     pub model_bytes: u64,

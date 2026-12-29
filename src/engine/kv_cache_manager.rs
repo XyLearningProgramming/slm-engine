@@ -12,66 +12,54 @@ use crate::error::Result;
 
 pub use super::coordinator::recurrent_state::StateBlocks;
 
-/// The cache as the scheduler sees it, as vLLM v1's `KVCacheManager`: a layout-free interface
-/// over the coordinator, which owns the block pool and one manager per kind of cache group.
-/// The scheduler never sees bytes, hashes or state pages beyond what it hands over.
+/// The cache as the scheduler sees it, as vLLM v1's `KVCacheManager`: the scheduler never
+/// sees bytes, hashes or state pages beyond what it hands over.
 pub struct KVCacheManager {
     coordinator: Coordinator,
 }
 
 impl KVCacheManager {
-    /// Builds the cache over a pool of `config.num_blocks` blocks, and the cache bytes the
-    /// model runner keeps.
     pub fn new(specs: &[CacheSpec], config: &CacheConfig) -> Result<(Self, KVBytes)> {
         let (bytes, coordinator) = Coordinator::new(specs, config)?;
         Ok((Self { coordinator }, bytes))
     }
 
-    /// Whether full key/value blocks and the state at block boundaries are kept for reuse.
     pub fn enable_prefix_caching(&self) -> bool {
         self.coordinator.enable_prefix_caching()
     }
 
-    /// The number of state groups, one per `RecurrentState` spec.
     pub fn state_groups(&self) -> usize {
         self.coordinator.state_groups()
     }
 
-    /// The page size when there are `groups` state groups, zero when there are none.
     pub fn blocks_per_page_of(&self, groups: usize) -> usize {
         self.coordinator.blocks_per_page_of(groups)
     }
 
-    /// Tokens of key/value rows in one block.
     pub fn block_size(&self) -> usize {
         self.coordinator.block_size()
     }
 
-    /// The longest run of a prefix's block hashes that the cache still holds, touching each
-    /// block so it stays.
+    /// The longest run of a prefix's block hashes the cache still holds, each held one more sequence.
     pub fn find_cache_hits(&mut self, hashes: &[BlockHash]) -> Vec<u32> {
         self.coordinator.find_cache_hits(hashes)
     }
 
-    /// Restores what the cache holds for a sequence's prefix and returns the fresh state pages
-    /// handed out beside it, which the runner zeroes; the sequence then starts with that many
-    /// tokens read.
+    /// Restores what the cache holds for a sequence's prefix; returns the fresh state pages handed
+    /// out beside it, which the runner zeroes.
     pub fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
         self.coordinator.get_computed_blocks(sequence)
     }
 
-    /// Keeps the full blocks of a sequence's key/value table reusable under their hashes.
     pub fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.coordinator.cache_blocks(table, hashes, full_blocks);
     }
 
-    /// The kept state pages for a block boundary, held by one more sequence.
+    /// The kept state pages for a block boundary, each held one more sequence.
     pub fn find_checkpoint(&mut self, hash: BlockHash) -> Option<Vec<StatePage>> {
         self.coordinator.find_checkpoint(hash)
     }
 
-    /// Keeps the state pages a sequence wrote this step for the block boundary named by
-    /// `hash`, replacing the boundary the sequence kept before.
     pub fn keep_checkpoint(
         &mut self,
         hash: BlockHash,
@@ -88,8 +76,7 @@ impl KVCacheManager {
         self.coordinator.num_cached()
     }
 
-    /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`
-    /// tokens; `false` when the pool is short.
+    /// Returns `false` when the pool is short.
     pub fn allocate_slots(
         &mut self,
         table: &mut BlockTable,
@@ -100,8 +87,6 @@ impl KVCacheManager {
             .allocate_slots(table, num_computed_tokens, num_new_tokens)
     }
 
-    /// Whether the pool could hold `tokens` more tokens for a sequence that has read
-    /// `num_computed_tokens` so far, over the `table_len` blocks it already holds.
     pub fn has_slots_for(
         &self,
         table_len: usize,
@@ -112,7 +97,6 @@ impl KVCacheManager {
             .has_slots_for(table_len, num_computed_tokens, num_new_tokens)
     }
 
-    /// Releases the blocks of a key/value table.
     pub fn free(&mut self, table: &[u32]) {
         self.coordinator.free(table);
     }
@@ -138,7 +122,6 @@ impl KVCacheManager {
         self.coordinator.ensure_writable(states, step)
     }
 
-    /// Releases the live state pages of every group.
     pub fn free_state(&mut self, states: &mut [StateBlocks]) {
         self.coordinator.free_state(states);
     }
@@ -154,11 +137,8 @@ impl KVCacheManager {
         self.coordinator.set_keep_state(keep);
     }
 
-    /// Books a batch that came back: each of its entries has run its step, so its tokens are
-    /// computed, and with prefix caching its full key/value blocks are kept and, where its
-    /// step ended at a block boundary, the state it wrote. An entry in `dropped` did not run.
-    /// Returns the sequences that finished earlier and now hold no step in flight, so their
-    /// blocks are released here.
+    /// Books a batch that came back. An entry in `dropped` did not run. Returns the sequences that
+    /// finished earlier and now hold no step in flight, so their blocks are released here.
     pub fn complete(
         &mut self,
         sequences: &mut [Sequence],
@@ -168,7 +148,6 @@ impl KVCacheManager {
         self.coordinator.complete(sequences, entries, dropped)
     }
 
-    /// The free blocks in the order they are handed out next.
     pub fn free_order(&self) -> Vec<u32> {
         self.coordinator.free_order()
     }

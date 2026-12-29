@@ -3,8 +3,8 @@ use crate::error::Result;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
 
-/// Picks the next token from one sequence's logits: the most likely token at temperature 0,
-/// otherwise a random token with probability after the softmax at that temperature.
+/// Picks the next token from one sequence's logits: the most likely at temperature 0, else a random one
+/// by the softmax at that temperature.
 pub fn sample(logits: &[f32], params: &SamplingParams, rng: &mut Rng) -> Result<u32> {
     assert!(!logits.is_empty());
     if params.temperature < 0.0 {

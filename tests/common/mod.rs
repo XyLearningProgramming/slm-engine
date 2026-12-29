@@ -45,7 +45,6 @@ impl Runner {
         })
     }
 
-    /// Releases everything a sequence holds in the caches.
     pub fn free(&mut self, sequence: &mut Sequence) {
         self.cache.free_sequence(sequence);
     }

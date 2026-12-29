@@ -11,7 +11,6 @@ use crate::tokenizer::Tokenizer;
 
 use super::core::EngineCoreOutputs;
 
-/// The output of one completion. A request has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionOutput {
     pub index: usize,
@@ -20,7 +19,6 @@ pub struct CompletionOutput {
     pub token_ids: Vec<u32>,
     /// Set in the output in which the request stops.
     pub finish_reason: Option<FinishReason>,
-    /// The stop string or stop token id that stopped the request, when one did.
     pub stop_reason: Option<StopReason>,
 }
 
@@ -30,7 +28,6 @@ pub struct RequestOutput {
     pub request_id: u64,
     pub prompt_token_ids: Vec<u32>,
     pub outputs: Vec<CompletionOutput>,
-    /// Whether the request stopped in this output.
     pub finished: bool,
     /// Prompt tokens a prefix cache hit spared the request.
     pub num_cached_tokens: usize,
@@ -54,9 +51,8 @@ impl RequestOutput {
     }
 }
 
-/// Turns tokens into text as they arrive, as vLLM's `IncrementalDetokenizer`: it keeps the text
-/// of the tokens before `prefix_offset`, and holds back a trailing token whose characters are
-/// not complete yet.
+/// Turns tokens into text as they arrive, as vLLM's `IncrementalDetokenizer`, holding back a
+/// trailing token whose characters are not complete yet.
 struct IncrementalDetokenizer {
     token_ids: Vec<u32>,
     prefix_offset: usize,
@@ -102,8 +98,8 @@ impl IncrementalDetokenizer {
         Ok(if delta { delta_text } else { self.text.clone() })
     }
 
-    /// Keeps only the tokens whose text lies before byte `cut` of the text, and ends the
-    /// text there; returns how many tokens were dropped.
+    /// Drops the tokens whose text lies past byte `cut` of the text and ends the text there; returns
+    /// how many tokens were dropped.
     fn truncate(&mut self, tokenizer: &Tokenizer, cut: usize) -> usize {
         let mut bytes = 0;
         let mut kept = 0;
@@ -125,14 +121,12 @@ impl IncrementalDetokenizer {
     }
 }
 
-/// Whether a run of tokens decodes to whole characters.
 fn decodes_whole(tokens: &[u32], tokenizer: &Tokenizer) -> bool {
     tokenizer
         .decode(tokens)
         .is_ok_and(|text| !text.contains('\u{FFFD}'))
 }
 
-/// What the output processor keeps for one request between its outputs.
 struct RequestState {
     prompt_token_ids: Vec<u32>,
     detokenizer: IncrementalDetokenizer,
@@ -144,8 +138,7 @@ struct RequestState {
 }
 
 /// Collects one request's streamed outputs for the code that reads them, as vLLM's
-/// `RequestOutputCollector`: one output at a time, merged when the engine produces the next
-/// one before the reader took the last.
+/// `RequestOutputCollector`, merging outputs produced before the reader took the last.
 #[derive(Clone, Default)]
 pub struct RequestOutputCollector {
     request_id: u64,
@@ -174,7 +167,6 @@ impl RequestOutputCollector {
         }
     }
 
-    /// Takes the output offered, without waiting.
     pub fn get_nowait(&self) -> Option<RequestOutput> {
         self.output.lock().unwrap().take()
     }
@@ -221,7 +213,6 @@ impl OutputProcessor {
         self.request_states.len()
     }
 
-    /// Takes the output waiting for a request, if any.
     pub fn get_nowait(&mut self, request_id: u64) -> Option<RequestOutput> {
         self.request_states
             .get(&request_id)?
@@ -230,8 +221,8 @@ impl OutputProcessor {
             .get_nowait()
     }
 
-    /// Takes requests out of the processor, giving each one's reader a final output that
-    /// says it was aborted; returns the ids for the engine core to drop.
+    /// Gives each request's reader a final output that says it was aborted; returns the ids for
+    /// the engine core to drop.
     pub fn abort_requests(&mut self, request_ids: &[u64]) -> Vec<u64> {
         request_ids
             .iter()
@@ -260,9 +251,8 @@ impl OutputProcessor {
             .collect()
     }
 
-    /// Processes one step's outputs: decodes each request's new tokens, builds its request
-    /// output and offers it to the request's reader, or returns it when the request has none.
-    /// This is the only loop over a step's outputs.
+    /// Decodes each request's new tokens, builds its request output and offers it to the request's
+    /// reader, or returns it when the request has none. The only loop over a step's outputs.
     pub fn process_outputs(
         &mut self,
         outputs: &EngineCoreOutputs,
@@ -340,7 +330,7 @@ impl OutputProcessor {
     }
 }
 
-/// The first stop string in `text`: where it starts and which it is.
+/// Where the first stop string in `text` starts, and which it is.
 fn find_stop_string<'a>(
     stop: impl Iterator<Item = &'a String>,
     text: &str,

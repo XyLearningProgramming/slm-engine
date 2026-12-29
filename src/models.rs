@@ -11,7 +11,6 @@ use crate::models::qwen35::Qwen35Config;
 use crate::weights::Weights;
 
 /// A loaded model: its layers, built from its config and the weights.
-/// A loaded model. It owns its view of the weights, so it can move to the engine's thread.
 pub trait Model: Send {
     fn info(&self) -> ModelInfo;
 
@@ -24,14 +23,11 @@ pub trait Model: Send {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
-    /// The longest sequence the model was built for, in tokens.
     pub context_length: u32,
-    /// The token that ends the model's output.
     pub eos_token_id: u32,
     pub vocab_size: u32,
     /// The bytes of step buffers one more token in a step needs.
     pub step_bytes_per_token: usize,
-    /// The bytes of the model's weights, which stay in memory while it runs.
     pub model_bytes: u64,
 }
 
@@ -52,7 +48,6 @@ impl ModelConfig {
     }
 }
 
-/// Builds the model from its config and the weights.
 pub fn from_config(config: ModelConfig, weights: &Weights) -> Result<Box<dyn Model>> {
     match config {
         ModelConfig::Qwen35(config) => Ok(Box::new(Qwen35::new(config, weights)?)),

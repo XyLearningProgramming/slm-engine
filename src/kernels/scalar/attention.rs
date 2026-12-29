@@ -6,8 +6,7 @@ use crate::kernels::for_pieces;
 use crate::kernels::sigmoid;
 use half::f16;
 
-/// One storage format of the key/value cache: how a token's keys and values are packed, and
-/// how one query head reads them back.
+/// One storage format of the key/value cache: how a token's keys and values are packed and read back.
 trait CacheValues {
     fn pack(dst: &mut [u8], src: &[f32]);
     #[allow(clippy::too_many_arguments)]

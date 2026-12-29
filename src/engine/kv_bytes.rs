@@ -4,16 +4,13 @@ use crate::kernels::KvLayout;
 use crate::kernels::as_f32;
 use std::mem::size_of;
 
-/// One recurrent state group. A pool block has two halves, one holding every block's key
-/// pages and one every block's value pages, so a group reads its state from the same bytes
-/// as equally sized pieces, some in each half; a layer's state runs through its pieces.
+/// One recurrent state group. A pool block has two halves, key pages and value pages, and a group
+/// reads its state as equally sized pieces, some in each half; a layer's state runs through its pieces.
 #[derive(Clone)]
 pub(super) struct StateGroup {
     /// 32-bit floats of one sequence's state in one layer.
     floats: usize,
-    /// 32-bit floats in one piece.
     piece_floats: usize,
-    /// Pieces one pool block holds for the group.
     pieces_per_block: usize,
     /// Pieces one layer's slot in a block counts.
     pieces_per_layer: usize,
@@ -75,7 +72,6 @@ impl KVBytes {
         }
     }
 
-    /// The caches of one step.
     pub fn store(&mut self) -> CacheStore<'_> {
         CacheStore {
             layout: self.layout,
@@ -85,7 +81,7 @@ impl KVBytes {
         }
     }
 
-    /// Sets freshly handed-out state pages to zero, in both halves of each of their blocks.
+    /// Sets freshly handed-out state pages to zero.
     pub fn zero_state_pages(&mut self, pages: &[super::block_pool::StatePage]) {
         let half = self.bytes_per_block / 2;
         let pool_half = self.pool.len() / 2;
@@ -98,12 +94,10 @@ impl KVBytes {
         }
     }
 
-    /// The bytes of the pool.
     pub fn bytes(&self) -> usize {
         self.pool.len()
     }
 
-    /// The bytes of one pool block.
     pub fn bytes_per_block(&self) -> usize {
         self.bytes_per_block
     }
@@ -129,7 +123,6 @@ impl KVBytes {
     }
 }
 
-/// The caches of one step, borrowed from the cache bytes.
 pub struct CacheStore<'a> {
     layout: KvLayout,
     bytes_per_block: usize,
@@ -142,10 +135,9 @@ impl CacheStore<'_> {
         self.layout
     }
 
-    /// The key and value caches of attention layer `layer`: the pool from where that layer's
-    /// key pages start, and from where its value pages start. The first half of the pool holds
-    /// every block's key pages and the second half every block's value pages, one page per
-    /// layer in each; the kernels find a block's page by its id and `KvLayout::pages_per_block`.
+    /// The key and value caches of attention layer `layer`, as spans of the pool: the first half of the
+    /// pool holds every block's key pages and the second half its value pages, one page per layer in
+    /// each; the kernels find a block's page by its id and `KvLayout::pages_per_block`.
     pub fn kv(&mut self, layer: usize) -> (&mut [u8], &mut [u8]) {
         let page = self.layout.block_bytes();
         let (k, v) = self.pool.split_at_mut(self.pool.len() / 2);
@@ -176,9 +168,8 @@ impl CacheStore<'_> {
         Some((start, floats * size_of::<f32>()))
     }
 
-    /// The recurrent state of layer `layer` in two different state pages of state group
-    /// `group`, the first one returned for the first page. A page's pieces come in the order
-    /// of the layer's state.
+    /// The recurrent state of layer `layer` in two state pages of group `group`, the first returned for
+    /// the first page; a page's pieces come in the order of the layer's state.
     pub fn state_pair(
         &mut self,
         group: usize,

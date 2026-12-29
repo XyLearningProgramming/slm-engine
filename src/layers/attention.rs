@@ -39,7 +39,6 @@ impl AttentionScratch {
         self.tokens = tokens;
     }
 
-    /// The bytes one more token in a step needs here.
     pub fn bytes_per_token(&self) -> usize {
         4 * (self.q_row + 2 * self.kv_row + self.out_row)
     }
@@ -59,8 +58,8 @@ pub struct GatedAttention {
 }
 
 impl GatedAttention {
-    /// One layer over the whole step: the projections run for every token, then each sequence
-    /// attends over its own cache. `layer` is this layer's index among the attention layers.
+    /// One layer over the whole step: the projections run for every token, then each sequence attends over
+    /// its own cache; `layer` is this layer's index among the attention layers.
     pub fn forward(
         &self,
         out: &mut [f32],

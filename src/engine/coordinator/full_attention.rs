@@ -2,9 +2,8 @@ use super::super::block_pool::BlockHash;
 use super::super::block_pool::BlockPool;
 use super::super::block_pool::BlockTable;
 
-/// The policy of the attention layers' cache, as vLLM v1's `FullAttentionManager`: a
-/// sequence holds one block per `block_size` tokens of key/value rows until it is released,
-/// and a full block is kept reusable under the hash of its tokens.
+/// The policy of the attention layers' cache, as vLLM v1's `FullAttentionManager`: a full
+/// block is kept reusable under the hash of its tokens.
 pub(super) struct FullAttentionManager {
     block_size: usize,
     enable_prefix_caching: bool,
@@ -18,7 +17,6 @@ impl FullAttentionManager {
         }
     }
 
-    /// Whether full key/value blocks are kept for reuse.
     pub(super) fn enable_prefix_caching(&self) -> bool {
         self.enable_prefix_caching
     }
@@ -46,8 +44,6 @@ impl FullAttentionManager {
         true
     }
 
-    /// Whether the pool could hold `tokens` more tokens for a sequence that has read
-    /// `num_computed_tokens` so far, over the `table_len` blocks it already holds.
     pub(super) fn has_slots_for(
         &self,
         pool: &BlockPool,
@@ -59,8 +55,7 @@ impl FullAttentionManager {
         needed.saturating_sub(table_len) <= pool.num_free()
     }
 
-    /// The longest run of a prefix's block hashes that the cache still holds, touching each
-    /// block so it stays.
+    /// The longest run of a prefix's block hashes the cache still holds, each held one more sequence.
     pub(super) fn find_cache_hits(&self, pool: &mut BlockPool, hashes: &[BlockHash]) -> Vec<u32> {
         let mut hits = Vec::new();
         for &hash in hashes {
@@ -73,7 +68,6 @@ impl FullAttentionManager {
         hits
     }
 
-    /// Keeps the full blocks of a sequence's key/value table reusable under their hashes.
     pub(super) fn cache_blocks(
         &self,
         pool: &mut BlockPool,

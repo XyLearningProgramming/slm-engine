@@ -15,16 +15,13 @@ pub struct SamplingParams {
     /// 0 picks the most likely token; above 0, a random token by the softmax at this temperature.
     pub temperature: f32,
     pub max_tokens: u32,
-    /// Generates past the end-of-text token.
     pub ignore_eos: bool,
-    /// Makes this request's random draws repeat: the same seed, prompt and settings give the
-    /// same tokens. Default: none, drawing from the engine's generator.
+    /// Makes this request's random draws repeat; the same seed, prompt and settings give the same tokens.
     pub seed: Option<u64>,
     pub output_kind: RequestOutputKind,
-    /// Strings that end the request as soon as the output text contains one of them; the
-    /// text ends before the string unless `include_stop_str_in_output` is set.
+    /// Strings that end the request as soon as the output text contains one; the text ends before the
+    /// string unless `include_stop_str_in_output` is set.
     pub stop: Vec<String>,
-    /// Token ids that end the request when one of them is sampled.
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
 }
@@ -59,7 +56,6 @@ impl Rng {
         self.0
     }
 
-    /// A uniform number from 0 to 1.
     pub fn next_f64(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;

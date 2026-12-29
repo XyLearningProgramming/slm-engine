@@ -5,7 +5,6 @@ use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
 
-/// Why a sequence stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
     /// The model produced its end-of-text token.
@@ -15,8 +14,7 @@ pub enum FinishReason {
     Aborted,
 }
 
-/// What ended a request that stopped before its length: a stop string in its text or a
-/// sampled token id, as vLLM's `stop_reason`.
+/// What ended a request that stopped before its length: a stop string in its text or a sampled token id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     String(String),
@@ -43,8 +41,7 @@ pub struct Sequence {
     pub request_id: u64,
     pub params: SamplingParams,
     pub num_computed_tokens: usize,
-    /// Steps of the sequence that are prepared but not yet finished, as a step scheduled
-    /// ahead of the one before it is; their blocks stay allocated until the last returns.
+    /// Steps prepared but not finished, as one scheduled ahead of the other; their blocks stay allocated.
     pub(super) in_flight: usize,
     /// Tokens those steps read beyond the ones computed, which is where the next step starts.
     pub(super) tokens_ahead: usize,
@@ -67,7 +64,6 @@ pub struct Sequence {
     pub(super) checkpoint: Option<BlockHash>,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
-    /// This request's own generator, when its seed is set.
     /// The request's generator: seeded by the request, or drawn from the engine's.
     pub(super) rng: Rng,
 }
@@ -104,7 +100,6 @@ impl Sequence {
         &self.output
     }
 
-    /// Whether the sequence stopped, by its end-of-text token or its length.
     pub fn is_finished(&self) -> bool {
         matches!(self.status, SequenceStatus::Finished(_))
     }
@@ -155,7 +150,6 @@ impl Sequence {
         }
     }
 
-    /// The hashes of the sequence's full blocks of key/value rows.
     pub fn block_hashes(&self) -> &[BlockHash] {
         &self.block_hashes
     }
