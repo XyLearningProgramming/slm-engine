@@ -16,7 +16,7 @@ pub use memory_store::MemoryStore;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     KeyValue,
-    State { group: usize },
+    State { group: usize, fragment: usize },
 }
 
 /// One pool block a connector stores or loads, with the hash of the tokens it belongs to.
@@ -30,7 +30,7 @@ pub struct BlockRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matched {
     None,
-    /// The store holds this many tokens of the request, a whole number of blocks.
+    /// The store adds this many tokens beyond the local hit, a whole number of blocks.
     Tokens(usize),
     /// The store cannot say yet; the request waits and is asked again.
     Pending,
@@ -53,12 +53,16 @@ impl ConnectorMeta {
 /// The scheduler's half of a connector, as vLLM v1's connector in the scheduler role; it runs on
 /// the engine core's thread and decides what comes from and goes to the store.
 pub trait SchedulerConnector: Send {
-    /// Tells the connector the cache's shape once: the number of recurrent state groups and the
-    /// tokens in one key/value block.
-    fn bind_cache_layout(&mut self, _state_groups: usize, _block_size: usize) {}
-    /// How many tokens of a request the store holds: a prefix of its block hashes, a whole
-    /// number of blocks. Asked before the request is admitted.
-    fn get_num_new_matched_tokens(&mut self, request_id: u64, hashes: &[BlockHash]) -> Matched;
+    fn bind_cache_layout(&mut self, _groups: usize, _fragments: usize, _block_size: usize) {}
+
+    /// The caller excludes the final token from hashes. Return additional tokens beyond
+    /// num_computed_tokens, in whole blocks, as in vLLM v1.
+    fn get_num_new_matched_tokens(
+        &mut self,
+        request_id: u64,
+        hashes: &[BlockHash],
+        num_computed_tokens: usize,
+    ) -> Matched;
 
     /// The blocks of a request that the executor fills from the store.
     fn schedule_load(&mut self, request_id: u64, blocks: Vec<BlockRef>);
@@ -100,7 +104,7 @@ pub type ConnectorFactory = fn(&EngineConfig) -> Result<ConnectorPair>;
 pub struct NoopConnector;
 
 impl SchedulerConnector for NoopConnector {
-    fn get_num_new_matched_tokens(&mut self, _: u64, _: &[BlockHash]) -> Matched {
+    fn get_num_new_matched_tokens(&mut self, _: u64, _: &[BlockHash], _: usize) -> Matched {
         Matched::None
     }
 

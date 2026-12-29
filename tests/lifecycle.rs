@@ -1,0 +1,273 @@
+use slm_engine::config::Config;
+use slm_engine::config::EngineConfig;
+use slm_engine::engine::CacheSpec;
+use slm_engine::engine::CacheStore;
+use slm_engine::engine::EngineCore;
+use slm_engine::engine::EngineCoreClient;
+use slm_engine::engine::EngineCoreOutput;
+use slm_engine::engine::EngineCoreOutputQueue;
+use slm_engine::engine::EngineCoreRequest;
+use slm_engine::engine::FinishReason;
+use slm_engine::engine::ForwardContext;
+use slm_engine::engine::StopReason;
+use slm_engine::models::Model;
+use slm_engine::models::ModelInfo;
+use slm_engine::sampling::SamplingParams;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::channel;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Script {
+    pause: Option<(Sender<()>, Receiver<()>)>,
+    equal_logits: bool,
+}
+
+impl Model for Script {
+    fn info(&self) -> ModelInfo {
+        ModelInfo {
+            context_length: 1024,
+            eos_token_id: 3,
+            vocab_size: 4,
+            step_bytes_per_token: 8,
+            model_bytes: 0,
+        }
+    }
+
+    fn cache_specs(&self) -> Vec<CacheSpec> {
+        vec![CacheSpec::FullAttention {
+            layers: 1,
+            kv_heads: 1,
+            head_dim: 4,
+        }]
+    }
+
+    fn forward(&mut self, ctx: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
+        if let Some((started, resume)) = self.pause.take() {
+            started.send(()).unwrap();
+            resume.recv_timeout(TIMEOUT).unwrap();
+        }
+        for (row, &i) in logits
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(ctx.logits_indices)
+        {
+            if self.equal_logits {
+                row.copy_from_slice(&[0.0, 0.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            } else {
+                row[ctx.tokens[i as usize] as usize] = 1.0;
+            }
+        }
+    }
+}
+
+fn config() -> EngineConfig {
+    let mut config = Config {
+        max_num_batched_tokens: Some(8),
+        block_size: Some(4),
+        memory_limit_bytes: Some(80 << 20),
+        num_threads: Some(1),
+        ..Config::default()
+    }
+    .resolve(&Script::default())
+    .unwrap();
+    config.cache.num_blocks = 32;
+    config
+}
+
+fn request(id: u64, token: u32, length: u32) -> EngineCoreRequest {
+    EngineCoreRequest {
+        request_id: id,
+        prompt_token_ids: vec![token],
+        params: SamplingParams {
+            max_tokens: length,
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+    }
+}
+
+fn receive(queue: &EngineCoreOutputQueue) -> Vec<EngineCoreOutput> {
+    queue.recv_timeout(TIMEOUT).unwrap().unwrap().outputs
+}
+
+fn shutdown(client: EngineCoreClient, thread: JoinHandle<slm_engine::Result<()>>) {
+    drop(client);
+    let (done, wait) = channel();
+    std::thread::spawn(move || done.send(thread.join()).unwrap());
+    wait.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap();
+}
+
+#[test]
+fn eos_and_an_idle_connector_save_leave_the_core_ready_for_more_work() {
+    let mut config = config();
+    config.kv_connector = Some("memory_store".into());
+    config.cache.enable_prefix_caching = false;
+    let (client, outputs, thread) = EngineCore::start(Box::<Script>::default(), config).unwrap();
+    for id in 0..3 {
+        let mut req = request(id, 3, 10);
+        req.prompt_token_ids = vec![3; 4 + id as usize];
+        client.add_request(req).unwrap();
+        let result = receive(&outputs);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].finish_reason, Some(FinishReason::Stop));
+        assert!(result[0].new_token_ids.is_empty());
+        assert_eq!(result[0].num_cached_tokens, if id == 0 { 0 } else { 4 });
+    }
+    shutdown(client, thread);
+    assert!(outputs.try_recv().is_err());
+}
+
+#[test]
+fn an_aborted_final_sample_cannot_release_a_slot_twice() {
+    let (started, wait) = channel();
+    let (resume, paused) = channel();
+    let model = Script {
+        pause: Some((started, paused)),
+        ..Script::default()
+    };
+    let (client, outputs, thread) = EngineCore::start(Box::new(model), config()).unwrap();
+    client.add_request(request(0, 1, 1)).unwrap();
+    wait.recv_timeout(TIMEOUT).unwrap();
+    client.abort_requests(&[0]).unwrap();
+    client.add_request(request(1, 1, 1)).unwrap();
+    client.add_request(request(2, 2, 1)).unwrap();
+    resume.send(()).unwrap();
+    let batch = receive(&outputs);
+    assert_eq!(
+        batch.iter().map(|row| row.request_id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let mut actual = Vec::new();
+    for id in [3, 4] {
+        client.add_request(request(id, id as u32 - 2, 1)).unwrap();
+    }
+    while actual.len() < 2 {
+        actual.extend(
+            receive(&outputs)
+                .into_iter()
+                .map(|row| (row.request_id, row.new_token_ids)),
+        );
+    }
+    assert_eq!(actual, [(3, vec![1]), (4, vec![2])]);
+    shutdown(client, thread);
+}
+
+#[test]
+fn dropped_sampling_rows_keep_the_survivors_rules() {
+    for stopped in [0, 1] {
+        let (started, wait) = channel();
+        let (resume, paused) = channel();
+        let model = Script {
+            pause: Some((started, paused)),
+            ..Script::default()
+        };
+        let (client, outputs, thread) = EngineCore::start(Box::new(model), config()).unwrap();
+        client.add_request(request(99, 2, 1)).unwrap();
+        wait.recv_timeout(TIMEOUT).unwrap();
+        for id in 0..3 {
+            let mut req = request(id, 1, 3);
+            if id == stopped {
+                req.params.stop_token_ids.push(1);
+            }
+            client.add_request(req).unwrap();
+        }
+        let mut prefill = request(3, 2, 1);
+        prefill.prompt_token_ids = vec![2; 12];
+        client.add_request(prefill).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(receive(&outputs)[0].request_id, 99);
+        let mut counts = [0; 4];
+        let mut finished = 0;
+        while finished < 4 {
+            for row in receive(&outputs) {
+                counts[row.request_id as usize] += 1;
+                if row.request_id == stopped {
+                    assert_eq!(row.stop_reason, Some(StopReason::TokenId(1)));
+                } else {
+                    assert!(row.stop_reason.is_none());
+                }
+                finished += usize::from(row.finished());
+            }
+        }
+        let mut expected = [3, 3, 3, 1];
+        expected[stopped as usize] = 1;
+        assert_eq!(counts, expected);
+        shutdown(client, thread);
+    }
+}
+
+#[test]
+fn sampling_uses_the_same_draws_inline_and_with_lookahead() {
+    let model = || {
+        Box::new(Script {
+            equal_logits: true,
+            ..Script::default()
+        })
+    };
+    let seeded = |id| {
+        let mut req = request(id, 0, 6);
+        req.params.temperature = 1.0;
+        req.params.seed = Some(42);
+        req
+    };
+    let mut core = EngineCore::new(model(), config()).unwrap();
+    core.add_request(seeded(1)).unwrap();
+    let mut expected = Vec::new();
+    while core.has_requests() {
+        expected.extend(
+            core.step_with_batch_queue()
+                .unwrap()
+                .outputs
+                .remove(0)
+                .new_token_ids,
+        );
+    }
+    assert_eq!(expected, [1, 0, 0, 0, 0, 1]);
+    let (client, outputs, thread) = EngineCore::start(model(), config()).unwrap();
+    client.add_request(seeded(0)).unwrap();
+    client.add_request(seeded(1)).unwrap();
+    let mut actual = [Vec::new(), Vec::new()];
+    while actual.iter().any(|tokens| tokens.len() < 6) {
+        for output in receive(&outputs) {
+            actual[output.request_id as usize].extend(output.new_token_ids);
+        }
+    }
+    assert_eq!(actual, [expected.clone(), expected]);
+    shutdown(client, thread);
+}
+
+#[test]
+fn validation_is_local_and_a_retired_id_can_be_reused() {
+    let mut core = EngineCore::new(Box::<Script>::default(), config()).unwrap();
+    core.add_request(request(1, 1, 1)).unwrap();
+    assert!(core.add_request(request(1, 2, 1)).is_err());
+    let mut invalid = request(2, 1, 1);
+    invalid.prompt_token_ids.clear();
+    assert!(core.add_request(invalid).is_err());
+    let mut invalid = request(2, 1, 1);
+    invalid.prompt_token_ids = vec![0; 129];
+    assert!(core.add_request(invalid).is_err());
+    for temperature in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut invalid = request(2, 1, 1);
+        invalid.params.temperature = temperature;
+        assert!(core.add_request(invalid).is_err());
+    }
+    assert!(core.add_request(request(2, 4, 1)).is_err());
+    assert!(core.add_request(request(2, 1, 0)).is_err());
+    let mut invalid = request(2, 1, 1);
+    invalid.params.stop.push(String::new());
+    assert!(core.add_request(invalid).is_err());
+    core.add_request(request(2, 2, 1)).unwrap();
+    assert_eq!(core.step().unwrap().outputs.len(), 2);
+    for _ in 0..1000 {
+        core.add_request(request(1, 1, 1)).unwrap();
+        assert!(core.step().unwrap().outputs[0].finished());
+        assert!(!core.has_requests());
+    }
+}

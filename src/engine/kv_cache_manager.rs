@@ -52,10 +52,26 @@ impl KVCacheManager {
         self.coordinator.find_cache_hits(hashes)
     }
 
-    /// Restores what the cache holds for a sequence's prefix; returns the fresh state pages handed
-    /// out beside it, which the runner zeroes.
-    pub fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
+    /// Probe a joint KV and recurrent prefix. References are acquired only on admission.
+    pub fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize) {
         self.coordinator.get_computed_blocks(sequence)
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        sequence: &mut Sequence,
+        hits: BlockTable,
+        external: usize,
+    ) -> Option<Vec<StatePage>> {
+        self.coordinator.admit(sequence, hits, external)
+    }
+
+    pub fn prepare_step(
+        &mut self,
+        sequence: &mut Sequence,
+        count: usize,
+    ) -> Option<Vec<StatePage>> {
+        self.coordinator.prepare_step(sequence, count)
     }
 
     pub fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
@@ -139,7 +155,7 @@ impl KVCacheManager {
     }
 
     /// Books a batch that came back. An entry in `dropped` did not run. Returns the sequences that
-    /// finished earlier and now hold no step in flight, so their blocks are released here.
+    /// finished earlier and now hold no step in flight. The core owns their release.
     pub fn complete(
         &mut self,
         sequences: &mut [Sequence],
@@ -425,5 +441,68 @@ mod tests {
         assert_eq!(manager.num_cached(), (0, 0));
         manager.free_state(&mut more);
         assert_eq!(manager.num_free_blocks(), 5);
+    }
+
+    #[test]
+    fn a_replaced_checkpoint_can_only_be_retired_by_its_publisher() {
+        let (mut cache, _) = KVCacheManager::new(&[kv(), state()], &caching(8), false).unwrap();
+        let mut a = [StateBlocks::default()];
+        let mut b = [StateBlocks::default()];
+        cache.allocate_states(&mut a).unwrap();
+        cache.allocate_states(&mut b).unwrap();
+        let (mut old, mut new) = (None, None);
+        cache.keep_checkpoint(11, 0, &mut a, &mut old);
+        cache.keep_checkpoint(11, 0, &mut b, &mut new);
+        cache.keep_checkpoint(22, 1, &mut a, &mut old);
+        assert_eq!(cache.num_cached(), (0, 2));
+        cache.free_state(&mut a);
+        cache.free_state(&mut b);
+        assert_eq!(cache.num_free_blocks(), 4);
+        let mut table = Vec::new();
+        assert!(cache.allocate_slots(&mut table, 0, 32));
+        cache.free(&table);
+        assert_eq!(cache.num_free_blocks(), 8);
+        assert_eq!(cache.num_cached(), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_admission_never_acquires_the_shorter_joint_hit() {
+        use crate::sampling::Rng;
+        use crate::sampling::SamplingParams;
+
+        let (mut cache, _) =
+            KVCacheManager::new(&[kv(), small_state()], &caching(5), true).unwrap();
+        let mut seq = Sequence::new(1, vec![1; 9], SamplingParams::default(), Rng::new(0));
+        seq.set_block_size(4);
+        let mut table = Vec::new();
+        assert!(cache.allocate_slots(&mut table, 0, 8));
+        cache.cache_blocks(&table, seq.block_hashes(), 2);
+        let mut state = [StateBlocks::default()];
+        cache.allocate_states(&mut state).unwrap();
+        cache.keep_checkpoint(seq.block_hashes()[0], 0, &mut state, &mut None);
+        cache.free(&table);
+        let order = cache.free_order();
+        for _ in 0..100 {
+            let (hits, tokens) = cache.get_computed_blocks(&seq);
+            assert_eq!((hits.len(), tokens), (1, 4));
+            assert!(cache.admit(&mut seq, hits, 0).is_none());
+            assert_eq!(cache.free_order(), order);
+            assert!(seq.blocks.is_empty() && seq.state.is_empty());
+            assert_eq!((seq.num_computed_tokens, seq.num_cached_tokens), (0, 0));
+        }
+        cache.free_state(&mut state);
+        let (hits, _) = cache.get_computed_blocks(&seq);
+        cache.admit(&mut seq, hits, 4).unwrap();
+        let previous = cache.find_checkpoint(seq.block_hashes()[0]);
+        assert!(previous.is_none());
+        assert_eq!(seq.num_cached_tokens, 8);
+        cache.free_sequence(&mut seq);
+        assert_eq!(cache.num_free_blocks(), 5);
+        assert_eq!(cache.get_computed_blocks(&seq).1, 0);
+    }
+
+    #[test]
+    fn unequal_state_fragment_counts_are_rejected() {
+        assert!(KVCacheManager::new(&[kv(), state(), small_state()], &caching(8), false).is_err());
     }
 }

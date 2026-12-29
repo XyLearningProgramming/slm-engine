@@ -10,8 +10,9 @@ use std::sync::atomic::Ordering;
 
 /// A greedy sequence for these prompt token ids.
 pub fn sequence(prompt: Vec<u32>) -> Sequence {
+    static IDS: AtomicU64 = AtomicU64::new(0);
     Sequence::new(
-        0,
+        IDS.fetch_add(1, Ordering::Relaxed),
         prompt,
         SamplingParams {
             temperature: 0.0,
@@ -67,9 +68,23 @@ pub fn step(
     sequences: &mut [Sequence],
     scheduled: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
+    for &(index, count) in scheduled {
+        let sequence = &mut sequences[index];
+        runner
+            .fresh
+            .extend(runner.cache.prepare_step(sequence, count).unwrap());
+    }
+    execute(runner, sequences, scheduled)
+}
+
+pub fn execute(
+    runner: &mut Runner,
+    sequences: &mut [Sequence],
+    scheduled: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
     let id = BATCH_IDS.fetch_add(1, Ordering::Relaxed);
     let mut batch = Batch::prepare(
-        &mut runner.cache,
+        &runner.cache,
         sequences,
         scheduled,
         runner.runner.config(),

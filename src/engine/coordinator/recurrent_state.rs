@@ -10,53 +10,30 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Default)]
 pub struct StateBlocks {
     live: Option<[StatePage; 2]>,
-    /// Whether each page is a kept checkpoint, which must not be written.
-    pinned: [bool; 2],
+    /// Only the publishing sequence can retire its previous checkpoint.
+    checkpoint_id: Option<u64>,
 }
 
 impl StateBlocks {
-    /// The page step `step` reads and the one it writes, in that order.
     pub fn pair(&self, step: usize) -> Option<(&[u32], &[u32])> {
         let live = self.live.as_ref()?;
         Some((&live[step % 2], &live[1 - step % 2]))
     }
 
-    pub fn write_pinned(&self, step: usize) -> bool {
-        self.pinned[1 - step % 2]
-    }
-
-    /// Puts a kept checkpoint `page` in the slot step `step` reads and returns the page it
-    /// replaces.
-    pub fn replace_read(&mut self, step: usize, page: StatePage) -> StatePage {
-        let live = self.live.as_mut().expect("a sequence holds state pages");
-        self.pinned[step % 2] = true;
-        std::mem::replace(&mut live[step % 2], page)
-    }
-
-    pub fn kept_page(&self) -> Option<&StatePage> {
-        let live = self.live.as_ref()?;
-        (0..2)
-            .find(|&slot| self.pinned[slot])
-            .map(|slot| &live[slot])
-    }
-
     fn written(&self, step: usize) -> Option<&StatePage> {
         self.live.as_ref().map(|live| &live[1 - step % 2])
     }
-
-    fn pin_written(&mut self, step: usize) {
-        self.pinned[1 - step % 2] = true;
-    }
 }
 
-/// The policy of the recurrent state groups' cache, as vLLM v1's `MambaManager`: the pages a
-/// step wrote at a block boundary are kept under the boundary's hash, with the key/value blocks
-/// of the same tokens, until a later sequence restores them.
+struct Checkpoint {
+    id: u64,
+    pages: Vec<StatePage>,
+}
+
 pub(super) struct RecurrentStateManager {
-    /// The state pages kept for each block boundary, one page per state group.
-    checkpoints: HashMap<BlockHash, Vec<StatePage>>,
-    /// The kept boundaries, the least recently used first.
+    checkpoints: HashMap<BlockHash, Checkpoint>,
     checkpoint_order: VecDeque<BlockHash>,
+    next_id: u64,
 }
 
 impl RecurrentStateManager {
@@ -64,103 +41,128 @@ impl RecurrentStateManager {
         Self {
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
+            next_id: 0,
         }
     }
 
-    /// Takes a block for a state page; when no block is free, the oldest kept boundary gives
-    /// up its pages first.
-    fn take(&mut self, pool: &mut BlockPool) -> Option<usize> {
-        loop {
-            if let Some(id) = pool.take() {
-                return Some(id);
-            }
-            if !self.evict_oldest(pool) {
-                return None;
-            }
-        }
+    pub(super) fn contains(&self, hash: BlockHash) -> bool {
+        self.checkpoints.contains_key(&hash)
     }
 
-    /// Fills `page` with a fresh page of group `group`; a page that cannot be finished gives
-    /// its blocks back.
-    fn take_page(
+    /// Check the whole reservation before evicting anything. An evicted hold on the
+    /// current write slot may avoid a copy even when it does not free the block.
+    pub(super) fn reserve(
         &mut self,
         pool: &mut BlockPool,
-        groups: &[StateGroup],
-        group: usize,
-        page: &mut StatePage,
-    ) -> Option<()> {
-        for _ in 0..groups[group].blocks_per_page {
-            let Some(id) = self.take(pool) else {
-                Self::free_page(pool, page);
-                page.clear();
-                return None;
-            };
-            page.push(id as u32);
+        needed: usize,
+        protected: Option<BlockHash>,
+        states: &[StateBlocks],
+        step: usize,
+    ) -> bool {
+        let mut available = pool.num_free();
+        if available >= needed {
+            return true;
         }
-        Some(())
+        let mut evict = Vec::new();
+        for &hash in &self.checkpoint_order {
+            if Some(hash) == protected {
+                continue;
+            }
+            let checkpoint = &self.checkpoints[&hash];
+            for (group, page) in checkpoint.pages.iter().enumerate() {
+                available += page.iter().filter(|&&id| pool.ref_count(id) == 1).count();
+                if states.get(group).and_then(|s| s.written(step)) == Some(page)
+                    && page.iter().all(|&id| pool.ref_count(id) == 2)
+                {
+                    available += page.len();
+                }
+            }
+            evict.push(hash);
+            if available >= needed {
+                for hash in evict {
+                    self.drop_checkpoint(pool, hash);
+                }
+                return true;
+            }
+        }
+        false
     }
 
-    /// Hands out the two live state pages of every group; the returned pages are fresh and
-    /// the runner zeroes them.
+    fn take_page(pool: &mut BlockPool, group: &StateGroup) -> StatePage {
+        (0..group.blocks_per_page)
+            .map(|_| pool.take().expect("reserved state page") as u32)
+            .collect()
+    }
+
+    /// The local read pages have already been acquired. Never zero a borrowed page.
     pub(super) fn allocate_states(
-        &mut self,
         pool: &mut BlockPool,
         groups: &[StateGroup],
         states: &mut [StateBlocks],
-    ) -> Option<Vec<StatePage>> {
+        read: Option<Vec<StatePage>>,
+    ) -> Vec<StatePage> {
         let mut fresh = Vec::new();
-        for (group, state) in states.iter_mut().enumerate() {
+        let mut reads = read.into_iter().flatten();
+        for (state, group) in states.iter_mut().zip(groups) {
             if state.live.is_some() {
                 continue;
             }
-            let mut live = [StatePage::new(), StatePage::new()];
-            let full = [0, 1].iter().all(|&slot| {
-                self.take_page(pool, groups, group, &mut live[slot])
-                    .is_some()
+            let read = reads.next().unwrap_or_else(|| {
+                let page = Self::take_page(pool, group);
+                fresh.push(page.clone());
+                page
             });
-            if !full {
-                for page in &live {
-                    Self::free_page(pool, page);
-                }
-                return None;
-            }
-            fresh.extend(live.iter().cloned());
-            state.live = Some(live);
-            state.pinned = [false; 2];
+            let write = Self::take_page(pool, group);
+            fresh.push(write.clone());
+            state.live = Some([read, write]);
         }
-        Some(fresh)
+        fresh
     }
 
-    /// Swaps a kept state page for a fresh one before it would be written; the runner zeroes
-    /// the returned pages.
+    pub(super) fn num_blocks_to_allocate(
+        pool: &BlockPool,
+        groups: &[StateGroup],
+        states: &[StateBlocks],
+        step: usize,
+    ) -> usize {
+        groups
+            .iter()
+            .enumerate()
+            .map(
+                |(i, group)| match states.get(i).and_then(|s| s.written(step)) {
+                    None => 2 * group.blocks_per_page,
+                    Some(page) if page.iter().any(|&id| pool.ref_count(id) > 1) => page.len(),
+                    Some(_) => 0,
+                },
+            )
+            .sum()
+    }
+
     pub(super) fn ensure_writable(
-        &mut self,
         pool: &mut BlockPool,
         groups: &[StateGroup],
         states: &mut [StateBlocks],
         step: usize,
-    ) -> Option<Vec<StatePage>> {
+    ) -> Vec<StatePage> {
         let mut fresh = Vec::new();
-        for (group, state) in states.iter_mut().enumerate() {
-            if !state.write_pinned(step) {
+        for (state, group) in states.iter_mut().zip(groups) {
+            let Some(live) = &mut state.live else {
                 continue;
+            };
+            let write = &mut live[1 - step % 2];
+            if write.iter().any(|&id| pool.ref_count(id) > 1) {
+                let page = Self::take_page(pool, group);
+                Self::free_page(pool, write);
+                *write = page.clone();
+                fresh.push(page);
             }
-            let writing = 1 - step % 2;
-            let mut page = StatePage::with_capacity(groups[group].blocks_per_page);
-            self.take_page(pool, groups, group, &mut page)?;
-            let old = std::mem::replace(
-                &mut state.live.as_mut().expect("a sequence holds state pages")[writing],
-                page.clone(),
-            );
-            state.pinned[writing] = false;
-            Self::free_page(pool, &old);
-            fresh.push(page);
         }
-        Some(fresh)
+        fresh
     }
 
     pub(super) fn free_state(pool: &mut BlockPool, states: &mut [StateBlocks]) {
         for state in states {
+            state.checkpoint_id = None;
             if let Some(live) = state.live.take() {
                 for page in live {
                     Self::free_page(pool, &page);
@@ -175,8 +177,6 @@ impl RecurrentStateManager {
         }
     }
 
-    /// Keeps the state pages a sequence wrote this step for the block boundary named by `hash`,
-    /// replacing the boundary the sequence kept before.
     pub(super) fn keep_checkpoint(
         &mut self,
         pool: &mut BlockPool,
@@ -185,60 +185,51 @@ impl RecurrentStateManager {
         states: &mut [StateBlocks],
         previous: &mut Option<BlockHash>,
     ) {
+        if states.is_empty() {
+            return;
+        }
+        if let Some(old) = previous.replace(hash)
+            && self.checkpoints.get(&old).map(|c| c.id) == states[0].checkpoint_id
+        {
+            self.drop_checkpoint(pool, old);
+        }
+        self.drop_checkpoint(pool, hash);
+        let id = self.next_id;
+        self.next_id += 1;
+        states[0].checkpoint_id = Some(id);
         let mut pages = Vec::with_capacity(states.len());
-        for state in states.iter_mut() {
-            let page = state
-                .written(step)
-                .expect("a sequence holds state pages")
-                .clone();
-            for &id in &page {
-                pool.touch(id as usize);
+        for state in states {
+            let page = state.written(step).expect("a sequence holds state pages");
+            for &block in page {
+                pool.touch(block as usize);
             }
-            state.pin_written(step);
-            pages.push(page);
+            pages.push(page.clone());
         }
-        self.checkpoints.insert(hash, pages);
+        self.checkpoints.insert(hash, Checkpoint { id, pages });
         self.checkpoint_order.push_back(hash);
-        if let Some(old) = previous.replace(hash) {
-            self.drop_checkpoint(pool, &old);
-        }
     }
 
-    /// The kept state pages for a block boundary, held by one more sequence.
     pub(super) fn find_checkpoint(
         &mut self,
         pool: &mut BlockPool,
         hash: BlockHash,
     ) -> Option<Vec<StatePage>> {
-        let pages = self.checkpoints.get(&hash)?.clone();
-        for page in &pages {
-            for &id in page {
-                pool.touch(id as usize);
-            }
+        let pages = self.checkpoints.get(&hash)?.pages.clone();
+        self.checkpoint_order.retain(|&h| h != hash);
+        self.checkpoint_order.push_back(hash);
+        for &block in pages.iter().flatten() {
+            pool.touch(block as usize);
         }
         Some(pages)
     }
 
-    fn drop_checkpoint(&mut self, pool: &mut BlockPool, hash: &BlockHash) {
-        if let Some(pages) = self.checkpoints.remove(hash) {
-            self.checkpoint_order.retain(|h| h != hash);
-            for page in pages {
+    fn drop_checkpoint(&mut self, pool: &mut BlockPool, hash: BlockHash) {
+        if let Some(checkpoint) = self.checkpoints.remove(&hash) {
+            self.checkpoint_order.retain(|&h| h != hash);
+            for page in checkpoint.pages {
                 Self::free_page(pool, &page);
             }
         }
-    }
-
-    /// Drops the least recently used kept state; false when none is kept.
-    fn evict_oldest(&mut self, pool: &mut BlockPool) -> bool {
-        let Some(hash) = self.checkpoint_order.pop_front() else {
-            return false;
-        };
-        if let Some(pages) = self.checkpoints.remove(&hash) {
-            for page in pages {
-                Self::free_page(pool, &page);
-            }
-        }
-        true
     }
 
     pub(super) fn num_checkpoints(&self) -> usize {

@@ -212,37 +212,60 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
 }
 
 #[test]
-fn a_prompt_is_read_up_to_its_next_block_boundary_when_caching() {
-    let mut sequences = [sequence(0, 20)];
-    let mut scheduler = new_scheduler(64, 4);
-    let mut cache = new_cache_with(5, true);
-    scheduler.add(0);
-    // Four tokens a block: every step reads one block, so the state at each boundary is kept.
-    for _ in 0..5 {
+fn attention_only_prefill_can_cross_block_boundaries() {
+    for (local, store) in [(true, false), (false, true)] {
+        let mut sequences = [sequence(0, 20)];
+        let mut scheduler = new_scheduler(64, 4);
+        let mut cache = new_cache_for(5, local, store);
+        scheduler.add(0);
         let output = scheduler
             .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
             .unwrap();
-        assert_eq!(scheduled(&output), [(0, 4)]);
-        advance(&mut sequences, &output);
+        assert_eq!(scheduled(&output), [(0, 20)]);
+        assert!(!cache.keeps_boundary_state());
     }
-    assert_eq!(sequences[0].num_computed_tokens, 20);
 }
 
 #[test]
-fn a_store_alone_also_ends_prompt_steps_at_block_boundaries() {
-    let mut sequences = [sequence(0, 14)];
-    let mut scheduler = new_scheduler(6, 1);
-    let mut cache = new_cache_for(8, false, true);
+fn preempting_a_later_row_keeps_the_first_row_once() {
+    let mut sequences = [sequence(0, 3), sequence(1, 4)];
+    let mut scheduler = new_scheduler(8, 2);
+    let mut cache = new_cache(2);
     scheduler.add(0);
-    let output = scheduler
-        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+    scheduler.add(1);
+    let mut connector = slm_engine::engine::kv_connector::NoopConnector;
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut connector)
         .unwrap();
-    assert_eq!(scheduled(&output), [(0, 4)]);
+    advance(&mut sequences, &first);
+    for seq in &mut sequences {
+        seq.push(1);
+    }
+    let next = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut connector)
+        .unwrap();
+    assert_eq!(next.preempted, [1]);
+    assert_eq!(scheduled(&next), [(0, 1)]);
+}
 
-    let mut sequences = [sequence(0, 14)];
-    let mut cache = new_cache_with(8, false);
+#[test]
+fn zero_prefill_threshold_is_uncapped() {
+    let mut scheduler = Scheduler::new(SchedulerConfig {
+        max_model_len: 16,
+        max_num_batched_tokens: 4,
+        max_num_seqs: 2,
+        long_prefill_token_threshold: 0,
+    });
+    let mut sequences = [sequence(0, 1), sequence(1, 3)];
+    scheduler.add(0);
+    scheduler.add(1);
     let output = scheduler
-        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .schedule(
+            &mut sequences,
+            &mut new_cache(2),
+            true,
+            &mut *NOOP.lock().unwrap(),
+        )
         .unwrap();
-    assert_eq!(scheduled(&output), [(0, 6)]);
+    assert_eq!(scheduled(&output), [(0, 1), (1, 3)]);
 }

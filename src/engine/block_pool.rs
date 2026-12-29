@@ -160,6 +160,10 @@ impl BlockPool {
         self.blocks[id].refs += 1;
     }
 
+    pub(super) fn ref_count(&self, id: u32) -> u32 {
+        self.blocks[id as usize].refs
+    }
+
     pub(super) fn cached_block(&self, hash: BlockHash) -> Option<usize> {
         self.hashes.get(&hash).copied()
     }

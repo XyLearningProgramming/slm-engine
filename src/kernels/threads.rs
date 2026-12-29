@@ -1,26 +1,80 @@
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::cell::{Cell, RefCell};
 
-static COUNT: AtomicUsize = AtomicUsize::new(1);
+use rayon::prelude::*;
 
-/// How many threads the kernels split an operation over; one runs everything on the calling
-/// thread, and every count gives the same result.
-pub fn count() -> usize {
-    COUNT.load(Ordering::Relaxed)
+use crate::error::{Error, Result};
+
+thread_local! {
+    static ACTIVE: Cell<usize> = const { Cell::new(0) };
+    static STANDALONE: RefCell<Option<ThreadPool>> = const { RefCell::new(None) };
 }
 
-/// Sets how many threads the kernels split an operation over, to at least one.
-pub fn set_count(mut threads: usize) {
-    if threads == 0 {
-        threads = 1;
+/// The model runner keeps its workers across steps. A single-thread runner executes inline.
+pub struct ThreadPool(Option<rayon::ThreadPool>);
+
+impl ThreadPool {
+    pub fn new(num_threads: usize) -> Result<Self> {
+        if num_threads <= 1 {
+            return Ok(Self(None));
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|index| format!("slm-kernel-{index}"))
+            .start_handler(move |_| ACTIVE.set(num_threads))
+            .build()
+            .map_err(|e| Error::Engine(format!("creating kernel workers: {e}")))?;
+        Ok(Self(Some(pool)))
     }
-    COUNT.store(threads, Ordering::Relaxed);
+
+    pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        if let Some(pool) = &self.0 {
+            return pool.install(f);
+        }
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE.set(self.0);
+            }
+        }
+        let _restore = Restore(ACTIVE.replace(1));
+        f()
+    }
+}
+
+pub fn count() -> usize {
+    match ACTIVE.get() {
+        0 => STANDALONE.with_borrow(|pool| {
+            pool.as_ref()
+                .and_then(|pool| pool.0.as_ref())
+                .map_or(1, rayon::ThreadPool::current_num_threads)
+        }),
+        n => n,
+    }
+}
+
+/// Configures standalone kernel calls on this thread. Engine workers use the runner's pool.
+pub fn set_count(threads: usize) {
+    STANDALONE.replace(Some(
+        ThreadPool::new(threads).expect("creating kernel workers"),
+    ));
+}
+
+/// Called only for parallel work. Never starts Rayon's global pool.
+pub(super) fn parallel<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if ACTIVE.get() > 1 {
+        f()
+    } else {
+        STANDALONE.with_borrow(|pool| pool.as_ref().unwrap().install(f))
+    }
 }
 
 /// The threads a process with `available` CPUs may use: the CPU quota of its cgroup when one
 /// is set, as on a pod, else the CPUs available.
 pub fn default_count(available: usize) -> usize {
-    cgroup_cpu_quota().unwrap_or(available).max(1)
+    cgroup_cpu_quota()
+        .unwrap_or(available)
+        .min(available)
+        .max(1)
 }
 
 fn cgroup_cpu_quota() -> Option<usize> {
@@ -35,67 +89,43 @@ fn cgroup_cpu_quota() -> Option<usize> {
     (period > 0).then(|| quota.div_ceil(period) as usize)
 }
 
-/// Splits `[0, len)` into at most `count()` contiguous pieces and runs `piece` on each, the first
-/// on the calling thread, all finished before it returns. Pieces are numbered from the first and
-/// never empty.
+/// Splits the range into numbered, nonempty pieces and waits for all pieces to finish.
 pub fn for_chunks(len: usize, piece: &(dyn Fn(usize, usize, usize) + Sync)) {
     for_chunks_by(count(), len, piece);
 }
 
-/// `for_chunks` over at most `by` pieces, for a caller whose scratch limits how many threads run
-/// a piece at once.
 pub fn for_chunks_by(by: usize, len: usize, piece: &(dyn Fn(usize, usize, usize) + Sync)) {
-    let count = by.min(len).max(1);
-    let chunk = len.div_ceil(count);
-    if count == 1 {
-        piece(0, 0, len);
+    if len == 0 {
         return;
     }
-    std::thread::scope(|scope| {
-        for c in 1..count {
-            let start = c * chunk;
-            if start >= len {
-                break;
-            }
-            let end = (start + chunk).min(len);
-            scope.spawn(move || piece(c, start, end));
-        }
-        piece(0, 0, chunk.min(len));
-    });
+    let chunk = len.div_ceil(by.max(1));
+    let pieces = 0..len.div_ceil(chunk);
+    let run = |c| piece(c, c * chunk, ((c + 1) * chunk).min(len));
+    if chunk == len || count() == 1 {
+        pieces.for_each(run);
+    } else {
+        parallel(|| pieces.into_par_iter().for_each(run));
+    }
 }
 
-/// Runs pieces of `[0, len)` over at most `by` threads, where index `i` owns `each` values
-/// of `out`: piece `c` covers indices `start..end` and gets its own contiguous span of `out`,
-/// so pieces never share one. The first piece runs on the calling thread.
+/// Each index owns a contiguous span of output values.
 pub fn for_pieces<F>(by: usize, len: usize, each: usize, out: &mut [f32], f: F)
 where
     F: Fn(usize, usize, usize, &mut [f32]) + Send + Sync,
 {
-    let count = by.min(len).max(1);
-    let chunk = len.div_ceil(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut rest = out;
-    for c in 0..count {
-        let start = c * chunk;
-        if start >= len {
-            break;
-        }
-        let end = (start + chunk).min(len);
-        let (span, tail) = rest.split_at_mut((end - start) * each);
-        spans.push((c, start, end, span));
-        rest = tail;
+    if len == 0 {
+        return;
     }
-    let mut spans = spans.into_iter();
-    let first = spans.next();
-    let f = &f;
-    std::thread::scope(|scope| {
-        for (c, start, end, span) in spans {
-            scope.spawn(move || f(c, start, end, span));
-        }
-        if let Some((c, start, end, span)) = first {
-            f(c, start, end, span);
-        }
-    });
+    let chunk = len.div_ceil(by.max(1));
+    let out = &mut out[..len * each];
+    let run = |(c, span): (usize, &mut [f32])| {
+        f(c, c * chunk, ((c + 1) * chunk).min(len), span);
+    };
+    if chunk == len || count() == 1 {
+        out.chunks_mut(chunk * each).enumerate().for_each(run);
+    } else {
+        parallel(|| out.par_chunks_mut(chunk * each).enumerate().for_each(run));
+    }
 }
 
 /// Runs `f` on every index of `[0, len)`, spread over the threads as `for_chunks` splits them.
@@ -111,6 +141,21 @@ pub fn for_range<F: Fn(usize) + Sync>(len: usize, f: F) {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn runner_counts_are_independent_of_the_caller_and_each_other() {
+        let serial = ThreadPool::new(1).unwrap();
+        let parallel = ThreadPool::new(2).unwrap();
+        set_count(3);
+        serial.install(|| assert_eq!(count(), 1));
+        parallel.install(|| {
+            for_range(8, |_| assert_eq!(count(), 2));
+            serial.install(|| assert_eq!(count(), 1));
+            assert_eq!(count(), 2);
+        });
+        assert_eq!(count(), 3);
+        set_count(1);
+    }
 
     #[test]
     fn every_index_runs_once_for_any_count() {

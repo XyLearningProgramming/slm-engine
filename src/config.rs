@@ -1,4 +1,4 @@
-use crate::engine::CacheSpec;
+use crate::engine::cache_layout;
 use crate::error::Error;
 use crate::error::Result;
 use crate::kernels::CacheFormat;
@@ -17,6 +17,10 @@ pub struct Config {
     pub max_num_batched_tokens: Option<usize>,
     /// The most sequences that run at once. Default: 4.
     pub max_num_seqs: Option<usize>,
+    /// Optional front-end limit on unfinished requests, waiting and running.
+    pub max_num_queued_reqs: Option<usize>,
+    /// Optional limit on prompt tokens waiting for their first result.
+    pub max_num_queued_tokens: Option<usize>,
     /// The most tokens a step reads of one prompt while other sequences run; a prompt that is
     /// alone in a step is not capped. Default: 8.
     pub long_prefill_token_threshold: Option<usize>,
@@ -83,7 +87,7 @@ const RUNTIME_ALLOWANCE_BYTES: u64 = 64 << 20;
 impl Config {
     /// Reconciles the client's settings with the model. What is left of the usable memory
     /// after the model weights, the logits rows, the runtime allowance and the step buffers
-    /// goes to the cache pool, whose blocks all have the same size (see `unify_pages`).
+    /// goes to the cache pool, whose blocks all have the same size.
     pub fn resolve(&self, model: &dyn Model) -> Result<EngineConfig> {
         let info = model.info();
         let specs = model.cache_specs();
@@ -129,9 +133,19 @@ impl Config {
             .long_prefill_token_threshold
             .unwrap_or(DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD);
 
-        let logits_bytes = (max_num_seqs * info.vocab_size as usize * 4) as u64;
+        if max_model_len < 2 || info.step_bytes_per_token == 0 || info.vocab_size == 0 {
+            return Err(Error::Config(
+                "invalid context, step or vocabulary dimensions".into(),
+            ));
+        }
+        let overflow = || Error::Config("engine dimensions exceed the addressable range".into());
+        let fixed = (max_num_seqs as u64)
+            .checked_mul(u64::from(info.vocab_size) * 4)
+            .and_then(|n| n.checked_add(info.model_bytes))
+            .and_then(|n| n.checked_add(RUNTIME_ALLOWANCE_BYTES))
+            .ok_or_else(overflow)?;
         let rest = usable
-            .checked_sub(info.model_bytes + logits_bytes + RUNTIME_ALLOWANCE_BYTES)
+            .checked_sub(fixed)
             .ok_or_else(|| Error::Config(format!(
                 "the usable memory of {usable} bytes cannot hold the model, the logits rows and the runtime allowance"
             )))?;
@@ -147,20 +161,36 @@ impl Config {
                 "max_num_batched_tokens {max_num_batched_tokens} is below max_num_seqs {max_num_seqs}; every decoding sequence needs one token per step"
             )));
         }
-        let buffers = (max_num_batched_tokens * info.step_bytes_per_token) as u64;
+        if max_num_batched_tokens > u32::MAX as usize {
+            return Err(overflow());
+        }
+        let buffers = max_num_batched_tokens
+            .checked_mul(info.step_bytes_per_token)
+            .ok_or_else(overflow)? as u64;
         let cache_bytes = rest.checked_sub(buffers).ok_or_else(|| {
             Error::Config(format!(
                 "the step buffers of {buffers} bytes do not fit in the {rest} bytes left"
             ))
         })?;
 
-        let (block_size, bytes_per_block) = unify_pages(&specs, block_size, kv_cache_dtype)?;
+        let (layout, groups) = cache_layout(&specs, block_size, kv_cache_dtype)?;
+        let bytes_per_block = layout.pool_block_bytes().ok_or_else(overflow)?;
         let num_blocks = (cache_bytes / bytes_per_block as u64) as usize;
         // A sequence holds two live state pages per state group, the page it keeps at a block
         // boundary, and at least one key/value block.
-        let pages = state_pages(&specs, bytes_per_block);
-        let least_blocks = max_num_seqs * (3 * pages + 1);
-        if bytes_per_block == 0 || num_blocks < least_blocks {
+        let pages = groups
+            .iter()
+            .try_fold(0usize, |n, g| n.checked_add(g.blocks_per_page))
+            .ok_or_else(overflow)?;
+        let least_blocks = pages
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(max_num_seqs))
+            .ok_or_else(overflow)?;
+        if num_blocks > u32::MAX as usize || cache_bytes > isize::MAX as u64 {
+            return Err(overflow());
+        }
+        if num_blocks < least_blocks {
             return Err(Error::Config(format!(
                 "the {cache_bytes} bytes left for the cache hold {num_blocks} blocks of {bytes_per_block} bytes; {least_blocks} are needed for {max_num_seqs} sequences"
             )));
@@ -170,6 +200,9 @@ impl Config {
             .map(|n| n.get())
             .unwrap_or(1);
         let num_threads = self.num_threads.unwrap_or_else(|| default_count(available));
+        if num_threads == 0 {
+            return Err(Error::Config("num_threads must be positive".into()));
+        }
         Ok(EngineConfig {
             num_threads,
             kv_connector: self.kv_connector.clone(),
@@ -191,63 +224,7 @@ impl Config {
     }
 }
 
-/// Sizes a pool block as one page of key/value rows of `block_size` tokens over all attention
-/// layers; every state group's page is split into whole blocks of that size, so a recurrent
-/// state takes several blocks.
-fn unify_pages(
-    specs: &[CacheSpec],
-    block_size: usize,
-    kv_cache_dtype: CacheFormat,
-) -> Result<(usize, usize)> {
-    let kv_bytes_per_token: usize = specs
-        .iter()
-        .filter(|spec| matches!(spec, CacheSpec::FullAttention { .. }))
-        .map(|spec| match *spec {
-            CacheSpec::FullAttention {
-                layers,
-                kv_heads,
-                head_dim,
-            } => layers * kv_heads * head_dim * kv_cache_dtype.bytes_per_value() * 2,
-            CacheSpec::RecurrentState { .. } => unreachable!(),
-        })
-        .sum();
-    if kv_bytes_per_token == 0 {
-        return Err(Error::Config(
-            "the model has no attention layers, so the size of a cache block is not set".into(),
-        ));
-    }
-    let bytes_per_block = block_size * kv_bytes_per_token;
-    for spec in specs {
-        if let CacheSpec::RecurrentState { layers, .. } = *spec {
-            let slot = bytes_per_block / layers;
-            if slot * layers != bytes_per_block || !slot.is_multiple_of(4) {
-                return Err(Error::Config(format!(
-                    "a block of {bytes_per_block} bytes cannot give each of {layers} state layers an equal share in whole 32-bit floats"
-                )));
-            }
-        }
-    }
-    Ok((block_size, bytes_per_block))
-}
-
-/// The pool blocks one state page of each recurrent state group spans.
-fn state_pages(specs: &[CacheSpec], bytes_per_block: usize) -> usize {
-    specs
-        .iter()
-        .filter(|spec| matches!(spec, CacheSpec::RecurrentState { .. }))
-        .map(|spec| match *spec {
-            CacheSpec::RecurrentState {
-                layers,
-                bytes_per_sequence,
-            } => (layers * bytes_per_sequence)
-                .div_ceil(bytes_per_block)
-                .max(1),
-            CacheSpec::FullAttention { .. } => unreachable!(),
-        })
-        .sum()
-}
-
-fn cgroup_memory_limit() -> Option<u64> {
+pub fn cgroup_memory_limit() -> Option<u64> {
     let v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
     let text = v2.trim();
     if text == "max" {
@@ -289,7 +266,6 @@ mod tests {
         specs
     }
 
-    #[allow(dead_code)]
     fn all_layers_in_one_group() -> Vec<CacheSpec> {
         vec![
             CacheSpec::FullAttention {
@@ -333,20 +309,15 @@ mod tests {
 
     #[test]
     fn unifies_the_pages_of_a_hybrid_model() {
-        // One 16-token page of key/value rows for six layers is 196,608 bytes: the block.
-        assert_eq!(
-            unify_pages(&specs(), 16, CacheFormat::F16).unwrap(),
-            (16, 196_608)
-        );
-        // One delta layer's state of 1,122,304 bytes spans six such blocks.
-        assert_eq!(state_pages(&specs(), 196_608), 18 * 6);
-        // A model with attention layers only keeps the 16-token block and takes no state page.
-        let attention = specs()[0];
-        assert_eq!(
-            unify_pages(&[attention], 16, CacheFormat::F16).unwrap(),
-            (16, 196_608)
-        );
-        assert_eq!(state_pages(&[attention], 196_608), 0);
+        let (layout, groups) = cache_layout(&specs(), 16, CacheFormat::F16).unwrap();
+        assert_eq!(layout.pool_block_bytes(), Some(196_608));
+        assert_eq!(groups.len(), 18);
+        assert!(groups.iter().all(|g| g.blocks_per_page == 6));
+        let (layout, groups) = cache_layout(&specs()[..1], 16, CacheFormat::F16).unwrap();
+        assert_eq!(layout.pool_block_bytes(), Some(196_608));
+        assert!(groups.is_empty());
+        assert!(cache_layout(&specs(), usize::MAX, CacheFormat::F16).is_err());
+        assert!(cache_layout(&all_layers_in_one_group(), 16, CacheFormat::F16).is_err());
     }
 
     #[test]

@@ -36,7 +36,11 @@ fn prompt_ids() -> (Vec<u32>, Vec<u32>) {
 }
 
 fn greedy(logits: &[f32]) -> u32 {
-    sampler::sample(logits, &SamplingParams::default(), &mut Rng::new(0)).unwrap()
+    let params = SamplingParams {
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    sampler::sample(logits, &params, &mut Rng::new(0)).unwrap()
 }
 
 #[test]
@@ -45,11 +49,12 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut logits = Vec::new();
-    for max_num_batched_tokens in [None, Some(1)] {
+    for (block_size, max_num_batched_tokens) in [(16, None), (8, Some(1)), (4, Some(3))] {
         let model =
             models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let config = Config {
             memory_limit_bytes: Some(1 << 30),
+            block_size: Some(block_size),
             max_num_batched_tokens,
             max_num_seqs: Some(1),
             ..Config::default()
@@ -67,6 +72,7 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
     assert_eq!(logits[0], logits[1], "largest difference {largest}");
+    assert_eq!(logits[0], logits[2]);
 }
 
 #[test]
@@ -152,7 +158,7 @@ fn read_prompt(
             .unwrap();
         assert!(!output.num_scheduled_tokens.is_empty());
         runner.fresh.extend(output.fresh_pages);
-        let done = step(
+        let done = common::execute(
             runner,
             std::slice::from_mut(sequence),
             &output.num_scheduled_tokens,
@@ -238,17 +244,11 @@ fn the_thread_count_does_not_change_the_logits() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut logits = Vec::new();
-    let threads = [
-        1,
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1),
-    ];
-    for count in threads {
-        slm_engine::kernels::set_count(count);
+    for count in [1, 2] {
         let model =
             models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let config = Config {
+            num_threads: Some(count),
             memory_limit_bytes: Some(1 << 30),
             max_num_batched_tokens: Some(16),
             ..Config::default()
@@ -261,11 +261,40 @@ fn the_thread_count_does_not_change_the_logits() {
         logits.push(runner.logits(row).to_vec());
         runner.free(&mut sequence);
     }
-    slm_engine::kernels::set_count(1);
     let largest = logits[0]
         .iter()
         .zip(&logits[1])
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
     assert_eq!(logits[0], logits[1], "largest difference {largest}");
+}
+
+#[test]
+fn four_selected_rows_equal_their_individual_logits() {
+    let (prompt, _) = prompt_ids();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let model = models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
+    let config = Config {
+        num_threads: Some(2),
+        max_num_batched_tokens: Some(16),
+        memory_limit_bytes: Some(1 << 30),
+        ..Config::default()
+    }.resolve(model.as_ref()).unwrap();
+    let mut runner = Runner::new(model, config).unwrap();
+    let mut sequences = Vec::new();
+    let mut expected = Vec::new();
+    for len in 2..=5 {
+        let tokens: Vec<_> = prompt.iter().copied().cycle().take(len).collect();
+        let mut single = sequence(tokens.clone());
+        let row = prefill(&mut runner, &mut single);
+        expected.push(runner.logits(row).to_vec());
+        runner.free(&mut single);
+        sequences.push(sequence(tokens));
+    }
+    let rows = step(&mut runner, &mut sequences, &[(0, 2), (1, 3), (2, 4), (3, 5)]);
+    assert_eq!(rows.len(), 4);
+    for (index, row) in rows {
+        assert!(runner.logits(row) == expected[index], "different logits for row {index}");
+    }
 }

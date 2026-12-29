@@ -171,11 +171,39 @@ pub struct Qwen35 {
 
 impl Qwen35 {
     pub fn new(config: Qwen35Config, weights: &Weights) -> Result<Self> {
+        if config.full_attention_interval == 0
+            || config.full_attention_interval > config.block_count
+            || config.context_length < 2
+            || config.embedding_length == 0
+            || config.feed_forward_length == 0
+            || config.attention_head_count == 0
+            || config.attention_head_count_kv == 0
+            || !config
+                .attention_head_count
+                .is_multiple_of(config.attention_head_count_kv)
+            || config.attention_key_length != config.attention_value_length
+            || config.rope_dimension_count == 0
+            || config.rope_dimension_count > config.attention_key_length
+            || !config.rope_dimension_count.is_multiple_of(2)
+            || config.ssm_conv_kernel < 2
+            || config.ssm_time_step_rank == 0
+            || config.ssm_group_count != config.ssm_time_step_rank
+            || config.ssm_state_size == 0
+            || config.ssm_time_step_rank.checked_mul(config.ssm_state_size)
+                != Some(config.ssm_inner_size)
+        {
+            return Err(Error::ModelConfig(
+                "unsupported Qwen3.5 layer geometry".into(),
+            ));
+        }
         let embd = config.embedding_length as usize;
         let ffn = config.feed_forward_length as usize;
         let eps = config.attention_layer_norm_rms_epsilon;
 
         let embed = EmbedHead::new(weights.get("token_embd.weight")?);
+        if config.eos_token_id as usize >= embed.vocab_size() || embed.vocab_size() > u32::MAX as usize {
+            return Err(Error::ModelConfig("invalid vocabulary size or EOS token".into()));
+        }
         if embed.in_dim() != embd {
             return Err(Error::ModelConfig(format!(
                 "`token_embd.weight` has {} input dimensions, expected {embd}",
@@ -183,7 +211,7 @@ impl Qwen35 {
             )));
         }
 
-        let mut blocks = Vec::with_capacity(config.block_count as usize);
+        let mut blocks = Vec::new();
         for i in 0..config.block_count {
             let name = |suffix: &str| format!("blk.{i}.{suffix}");
             let mixer = if config.uses_full_attention(i) {
@@ -317,8 +345,7 @@ impl Model for Qwen35 {
                 head_dim: self.config.attention_key_length as usize,
             });
         }
-        // One state group per delta layer: a group's page sets the pool block, so per-layer
-        // groups give the smallest block and the finest key/value block (see `unify_pages`).
+        // Each delta layer has its own state page spanning one or more KV blocks.
         if self.n_delta > 0 {
             let bytes_per_sequence = 4 * DeltaNetState::floats(
                 self.config.delta_heads(),
@@ -420,15 +447,14 @@ impl Model for Qwen35 {
                 );
             }
         }
-        for i in 0..tokens {
-            output_norm.forward(&mut scratch.x[i * hidden..][..hidden]);
-        }
-        for (row, &index) in ctx.logits_indices.iter().enumerate() {
-            embed.logits(
-                &mut logits[row * vocab..][..vocab],
-                &scratch.x[index as usize * hidden..][..hidden],
-                1,
-            );
+        let rows = ctx.logits_indices.len();
+        if rows > 0 {
+            let selected = &mut scratch.normed[..rows * hidden];
+            for (row, &index) in selected.chunks_exact_mut(hidden).zip(ctx.logits_indices) {
+                row.copy_from_slice(&scratch.x[index as usize * hidden..][..hidden]);
+                output_norm.forward(row);
+            }
+            embed.logits(logits, selected, rows);
         }
     }
 }

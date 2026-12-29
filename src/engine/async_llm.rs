@@ -1,6 +1,7 @@
 use super::core::EngineCore;
 use super::core::EngineCoreClient;
 use super::core::EngineCoreOutputQueue;
+use super::core::EngineCoreOutputs;
 use super::core::EngineCoreRequest;
 use super::output_processor::OutputProcessor;
 use super::output_processor::RequestOutput;
@@ -27,6 +28,8 @@ pub struct AsyncLLM {
     tokenizer: Tokenizer,
     output_processor: OutputProcessor,
     next_request_id: u64,
+    max_num_queued_reqs: Option<usize>,
+    max_num_queued_tokens: Option<usize>,
 }
 
 impl AsyncLLM {
@@ -46,12 +49,14 @@ impl AsyncLLM {
             core: Some(core),
             outputs,
             thread: Some(thread),
-            config: engine_config.clone(),
+            config: engine_config,
             memory,
             dead: None,
             tokenizer,
             output_processor: OutputProcessor::default(),
             next_request_id: 0,
+            max_num_queued_reqs: config.max_num_queued_reqs,
+            max_num_queued_tokens: config.max_num_queued_tokens,
         })
     }
 
@@ -76,27 +81,28 @@ impl AsyncLLM {
         self.dead.as_deref()
     }
 
-    fn request_id(&mut self) -> u64 {
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
-        request_id
-    }
-
-    fn check(params: &SamplingParams) -> Result<()> {
-        if params.temperature < 0.0 {
-            return Err(Error::Sampling(
-                "temperature is below 0; use 0 for the most likely token".into(),
-            ));
+    fn check_admission(&self, prompt_tokens: usize) -> Result<()> {
+        if self
+            .max_num_queued_reqs
+            .is_some_and(|max| self.get_num_unfinished_requests() >= max)
+        {
+            return Err(Error::Config("max_num_queued_reqs exceeded".into()));
+        }
+        if self.max_num_queued_tokens.is_some_and(|max| {
+            self.output_processor
+                .get_num_queued_tokens()
+                .saturating_add(prompt_tokens)
+                > max
+        }) {
+            return Err(Error::Config("max_num_queued_tokens exceeded".into()));
         }
         Ok(())
     }
 
-    fn encode(&self, prompt: &str) -> Result<Vec<u32>> {
-        let prompt = self.tokenizer.encode(prompt)?;
-        if prompt.is_empty() {
-            return Err(Error::Tokenizer("the prompt encodes to no tokens".into()));
-        }
-        Ok(prompt)
+    fn request_id(&mut self) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        request_id
     }
 
     /// Adds a request and returns where its outputs arrive; read them with `get` or with the
@@ -106,23 +112,33 @@ impl AsyncLLM {
         prompt: &str,
         params: SamplingParams,
     ) -> Result<RequestOutputCollector> {
-        Self::check(&params)?;
+        if let Some(cause) = &self.dead {
+            return Err(Error::Engine(cause.clone()));
+        }
+        let prompt_token_ids = self.tokenizer.encode(prompt)?;
+        self.check_admission(prompt_token_ids.len())?;
         let request_id = self.request_id();
-        let prompt_token_ids = self.encode(prompt)?;
+        let core = self
+            .core
+            .as_ref()
+            .ok_or_else(|| Error::Engine("the engine core stopped".into()))?;
+        if let Err(error) = core.add_request(EngineCoreRequest {
+            request_id,
+            prompt_token_ids: prompt_token_ids.clone(),
+            params: params.clone(),
+        }) {
+            if matches!(error, Error::Engine(_)) {
+                return Err(self.stop(error));
+            }
+            return Err(error);
+        }
         let collector = RequestOutputCollector::new(request_id);
         self.output_processor.add_request(
             request_id,
-            prompt_token_ids.clone(),
+            prompt_token_ids,
             &params,
             Some(collector.clone()),
         );
-        if let Some(core) = &self.core {
-            core.add_request(EngineCoreRequest {
-                request_id,
-                prompt_token_ids,
-                params,
-            });
-        }
         Ok(collector)
     }
 
@@ -150,69 +166,63 @@ impl AsyncLLM {
     /// Takes one request's next output, running the engine until it has one.
     pub fn get(&mut self, collector: &RequestOutputCollector) -> Result<RequestOutput> {
         loop {
-            if let Some(output) = collector.get_nowait() {
+            if let Some(output) = collector.try_get_nowait()? {
                 return Ok(output);
             }
-            if self.core.is_none() {
-                return Err(Error::Engine(
-                    "the engine core is no longer running for this request".into(),
-                ));
+            if let Some(cause) = &self.dead {
+                return Err(Error::Engine(cause.clone()));
+            }
+            if !self.output_processor.has_request(collector.request_id()) {
+                return Err(Error::Engine("the request has no more outputs".into()));
             }
             self.wait_for_outputs()?;
         }
     }
 
-    /// Waits for the engine core's next step and turns its outputs into request outputs; returns
-    /// false when the core stopped.
-    fn wait_for_outputs(&mut self) -> Result<bool> {
-        match self.outputs.recv() {
-            Ok(Ok(outputs)) => {
-                self.output_processor
-                    .process_outputs(&outputs, &self.tokenizer)?;
-                Ok(true)
-            }
-            Ok(Err(e)) => {
-                self.stop(e.to_string());
-                Err(e)
-            }
-            Err(_) => match self.join() {
-                Some(Err(e)) => Err(e),
-                _ => Ok(false),
-            },
+    fn dispatch(&mut self, outputs: Result<EngineCoreOutputs>) -> Result<()> {
+        let outputs = outputs?;
+        let processed = self
+            .output_processor
+            .process_outputs(&outputs, &self.tokenizer)?;
+        if let Some(core) = &self.core {
+            core.abort_requests(&processed.reqs_to_abort)?;
         }
+        Ok(())
     }
 
-    /// Turns everything the core has produced since the call before into request outputs, without
-    /// waiting; returns how many steps that was.
+    fn wait_for_outputs(&mut self) -> Result<()> {
+        let outputs = self
+            .outputs
+            .recv()
+            .unwrap_or_else(|_| Err(Error::Engine("the engine core disconnected".into())));
+        self.dispatch(outputs).map_err(|e| self.stop(e))
+    }
+
     pub fn process_outputs(&mut self) -> Result<usize> {
         let mut steps = 0;
         loop {
             match self.outputs.try_recv() {
-                Ok(Ok(outputs)) => {
-                    self.output_processor
-                        .process_outputs(&outputs, &self.tokenizer)?;
+                Ok(outputs) => {
+                    self.dispatch(outputs).map_err(|e| self.stop(e))?;
                     steps += 1;
-                }
-                Ok(Err(e)) => {
-                    self.stop(e.to_string());
-                    return Err(e);
                 }
                 Err(TryRecvError::Empty) => return Ok(steps),
                 Err(TryRecvError::Disconnected) => {
-                    return match self.join() {
-                        Some(Err(e)) => Err(e),
-                        _ => Ok(steps),
-                    };
+                    return Err(self.stop(Error::Engine("the engine core disconnected".into())));
                 }
             }
         }
     }
 
-    fn stop(&mut self, error: String) {
-        if self.dead.is_none() {
-            self.dead = Some(error);
+    fn stop(&mut self, error: Error) -> Error {
+        if let Some(cause) = &self.dead {
+            return Error::Engine(cause.clone());
         }
-        self.join();
+        let cause = self.join().and_then(Result::err).unwrap_or(error);
+        let message = cause.to_string();
+        self.output_processor.propagate_error(&message);
+        self.dead = Some(message);
+        cause
     }
 
     /// Waits for the core's thread to end and returns how it ended, once.
@@ -230,8 +240,10 @@ impl AsyncLLM {
     /// Each request's reader gets a final output that says it was aborted.
     pub fn abort(&mut self, request_ids: &[u64]) {
         let aborted = self.output_processor.abort_requests(request_ids);
-        if let Some(core) = &self.core {
-            core.abort_requests(&aborted);
+        if let Some(core) = &self.core
+            && let Err(e) = core.abort_requests(&aborted)
+        {
+            self.stop(e);
         }
     }
 }
@@ -259,40 +271,22 @@ impl Iterator for Generate<'_> {
         if self.finished {
             return None;
         }
-        loop {
-            if let Some(output) = self.collector.get_nowait() {
-                self.finished = output.finished;
-                return Some(Ok(output));
-            }
-            if let Some(why) = &self.llm.dead {
-                self.finished = true;
-                return Some(Err(Error::Engine(why.clone())));
-            }
-            match self.llm.wait_for_outputs() {
-                Err(e) => {
-                    self.finished = true;
-                    return Some(Err(e));
-                }
-                Ok(true) => continue,
-                Ok(false) => {
-                    // The core finished the request before this output was read.
-                    if let Some(output) = self.collector.get_nowait() {
-                        self.finished = output.finished;
-                        return Some(Ok(output));
-                    }
-                    self.finished = true;
-                    return Some(Err(Error::Engine(
-                        "the engine core stopped before the request finished".into(),
-                    )));
-                }
-            }
+        let output = self.llm.get(&self.collector);
+        self.finished = !matches!(&output, Ok(o) if !o.finished);
+        Some(output)
+    }
+}
+
+impl Drop for Generate<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.llm.abort(&[self.collector.request_id()]);
         }
     }
 }
 
-/// What the engine holds in memory while it runs, in bytes: the model's weights in one read-only
-/// memory map, the cache pool that every sequence's keys, values and state share, and the step
-/// buffers that one step fills. A host checks the total against the memory its process may use.
+/// Estimate of the named buffers only. Excludes tokenizer, queues, temporary allocations,
+/// the runtime allowance and data held by an optional connector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryUsage {
     pub model_bytes: u64,
@@ -303,5 +297,117 @@ pub struct MemoryUsage {
 impl MemoryUsage {
     pub fn total_bytes(&self) -> u64 {
         self.model_bytes + self.cache_bytes + self.step_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::CacheSpec;
+    use crate::engine::CacheStore;
+    use crate::engine::ForwardContext;
+    use crate::engine::StopReason;
+    use crate::models::ModelInfo;
+    use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    struct Mock(Option<Receiver<()>>);
+
+    impl Model for Mock {
+        fn info(&self) -> ModelInfo {
+            ModelInfo {
+                context_length: 16,
+                eos_token_id: 2,
+                vocab_size: 3,
+                step_bytes_per_token: 8,
+                model_bytes: 0,
+            }
+        }
+
+        fn cache_specs(&self) -> Vec<CacheSpec> {
+            vec![CacheSpec::FullAttention {
+                layers: 1,
+                kv_heads: 1,
+                head_dim: 128,
+            }]
+        }
+
+        fn forward(&mut self, _: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
+            if let Some(fail) = self.0.take() {
+                fail.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("simulated executor failure");
+            }
+            for row in logits.as_chunks_mut::<3>().0.iter_mut() {
+                row[0] = 1.0;
+            }
+        }
+    }
+
+    fn engine(mock: Mock) -> AsyncLLM {
+        AsyncLLM::new(
+            Box::new(mock),
+            Tokenizer::test_vocab(),
+            &Config {
+                max_num_queued_reqs: Some(2),
+                max_num_queued_tokens: Some(3),
+                memory_limit_bytes: Some(80 << 20),
+                max_num_batched_tokens: Some(8),
+                num_threads: Some(1),
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_collector_observes_executor_failure() {
+        let (fail, wait) = channel();
+        let mut llm = engine(Mock(Some(wait)));
+        let a = llm.add_request("a", SamplingParams::default()).unwrap();
+        let b = llm.add_request("b", SamplingParams::default()).unwrap();
+        fail.send(()).unwrap();
+        let error = llm.get(&a).unwrap_err().to_string();
+        assert!(error.contains("executor"), "{error}");
+        assert!(llm.get(&b).unwrap_err().to_string().contains(&error));
+        assert!(llm.add_request("a", SamplingParams::default()).is_err());
+        assert_eq!(llm.get_num_unfinished_requests(), 0);
+        assert!(llm.errored().is_some());
+    }
+
+    #[test]
+    fn admission_stops_and_dropped_streams_release_their_requests() {
+        let mut llm = engine(Mock(None));
+        let params = SamplingParams {
+            temperature: 0.0,
+            stop: vec!["aa".into()],
+            ..SamplingParams::default()
+        };
+        let a = llm.add_request("ab", params.clone()).unwrap();
+        assert!(llm.add_request("ab", params.clone()).is_err());
+        let b = llm.add_request("b", params.clone()).unwrap();
+        assert!(llm.add_request("a", params.clone()).is_err());
+        for reader in [a, b] {
+            loop {
+                let output = llm.get(&reader).unwrap();
+                assert!(output.outputs[0].text.is_empty());
+                if output.finished {
+                    assert_eq!(
+                        output.outputs[0].stop_reason,
+                        Some(StopReason::String("aa".into()))
+                    );
+                    break;
+                }
+            }
+        }
+        let mut stream = llm.generate("c", params).unwrap();
+        assert!(!stream.next().unwrap().unwrap().finished);
+        drop(stream);
+        assert_eq!(llm.get_num_unfinished_requests(), 0);
+        assert!(
+            llm.generate_all("a", SamplingParams::default())
+                .unwrap()
+                .finished
+        );
     }
 }

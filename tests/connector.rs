@@ -1,6 +1,4 @@
-//! The KV connector without a model: a mock model whose forward writes each sequence's last
-//! token into the cache blocks its step touches, so a block the connector stored and loaded
-//! back can be told from one the model never ran. The engine core runs in process.
+//! Cached and cold execution must agree on both KV rows and every state fragment.
 
 use log::LevelFilter;
 use log::Log;
@@ -20,9 +18,9 @@ use slm_engine::sampling::SamplingParams;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Two attention layers of one key/value head of size 256 (a 1,024-byte page per layer, so a
-/// block of 2,048 bytes holds four tokens) and one recurrent state layer of 2,048 bytes, whose
-/// state page spans one block.
+const VOCAB: usize = 32;
+const BLOCK_BYTES: usize = 64;
+
 struct MockModel;
 
 impl Model for MockModel {
@@ -30,7 +28,7 @@ impl Model for MockModel {
         ModelInfo {
             context_length: 1024,
             eos_token_id: u32::MAX,
-            vocab_size: 4,
+            vocab_size: VOCAB as u32,
             step_bytes_per_token: 8,
             model_bytes: 0,
         }
@@ -41,50 +39,65 @@ impl Model for MockModel {
             CacheSpec::FullAttention {
                 layers: 2,
                 kv_heads: 1,
-                head_dim: 256,
+                head_dim: 2,
             },
             CacheSpec::RecurrentState {
                 layers: 1,
-                bytes_per_sequence: 2048,
+                bytes_per_sequence: 100,
             },
         ]
     }
 
-    /// Writes the last token of each sequence into the first byte of every key page of its
-    /// blocks and into the state page it writes, and gives each row of logits a fixed answer.
     fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]) {
-        let page = caches.layout().block_bytes();
+        let layout = caches.layout();
+        let mut rows = logits.as_chunks_mut::<VOCAB>().0.iter_mut();
         for b in 0..ctx.sequences() {
-            let token = ctx.tokens[ctx.queries[b + 1] as usize - 1] as u8;
-            let (k, v) = caches.kv(0);
-            for &block in ctx.block_table(b) {
-                let at = block as usize * page;
-                k[at] = token;
-                v[at] = token;
+            let start = ctx.queries[b] as usize;
+            let end = ctx.queries[b + 1] as usize;
+            let (k, v) = caches.kv(1);
+            let mut sum = 0;
+            for pos in 0..ctx.positions[start] as usize {
+                let at = layout.row_offset(ctx.block_table(b), pos);
+                assert_eq!(v[at], k[at] + 1);
+                sum += usize::from(k[at]);
             }
-            let (_, write) = caches.state_pair(
-                0,
-                0,
-                ctx.state_blocks_of(b, 0).0,
-                ctx.state_blocks_of(b, 0).1,
-            );
-            for piece in write {
-                for value in piece.iter_mut() {
-                    *value = f32::from(token);
-                }
+            for i in start..end {
+                let at = layout.slot_offset(ctx.slot_mapping[i]);
+                k[at] = ctx.tokens[i] as u8;
+                v[at] = k[at] + 1;
+            }
+
+            let (read, write) = ctx.state_blocks_of(b, 0);
+            let (previous, next) = caches.state_pair(0, 0, read, write);
+            let mut state = 0;
+            for (i, piece) in previous.iter().enumerate() {
+                let value = piece[0] as usize;
+                assert_eq!(value, sum * (i + 1), "state fragment {i}");
+                state += value;
+            }
+            let added = ctx.tokens[start..end]
+                .iter()
+                .map(|&t| t as usize)
+                .sum::<usize>();
+            for (i, piece) in next.into_iter().enumerate() {
+                piece.fill(((sum + added) * (i + 1)) as f32);
+            }
+            if ctx.logits_indices.contains(&((end - 1) as u32)) {
+                let row = rows.next().unwrap();
+                row.fill(0.0);
+                row[(state + 10 * added) % VOCAB] = 1.0;
             }
         }
-        for row in logits.chunks_mut(4) {
-            row.copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
-        }
+        assert!(rows.next().is_none());
     }
 }
 
 fn config(blocks: usize, connector: Option<&str>, prefix_caching: bool) -> Config {
-    // Enough for the runtime allowance and a pool of at least `blocks` blocks.
-    let memory = (blocks * 2048 + (160 << 20)) as u64;
+    let memory = (64 << 20) + 2 * VOCAB * 4 + 4 * 8 + blocks * BLOCK_BYTES;
     Config {
-        memory_limit_bytes: Some(memory),
+        memory_limit_bytes: Some(memory as u64),
+        memory_utilization: Some(1.0),
+        num_threads: Some(1),
         max_num_batched_tokens: Some(4),
         max_num_seqs: Some(2),
         block_size: Some(4),
@@ -98,6 +111,7 @@ fn core(blocks: usize, connector: Option<&str>, prefix_caching: bool) -> EngineC
     let config = config(blocks, connector, prefix_caching)
         .resolve(&MockModel)
         .unwrap();
+    assert_eq!(config.cache.num_blocks, blocks);
     EngineCore::new(Box::new(MockModel), config).unwrap()
 }
 
@@ -195,7 +209,7 @@ fn an_unknown_connector_name_is_refused() {
 
 #[test]
 fn a_block_round_trips_through_the_cache_bytes() {
-    let config = config(8, None, false).resolve(&MockModel).unwrap();
+    let config = config(16, None, false).resolve(&MockModel).unwrap();
     let (_cache, bytes) =
         KVCacheManager::new(&MockModel.cache_specs(), &config.cache, false).unwrap();
     let mut bytes = bytes;
@@ -271,10 +285,141 @@ fn a_step_is_logged_only_at_the_debug_level() {
         .filter(|line| line.starts_with("step: "))
         .count();
     assert!(steps >= 2, "{steps} step lines: {lines:?}");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("request 1 finished: ")),
-        "{lines:?}"
+    assert_eq!(steps, lines.len());
+}
+
+#[test]
+fn connector_replays_partial_and_aligned_suffixes_like_a_cold_run() {
+    for suffix in [0, 1, 4] {
+        let prompt: Vec<_> = (1..=12 + suffix).collect();
+        let mut cold = core(16, None, false);
+        cold.add_request(request(0, prompt.clone())).unwrap();
+        let expected = to_the_end(&mut cold, 0).0;
+        let mut stored = core(16, Some("memory_store"), false);
+        stored
+            .add_request(request(0, prompt[..12].to_vec()))
+            .unwrap();
+        to_the_end(&mut stored, 0);
+        assert!(stored.has_requests());
+        assert!(stored.step_with_batch_queue().unwrap().outputs.is_empty());
+        assert!(!stored.has_requests());
+        stored.add_request(request(1, prompt)).unwrap();
+        let (tokens, hit) = to_the_end(&mut stored, 1);
+        assert_eq!(tokens, expected);
+        assert_eq!(hit, if suffix == 0 { 0 } else { 12 });
+    }
+}
+
+#[test]
+fn repeated_boundary_publication_returns_capacity_under_pressure() {
+    let mut config = config(16, None, true).resolve(&MockModel).unwrap();
+    config.cache.num_blocks = 7;
+    let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
+    for id in 0..100 {
+        let mut req = request(id, (1..=12).collect());
+        req.params.max_tokens = 1;
+        core.add_request(req).unwrap();
+        let mut outputs = Vec::new();
+        for _ in 0..3 {
+            outputs.extend(core.step().unwrap().outputs);
+        }
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].num_cached_tokens, 0);
+        assert!(outputs[0].finished());
+        assert!(!core.has_requests());
+    }
+}
+
+#[test]
+fn a_pending_save_owns_its_fragments_until_one_acknowledgement() {
+    use slm_engine::engine::kv_connector::BlockKind;
+    use slm_engine::engine::kv_connector::BlockRef;
+    use slm_engine::engine::kv_connector::Matched;
+
+    let config = config(16, Some("memory_store"), true)
+        .resolve(&MockModel)
+        .unwrap();
+    let (mut scheduler, mut worker) = kv_connector::build(&config).unwrap();
+    let (_, mut bytes) =
+        KVCacheManager::new(&MockModel.cache_specs(), &config.cache, true).unwrap();
+    scheduler.bind_cache_layout(1, 2, 4);
+    let mut blocks = vec![
+        BlockRef {
+            block_id: 2,
+            hash: 11,
+            kind: BlockKind::KeyValue,
+        },
+        BlockRef {
+            block_id: 6,
+            hash: 11,
+            kind: BlockKind::State {
+                group: 0,
+                fragment: 0,
+            },
+        },
+        BlockRef {
+            block_id: 3,
+            hash: 11,
+            kind: BlockKind::State {
+                group: 0,
+                fragment: 1,
+            },
+        },
+    ];
+    for block in &blocks {
+        bytes.write_block(block.block_id, &[block.block_id as u8; BLOCK_BYTES]);
+    }
+    assert!(scheduler.request_finished(1, &blocks));
+    let meta = scheduler.build_connector_meta();
+    assert_eq!(meta.saves.len(), 1);
+    assert!(scheduler.build_connector_meta().is_empty());
+    for _ in 0..100 {
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(2, &[11], 0),
+            Matched::Pending
+        );
+    }
+    worker.bind_connector_meta(meta);
+    let saved = worker.wait_for_save(&bytes).unwrap();
+    assert_eq!(saved, [1]);
+    assert!(scheduler.has_pending_saves());
+    assert_eq!(scheduler.saves_done(&saved), [1]);
+    assert!(scheduler.saves_done(&saved).is_empty());
+    assert!(!scheduler.has_pending_saves());
+    assert_eq!(
+        scheduler.get_num_new_matched_tokens(2, &[11], 0),
+        Matched::Tokens(4)
     );
+    for (block, id) in blocks.iter_mut().zip([5, 1, 9]) {
+        block.block_id = id;
+    }
+    scheduler.schedule_load(2, blocks);
+    worker.bind_connector_meta(scheduler.build_connector_meta());
+    worker.start_load_kv(&mut bytes).unwrap();
+    for (src, dest) in [(2, 5), (6, 1), (3, 9)] {
+        assert_eq!(bytes.read_block(src), bytes.read_block(dest));
+    }
+}
+
+#[test]
+fn replay_after_odd_and_even_steps_matches_running_alone() {
+    for prompt_len in [4, 8] {
+        for cache in [true, false] {
+            let prompt = (1..=prompt_len).collect::<Vec<u32>>();
+            let mut alone = core(16, None, cache);
+            alone.add_request(request(1, prompt.clone())).unwrap();
+            let expected = to_the_end(&mut alone, 1).0;
+
+            let mut config = config(16, None, cache).resolve(&MockModel).unwrap();
+            config.scheduler.max_num_batched_tokens = 8;
+            config.scheduler.long_prefill_token_threshold = 4;
+            config.cache.num_blocks = 9 + prompt_len as usize / 4;
+            let mut together = EngineCore::new(Box::new(MockModel), config).unwrap();
+            let mut first = request(0, vec![0; 5 - prompt_len as usize / 4]);
+            first.params.max_tokens = prompt_len / 4 + 1;
+            together.add_request(first).unwrap();
+            together.add_request(request(1, prompt)).unwrap();
+            assert_eq!(to_the_end(&mut together, 1).0, expected);
+        }
+    }
 }

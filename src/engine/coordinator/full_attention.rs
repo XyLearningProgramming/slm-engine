@@ -65,9 +65,10 @@ impl FullAttentionManager {
         pool: &mut BlockPool,
         table: &[u32],
         hashes: &[BlockHash],
+        start_block: usize,
         full_blocks: usize,
     ) {
-        for i in 0..full_blocks.min(table.len()).min(hashes.len()) {
+        for i in start_block..full_blocks.min(table.len()).min(hashes.len()) {
             pool.set_cached(hashes[i], table[i] as usize);
         }
     }

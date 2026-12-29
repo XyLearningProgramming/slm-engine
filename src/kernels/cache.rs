@@ -5,10 +5,15 @@ pub enum CacheFormat {
 }
 
 impl CacheFormat {
-    pub const fn bytes_per_value(self) -> usize {
+    fn checked_head_bytes(self, head_dim: usize) -> Option<usize> {
         match self {
-            Self::F16 => 2,
+            Self::F16 => head_dim.checked_mul(size_of::<u16>()),
         }
+    }
+
+    pub fn head_bytes(self, head_dim: usize) -> usize {
+        self.checked_head_bytes(head_dim)
+            .expect("validated cache layout")
     }
 }
 
@@ -25,12 +30,28 @@ pub struct KvLayout {
 }
 
 impl KvLayout {
+    pub(crate) fn pool_block_bytes(&self) -> Option<usize> {
+        self.format
+            .checked_head_bytes(self.head_dim)?
+            .checked_mul(self.n_kv_heads)?
+            .checked_mul(self.block_tokens)?
+            .checked_mul(self.pages_per_block)?
+            .checked_mul(2)
+            .filter(|&bytes| bytes > 0)
+    }
+
     pub fn row_bytes(&self) -> usize {
-        self.n_kv_heads * self.head_dim * self.format.bytes_per_value()
+        self.n_kv_heads * self.format.head_bytes(self.head_dim)
     }
 
     pub fn block_bytes(&self) -> usize {
         self.block_tokens * self.row_bytes()
+    }
+
+    pub fn slot_offset(&self, slot: usize) -> usize {
+        (slot / self.block_tokens * self.pages_per_block * self.block_tokens
+            + slot % self.block_tokens)
+            * self.row_bytes()
     }
 
     pub fn row_offset(&self, block_table: &[u32], pos: usize) -> usize {

@@ -3,8 +3,8 @@ use crate::engine::model_runner::BatchEntry;
 use crate::engine::sequence::Sequence;
 use crate::error::Error;
 use crate::error::Result;
+use crate::kernels::CacheFormat;
 use crate::kernels::KvLayout;
-use std::mem::size_of;
 
 use super::block_pool::BlockHash;
 use super::block_pool::BlockPool;
@@ -38,6 +38,55 @@ pub enum CacheSpec {
     },
 }
 
+pub(crate) fn cache_layout(
+    specs: &[CacheSpec],
+    block_tokens: usize,
+    format: CacheFormat,
+) -> Result<(KvLayout, Vec<StateGroup>)> {
+    let mut attention = specs.iter().filter_map(|spec| match *spec {
+        CacheSpec::FullAttention {
+            layers,
+            kv_heads,
+            head_dim,
+        } => Some(KvLayout {
+            n_kv_heads: kv_heads,
+            head_dim,
+            block_tokens,
+            pages_per_block: layers,
+            format,
+        }),
+        CacheSpec::RecurrentState { .. } => None,
+    });
+    let layout = attention
+        .next()
+        .ok_or_else(|| Error::Cache("missing attention cache".into()))?;
+    if attention.next().is_some() {
+        return Err(Error::Cache("multiple attention caches".into()));
+    }
+    let bytes = layout
+        .pool_block_bytes()
+        .ok_or_else(|| Error::Cache("invalid attention cache dimensions".into()))?;
+    let mut groups = Vec::new();
+    for spec in specs {
+        if let CacheSpec::RecurrentState {
+            layers,
+            bytes_per_sequence,
+        } = *spec
+        {
+            groups.push(state_group(layers, bytes_per_sequence, bytes)?);
+        }
+    }
+    if groups
+        .windows(2)
+        .any(|g| g[0].blocks_per_page != g[1].blocks_per_page)
+    {
+        return Err(Error::Cache(
+            "recurrent groups need a common number of blocks per page".into(),
+        ));
+    }
+    Ok((layout, groups))
+}
+
 /// The cache policy over the block pool, as vLLM v1's `KVCacheCoordinator`; the bytes stay
 /// with the model runner.
 pub(super) struct Coordinator {
@@ -58,59 +107,23 @@ impl Coordinator {
         config: &CacheConfig,
         store: bool,
     ) -> Result<(KVBytes, Self)> {
-        let mut layout = None;
-        let mut groups = Vec::new();
-        for spec in specs {
-            match *spec {
-                CacheSpec::FullAttention {
-                    layers,
-                    kv_heads,
-                    head_dim,
-                } => {
-                    if layout.is_some() {
-                        return Err(Error::Cache(
-                            "the model asks for more than one key/value cache".into(),
-                        ));
-                    }
-                    let kv_layout = KvLayout {
-                        n_kv_heads: kv_heads,
-                        head_dim,
-                        block_tokens: config.block_size,
-                        pages_per_block: layers,
-                        format: config.kv_cache_dtype,
-                    };
-                    if layers * 2 * kv_layout.block_bytes() != config.bytes_per_block {
-                        return Err(Error::Cache(format!(
-                            "{} key/value layers of {} bytes do not fill a block of {} bytes",
-                            layers,
-                            2 * kv_layout.block_bytes(),
-                            config.bytes_per_block
-                        )));
-                    }
-                    layout = Some(kv_layout);
-                }
-                CacheSpec::RecurrentState {
-                    layers,
-                    bytes_per_sequence,
-                } => {
-                    if layers == 0 || bytes_per_sequence % size_of::<f32>() != 0 {
-                        return Err(Error::Cache(
-                            "a recurrent state group needs layers, and a state must be a whole number of 32-bit floats".into(),
-                        ));
-                    }
-                    groups.push(state_group(
-                        layers,
-                        bytes_per_sequence,
-                        config.bytes_per_block,
-                    )?);
-                }
-            }
+        if config.block_size == 0
+            || config.bytes_per_block == 0
+            || config.num_blocks > u32::MAX as usize
+            || config.num_blocks == 0
+            || config
+                .num_blocks
+                .checked_mul(config.bytes_per_block)
+                .is_none_or(|n| n > isize::MAX as usize)
+        {
+            return Err(Error::Cache("invalid cache pool dimensions".into()));
         }
-        let Some(layout) = layout else {
+        let (layout, groups) = cache_layout(specs, config.block_size, config.kv_cache_dtype)?;
+        if layout.pool_block_bytes() != Some(config.bytes_per_block) {
             return Err(Error::Cache(
-                "the model has no attention layers, so the size of a cache block is not set".into(),
+                "pool block does not match the attention layout".into(),
             ));
-        };
+        }
         let bytes = KVBytes::new(
             layout,
             config.bytes_per_block,
@@ -136,7 +149,7 @@ impl Coordinator {
 
     /// Whether the state at a block boundary is kept, for this cache or for a store.
     pub(super) fn keeps_boundary_state(&self) -> bool {
-        self.prefix_caching || self.store
+        !self.groups.is_empty() && (self.prefix_caching || self.store)
     }
 
     pub(super) fn state_groups(&self) -> usize {
@@ -159,6 +172,12 @@ impl Coordinator {
         num_computed_tokens: usize,
         num_new_tokens: usize,
     ) -> bool {
+        let needed = (num_computed_tokens + num_new_tokens)
+            .div_ceil(self.block_size())
+            .saturating_sub(table.len());
+        if !self.recurrent.reserve(&mut self.pool, needed, None, &[], 0) {
+            return false;
+        }
         self.attention
             .allocate_slots(&mut self.pool, table, num_computed_tokens, num_new_tokens)
     }
@@ -189,12 +208,26 @@ impl Coordinator {
 
     pub(super) fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.attention
-            .cache_blocks(&mut self.pool, table, hashes, full_blocks);
+            .cache_blocks(&mut self.pool, table, hashes, 0, full_blocks);
     }
 
     pub(super) fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
-        self.recurrent
-            .allocate_states(&mut self.pool, &self.groups, states)
+        let needed = self
+            .groups
+            .iter()
+            .zip(states.iter())
+            .filter(|(_, state)| state.pair(0).is_none())
+            .map(|(group, _)| 2 * group.blocks_per_page)
+            .sum();
+        if !self.recurrent.reserve(&mut self.pool, needed, None, &[], 0) {
+            return None;
+        }
+        Some(RecurrentStateManager::allocate_states(
+            &mut self.pool,
+            &self.groups,
+            states,
+            None,
+        ))
     }
 
     pub(super) fn ensure_writable(
@@ -202,8 +235,20 @@ impl Coordinator {
         states: &mut [StateBlocks],
         step: usize,
     ) -> Option<Vec<StatePage>> {
-        self.recurrent
-            .ensure_writable(&mut self.pool, &self.groups, states, step)
+        let needed =
+            RecurrentStateManager::num_blocks_to_allocate(&self.pool, &self.groups, states, step);
+        if !self
+            .recurrent
+            .reserve(&mut self.pool, needed, None, states, step)
+        {
+            return None;
+        }
+        Some(RecurrentStateManager::ensure_writable(
+            &mut self.pool,
+            &self.groups,
+            states,
+            step,
+        ))
     }
 
     pub(super) fn free_state(&mut self, states: &mut [StateBlocks]) {
@@ -233,79 +278,162 @@ impl Coordinator {
         self.pool.free_order()
     }
 
-    /// Books a batch that came back. An entry in `dropped` did not run. Returns the sequences that
-    /// finished earlier and now hold no step in flight, so their blocks are released here.
+    /// Only the core releases drained requests, after matching connector acknowledgements.
     pub(super) fn complete(
         &mut self,
         sequences: &mut [Sequence],
         entries: &[BatchEntry],
         dropped: &[usize],
     ) -> Vec<usize> {
-        let mut released = Vec::new();
+        let mut drained = Vec::new();
         for entry in entries {
             let sequence = &mut sequences[entry.index];
             sequence.in_flight -= 1;
-            if !dropped.contains(&entry.index) {
-                sequence.num_computed_tokens += entry.count;
-                sequence.tokens_ahead -= entry.count;
-                sequence.sampling_in_flight -= entry.samples() as usize;
-                if self.keeps_boundary_state() {
-                    self.keep(sequence, entry.step);
+            sequence.tokens_ahead -= entry.count;
+            sequence.sampling_in_flight -= entry.samples() as usize;
+            if sequence.is_finished() {
+                if sequence.in_flight == 0 {
+                    drained.push(entry.index);
                 }
-            } else {
-                sequence.tokens_ahead -= entry.count;
-                sequence.sampling_in_flight -= entry.samples() as usize;
-            }
-            if sequence.in_flight == 0 && sequence.status.finished() {
-                self.free_sequence(sequence);
-                released.push(entry.index);
+            } else if !dropped.contains(&entry.index) {
+                let start_block = sequence.num_computed_tokens / self.block_size();
+                sequence.num_computed_tokens += entry.count;
+                self.keep(sequence, entry.step, start_block);
             }
         }
-        released
+        drained
     }
 
-    /// Restores the longest prefix for which the cache holds both the key/value blocks and the
-    /// kept state pages of every recurrent group, since the delta layers cannot reuse key/value
-    /// blocks without the state there. Returns the fresh state pages handed out beside it.
-    pub(super) fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
-        // The last token is always read again to get its logits, so a hit never covers it.
-        let reusable = (sequence.tokens() - 1) / self.block_size();
-        let mut hits = self.find_cache_hits(sequence.block_hashes());
-        hits.truncate(reusable);
-        let boundary = hits
-            .len()
-            .checked_sub(1)
-            .map(|i| sequence.block_hashes()[i]);
-        let kept = boundary.and_then(|hash| self.find_checkpoint(hash));
-        let (Some(pages), Some(_)) = (kept, boundary) else {
-            // No boundary holds both; the key/value blocks that were touched go back.
-            self.free(&hits);
-            return Vec::new();
+    /// A probe holds no references, so a waiting request can be retried without rollback.
+    pub(super) fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize) {
+        if !self.prefix_caching {
+            return (Vec::new(), 0);
+        }
+        let limit = sequence.tokens().saturating_sub(1) / self.block_size();
+        let mut hits = Vec::new();
+        for &hash in sequence.block_hashes().iter().take(limit) {
+            let Some(id) = self.pool.cached_block(hash) else {
+                break;
+            };
+            hits.push(id as u32);
+        }
+        if !self.groups.is_empty() {
+            while !hits.is_empty()
+                && !self
+                    .recurrent
+                    .contains(sequence.block_hashes()[hits.len() - 1])
+            {
+                hits.pop();
+            }
+        }
+        let tokens = hits.len() * self.block_size();
+        (hits, tokens)
+    }
+
+    /// Reserve the prompt, its two live state pages and all borrowed blocks together.
+    pub(super) fn admit(
+        &mut self,
+        sequence: &mut Sequence,
+        hits: BlockTable,
+        external: usize,
+    ) -> Option<Vec<StatePage>> {
+        debug_assert!(sequence.blocks.is_empty() && sequence.in_flight == 0);
+        let local = hits.len() * self.block_size();
+        let checkpoint = if external == 0 && !hits.is_empty() && !self.groups.is_empty() {
+            Some(sequence.block_hashes()[hits.len() - 1])
+        } else {
+            None
         };
+        let touched = hits
+            .iter()
+            .filter(|&&id| self.pool.ref_count(id) == 0)
+            .count();
+        let kv = sequence.tokens().div_ceil(self.block_size()) - hits.len();
+        let pages: usize = self.groups.iter().map(|g| g.blocks_per_page).sum();
+        let needed = touched + kv + pages * if checkpoint.is_some() { 1 } else { 2 };
+        if !self
+            .recurrent
+            .reserve(&mut self.pool, needed, checkpoint, &[], 0)
+        {
+            return None;
+        }
+        for &id in &hits {
+            self.pool.touch(id as usize);
+        }
+        let read = checkpoint.map(|hash| self.find_checkpoint(hash).expect("reserved checkpoint"));
         sequence
             .state
             .resize(self.state_groups(), StateBlocks::default());
-        let Some(fresh) = self.allocate_states(&mut sequence.state) else {
-            self.free_state(&mut sequence.state);
-            self.free(&hits);
-            self.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
-            return Vec::new();
-        };
-        for (state, page) in sequence.state.iter_mut().zip(&pages) {
-            let fresh = state.replace_read(0, page.clone());
-            self.free(&fresh);
-        }
+        let fresh = RecurrentStateManager::allocate_states(
+            &mut self.pool,
+            &self.groups,
+            &mut sequence.state,
+            read,
+        );
+        let tokens = sequence.tokens();
         sequence.blocks = hits;
-        sequence.num_computed_tokens = sequence.blocks.len() * self.block_size();
+        assert!(self.allocate_slots(&mut sequence.blocks, 0, tokens));
+        sequence.num_computed_tokens = local + external;
         sequence.num_cached_tokens = sequence.num_computed_tokens;
-        fresh
+        Some(fresh)
     }
 
-    fn keep(&mut self, sequence: &mut Sequence, step: usize) {
+    pub(super) fn prepare_step(
+        &mut self,
+        sequence: &mut Sequence,
+        count: usize,
+    ) -> Option<Vec<StatePage>> {
+        if sequence.block_size == 0 {
+            sequence.set_block_size(self.block_size());
+        }
+        let start = sequence.num_computed_tokens + sequence.tokens_ahead;
+        let kv = (start + count)
+            .div_ceil(self.block_size())
+            .saturating_sub(sequence.blocks.len());
+        let step = sequence.steps;
+        let needed = kv
+            + RecurrentStateManager::num_blocks_to_allocate(
+                &self.pool,
+                &self.groups,
+                &sequence.state,
+                step,
+            );
+        if !self
+            .recurrent
+            .reserve(&mut self.pool, needed, None, &sequence.state, step)
+        {
+            return None;
+        }
+        sequence
+            .state
+            .resize(self.state_groups(), StateBlocks::default());
+        let mut fresh = RecurrentStateManager::allocate_states(
+            &mut self.pool,
+            &self.groups,
+            &mut sequence.state,
+            None,
+        );
+        fresh.extend(RecurrentStateManager::ensure_writable(
+            &mut self.pool,
+            &self.groups,
+            &mut sequence.state,
+            step,
+        ));
+        assert!(self.allocate_slots(&mut sequence.blocks, start, count));
+        Some(fresh)
+    }
+
+    fn keep(&mut self, sequence: &mut Sequence, step: usize, start_block: usize) {
         let block_size = self.block_size();
         let full_blocks = sequence.num_computed_tokens / block_size;
         if self.caches_prefixes() {
-            self.cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
+            self.attention.cache_blocks(
+                &mut self.pool,
+                &sequence.blocks,
+                &sequence.block_hashes,
+                start_block,
+                full_blocks,
+            );
         }
         if self.keeps_boundary_state() && sequence.num_computed_tokens.is_multiple_of(block_size) {
             let hash = sequence.block_hashes[full_blocks - 1];
@@ -314,9 +442,15 @@ impl Coordinator {
     }
 
     pub(super) fn free_sequence(&mut self, sequence: &mut Sequence) {
-        self.free(&sequence.blocks);
+        debug_assert_eq!(sequence.in_flight, 0);
+        // Evict the tail first: every reusable prefix depends on the earliest blocks.
+        for id in sequence.blocks.drain(..).rev() {
+            self.pool.release(id as usize);
+        }
         self.free_state(&mut sequence.state);
-        sequence.blocks.clear();
         sequence.num_computed_tokens = 0;
+        sequence.num_cached_tokens = 0;
+        sequence.steps = 0;
+        sequence.checkpoint = None;
     }
 }

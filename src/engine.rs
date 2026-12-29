@@ -15,6 +15,7 @@ pub use async_llm::{AsyncLLM, Generate, MemoryUsage};
 pub use block_pool::{BlockHash, BlockTable, StatePage, hash_block_tokens};
 pub use context::ForwardContext;
 pub use coordinator::CacheSpec;
+pub(crate) use coordinator::cache_layout;
 pub use core::{
     EngineCore, EngineCoreClient, EngineCoreMessage, EngineCoreOutput, EngineCoreOutputQueue,
     EngineCoreOutputs, EngineCoreRequest,
@@ -23,7 +24,7 @@ pub use kv_bytes::{CacheStore, KVBytes};
 pub use kv_cache_manager::{KVCacheManager, StateBlocks};
 pub use model_runner::{Batch, BatchEntry, ModelRunner};
 pub use output_processor::{
-    CompletionOutput, OutputProcessor, RequestOutput, RequestOutputCollector,
+    CompletionOutput, OutputProcessor, OutputProcessorOutput, RequestOutput, RequestOutputCollector,
 };
 pub use scheduler::{Scheduler, SchedulerOutput};
 pub use sequence::{FinishReason, Sequence, SequenceStatus, StopReason};

@@ -1,13 +1,16 @@
+use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
+use std::sync::mpsc::TryRecvError;
 use std::thread::JoinHandle;
 use std::thread::ThreadId;
 
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::error::Result;
-use crate::kernels::set_count;
 use crate::logging::raise_level;
 use crate::models::Model;
 use crate::sampling::Rng;
@@ -44,6 +47,66 @@ pub struct EngineCoreRequest {
     pub params: SamplingParams,
 }
 
+#[derive(Clone)]
+struct Admission {
+    live: Arc<Mutex<HashSet<u64>>>,
+    vocab_size: u32,
+    max_model_len: usize,
+    max_prompt_tokens: usize,
+}
+
+impl Admission {
+    fn new(runner: &ModelRunner, cache: &KVCacheManager) -> Self {
+        let config = runner.config();
+        let groups = cache.state_groups();
+        let state_blocks = 2 * groups * cache.blocks_per_page_of(groups);
+        let kv_blocks = config.cache.num_blocks.saturating_sub(state_blocks);
+        Self {
+            live: Arc::default(),
+            vocab_size: runner.info().vocab_size,
+            max_prompt_tokens: kv_blocks.saturating_mul(cache.block_size()),
+            max_model_len: config.scheduler.max_model_len as usize,
+        }
+    }
+
+    fn reserve(&self, request: &EngineCoreRequest) -> Result<()> {
+        request.params.validate()?;
+        let prompt = &request.prompt_token_ids;
+        if prompt.is_empty() {
+            return Err(Error::Tokenizer("the prompt encodes to no tokens".into()));
+        }
+        if prompt.len() >= self.max_model_len {
+            return Err(Error::Config(format!(
+                "the prompt has {} tokens; max_model_len is {} and room for at least one generated token is needed",
+                prompt.len(),
+                self.max_model_len
+            )));
+        }
+        if prompt.len() > self.max_prompt_tokens {
+            return Err(Error::Config(format!(
+                "the prompt has {} tokens, but the cache can hold at most {}",
+                prompt.len(),
+                self.max_prompt_tokens
+            )));
+        }
+        if prompt
+            .iter()
+            .chain(&request.params.stop_token_ids)
+            .any(|&id| id >= self.vocab_size)
+        {
+            return Err(Error::Tokenizer("token id outside the vocabulary".into()));
+        }
+        if !self.live.lock().unwrap().insert(request.request_id) {
+            return Err(Error::Config("duplicate live request id".into()));
+        }
+        Ok(())
+    }
+
+    fn release(&self, id: u64) -> bool {
+        self.live.lock().unwrap().remove(&id)
+    }
+}
+
 pub enum EngineCoreMessage {
     Add(EngineCoreRequest),
     Abort(Vec<u64>),
@@ -74,22 +137,30 @@ pub struct EngineCoreOutputs {
 #[derive(Clone)]
 pub struct EngineCoreClient {
     input: Sender<EngineCoreMessage>,
+    admission: Admission,
     thread: ThreadId,
 }
 
 impl EngineCoreClient {
     /// Queues a request for the core.
-    pub fn add_request(&self, request: EngineCoreRequest) {
-        let _ = self.input.send(EngineCoreMessage::Add(request));
+    pub fn add_request(&self, request: EngineCoreRequest) -> Result<()> {
+        self.admission.reserve(&request)?;
+        let id = request.request_id;
+        self.input
+            .send(EngineCoreMessage::Add(request))
+            .map_err(|_| {
+                self.admission.release(id);
+                Error::Engine("the engine core stopped".into())
+            })
     }
 
-    /// Queues the removal of requests, as when a client gives up on them.
-    pub fn abort_requests(&self, request_ids: &[u64]) {
+    pub fn abort_requests(&self, request_ids: &[u64]) -> Result<()> {
         if !request_ids.is_empty() {
-            let _ = self
-                .input
-                .send(EngineCoreMessage::Abort(request_ids.to_vec()));
+            self.input
+                .send(EngineCoreMessage::Abort(request_ids.to_vec()))
+                .map_err(|_| Error::Engine("the engine core stopped".into()))?;
         }
+        Ok(())
     }
 
     /// The id of the thread the core runs on.
@@ -165,6 +236,8 @@ pub struct EngineCore {
     free_slots: Vec<usize>,
     rng: Rng,
     input: Receiver<EngineCoreMessage>,
+    input_closed: bool,
+    admission: Admission,
     next_batch_id: u64,
     /// The entries of each batch in flight, oldest first, matched by batch id.
     in_flight: VecDeque<(u64, Vec<BatchEntry>)>,
@@ -192,14 +265,18 @@ impl Drop for EngineCore {
 impl EngineCore {
     /// Builds the core in process: `step` runs each batch on the calling thread.
     pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
-        set_count(config.num_threads);
         raise_level(config.log_level);
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
+        let admission = Admission::new(&runner, &cache);
         let mut connector = scheduler_side;
-        connector.bind_cache_layout(cache.state_groups(), cache.block_size());
+        connector.bind_cache_layout(
+            cache.state_groups(),
+            cache.blocks_per_page_of(cache.state_groups()),
+            cache.block_size(),
+        );
         Ok(Self {
             execute: Execute::Inline {
                 runner: Box::new(runner),
@@ -212,6 +289,8 @@ impl EngineCore {
             free_slots: Vec::new(),
             rng: Rng::new(0),
             input: receiver,
+            input_closed: false,
+            admission,
             next_batch_id: 0,
             in_flight: VecDeque::new(),
             pending_zero_pages: Vec::new(),
@@ -230,13 +309,13 @@ impl EngineCore {
         EngineCoreOutputQueue,
         JoinHandle<Result<()>>,
     )> {
-        set_count(config.num_threads);
         raise_level(config.log_level);
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
         let (output, outputs) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
+        let admission = Admission::new(&runner, &cache);
         let bytes = runner.bytes();
         let (batches, batch_queue) = std::sync::mpsc::channel::<Batch>();
         let (executor_outputs, executor_queue) = std::sync::mpsc::channel();
@@ -252,7 +331,11 @@ impl EngineCore {
                 Ok(())
             })?;
         let mut connector = scheduler_side;
-        connector.bind_cache_layout(cache.state_groups(), cache.block_size());
+        connector.bind_cache_layout(
+            cache.state_groups(),
+            cache.blocks_per_page_of(cache.state_groups()),
+            cache.block_size(),
+        );
         let mut core = EngineCore {
             execute: Execute::Threaded {
                 batches: Some(batches),
@@ -267,6 +350,8 @@ impl EngineCore {
             free_slots: Vec::new(),
             rng: Rng::new(0),
             input: receiver,
+            input_closed: false,
+            admission: admission.clone(),
             next_batch_id: 0,
             in_flight: VecDeque::new(),
             pending_zero_pages: Vec::new(),
@@ -274,9 +359,16 @@ impl EngineCore {
         };
         let thread = std::thread::Builder::new()
             .name("slm-engine-core".into())
-            .spawn(move || core.run_busy_loop(&output))?;
+            .spawn(move || {
+                let result = core.run_busy_loop(&output);
+                if let Err(e) = &result {
+                    let _ = output.send(Err(Error::Engine(e.to_string())));
+                }
+                result
+            })?;
         let client = EngineCoreClient {
             input,
+            admission,
             thread: thread.thread().id(),
         };
         Ok((client, outputs, thread))
@@ -292,6 +384,8 @@ impl EngineCore {
 
     pub fn has_requests(&self) -> bool {
         !self.scheduler.is_idle()
+            || !self.in_flight.is_empty()
+            || self.connector.has_pending_saves()
     }
 
     fn next_rng(&mut self, request: &EngineCoreRequest) -> Rng {
@@ -299,20 +393,16 @@ impl EngineCore {
             .params
             .seed
             .map(Rng::new)
-            .unwrap_or_else(|| Rng::new(self.rng.next_u64()))
+            .unwrap_or_else(|| self.rng.split())
     }
 
     pub fn add_request(&mut self, request: EngineCoreRequest) -> Result<()> {
-        let max_model_len = self.config.scheduler.max_model_len as usize;
-        if request.prompt_token_ids.is_empty() {
-            return Err(Error::Tokenizer("the prompt encodes to no tokens".into()));
-        }
-        if request.prompt_token_ids.len() >= max_model_len {
-            return Err(Error::Config(format!(
-                "the prompt has {} tokens; max_model_len is {max_model_len} and room for at least one generated token is needed",
-                request.prompt_token_ids.len()
-            )));
-        }
+        self.admission.reserve(&request)?;
+        self.enqueue(request);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, request: EngineCoreRequest) {
         let rng = self.next_rng(&request);
         let mut sequence = Sequence::new(
             request.request_id,
@@ -332,7 +422,6 @@ impl EngineCore {
             }
         };
         self.scheduler.add(index);
-        Ok(())
     }
 
     /// Requests taken out keep their blocks until no step in flight reads them.
@@ -357,8 +446,10 @@ impl EngineCore {
         {
             return;
         }
-        self.cache.free_sequence(sequence);
-        self.free_slots.push(index);
+        if self.admission.release(sequence.request_id) {
+            self.cache.free_sequence(sequence);
+            self.free_slots.push(index);
+        }
     }
 
     fn schedule(&mut self, may_preempt: bool) -> Result<Vec<(usize, usize)>> {
@@ -372,14 +463,6 @@ impl EngineCore {
             may_preempt,
             self.connector.as_mut(),
         )?;
-        debug!(
-            "step: {} sequences, {} tokens",
-            num_scheduled_tokens.len(),
-            num_scheduled_tokens
-                .iter()
-                .map(|&(_, count)| count)
-                .sum::<usize>()
-        );
         self.pending_zero_pages.extend(fresh_pages);
         Ok(num_scheduled_tokens)
     }
@@ -388,7 +471,7 @@ impl EngineCore {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
         let mut batch = Batch::prepare(
-            &mut self.cache,
+            &self.cache,
             &mut self.sequences,
             scheduled,
             &self.config,
@@ -404,15 +487,9 @@ impl EngineCore {
 
     pub fn step(&mut self) -> Result<EngineCoreOutputs> {
         let scheduled = self.schedule(true)?;
-        if scheduled.is_empty() {
+        if scheduled.is_empty() && !self.connector.has_pending_saves() {
             if self.scheduler.is_idle() {
                 return Ok(EngineCoreOutputs::default());
-            }
-            // A request waits for blocks a connector is still storing: this step stores them.
-            if self.connector.has_pending_saves() {
-                self.submit_batch(&[])?;
-                let output = self.execute.take()?;
-                return self.book(Vec::new(), output);
             }
             return Err(Error::Engine(NO_REQUEST_FITS.into()));
         }
@@ -421,58 +498,47 @@ impl EngineCore {
         self.update_from_output(output)
     }
 
-    /// One turn of the core's loop, as vLLM v1's `step_with_batch_queue`: while there is room
-    /// for another batch, the next step is scheduled and handed to the executor, so the model
-    /// never waits for the scheduler; then the oldest batch's result is booked and returned.
-    /// When nothing is waiting or running, the core waits on its input queue for a request
-    /// instead of stepping an idle engine.
+    /// Inline execution has one result slot. Only the threaded executor can run ahead.
     pub fn step_with_batch_queue(&mut self) -> Result<EngineCoreOutputs> {
-        loop {
-            let idle = !self.has_requests() && self.in_flight.is_empty();
-            let open = self.process_input_queue(idle)?;
-            if !open && !self.has_requests() && self.in_flight.is_empty() {
-                return Ok(EngineCoreOutputs::default());
-            }
-            while self.in_flight.len() < MAX_CONCURRENT_BATCHES {
-                let scheduled = self.schedule(self.in_flight.is_empty())?;
-                if scheduled.is_empty() {
-                    break;
-                }
-                self.submit_batch(&scheduled)?;
-            }
-            if self.in_flight.is_empty() && self.connector.has_pending_saves() {
-                self.submit_batch(&[])?;
-            }
-            let Some((id, entries)) = self.in_flight.pop_front() else {
-                if !self.has_requests() {
-                    continue;
-                }
-                return Err(Error::Engine(NO_REQUEST_FITS.into()));
-            };
-            let output = self.execute.take()?;
-            debug_assert_eq!(output.id, id);
-            return self.book(entries, output);
+        if matches!(self.execute, Execute::Inline { .. }) {
+            return self.step();
         }
+        self.process_input_queue(!self.has_requests());
+        while self.in_flight.len() < MAX_CONCURRENT_BATCHES {
+            let scheduled = self.schedule(self.in_flight.is_empty())?;
+            if scheduled.is_empty() {
+                break;
+            }
+            self.submit_batch(&scheduled)?;
+        }
+        if self.in_flight.is_empty() {
+            if self.connector.has_pending_saves() {
+                self.submit_batch(&[])?;
+            } else if self.scheduler.is_idle() {
+                return Ok(EngineCoreOutputs::default());
+            } else {
+                return Err(Error::Engine(NO_REQUEST_FITS.into()));
+            }
+        }
+        let output = self.execute.take()?;
+        // Observe aborts that arrived during the forward before committing any sample.
+        self.process_input_queue(false);
+        self.update_from_output(output)
     }
 
-    /// Repeats `step_with_batch_queue` until the input queue closes and the last request
-    /// finished, pushing each step's outputs onto `outputs`. When no request is scheduled,
-    /// the core waits on its input queue; while requests run, it steps back to back, and a
-    /// request that arrives meanwhile is picked up at the next step.
     pub fn run_busy_loop(&mut self, outputs: &Sender<Result<EngineCoreOutputs>>) -> Result<()> {
-        loop {
-            let produced = self.step_with_batch_queue()?;
-            if produced.outputs.is_empty()
-                && !self.has_requests()
-                && self.in_flight.is_empty()
-                && !self.connector.has_pending_saves()
-            {
-                return Ok(());
-            }
-            outputs
-                .send(Ok(produced))
-                .map_err(|_| Error::Engine("the engine core's output queue closed".into()))?;
+        if matches!(self.execute, Execute::Inline { .. }) {
+            self.input_closed = true;
         }
+        while !self.input_closed || self.has_requests() {
+            let produced = self.step_with_batch_queue()?;
+            if !produced.outputs.is_empty() {
+                outputs
+                    .send(Ok(produced))
+                    .map_err(|_| Error::Engine("the engine core's output queue closed".into()))?;
+            }
+        }
+        Ok(())
     }
 
     fn book(
@@ -480,17 +546,26 @@ impl EngineCore {
         entries: Vec<BatchEntry>,
         output: ExecutorOutput,
     ) -> Result<EngineCoreOutputs> {
-        let released = self
+        if self.config.log_level >= log::LevelFilter::Debug {
+            debug!(
+                "step: {} sequences, {} tokens, {} saves",
+                entries.len() - output.dropped.len(),
+                entries
+                    .iter()
+                    .filter(|e| !output.dropped.contains(&e.index))
+                    .map(|e| e.count)
+                    .sum::<usize>(),
+                output.stored.len(),
+            );
+        }
+        let drained = self
             .cache
             .complete(&mut self.sequences, &entries, &output.dropped);
-        for index in released {
-            self.free_slots.push(index);
-        }
         for request_id in self.connector.saves_done(&output.stored) {
             if let Some(index) = self
                 .sequences
                 .iter()
-                .position(|sequence| sequence.request_id == request_id)
+                .position(|s| s.request_id == request_id && s.held_for_save.is_some())
             {
                 let held = self.sequences[index].held_for_save.take();
                 for page in held.iter().flatten() {
@@ -499,32 +574,27 @@ impl EngineCore {
                 self.release_if_idle(index);
             }
         }
-        let max_model_len = self.config.scheduler.max_model_len as usize;
         let mut outputs = EngineCoreOutputs::default();
         for sample in output.samples {
             let sequence = &mut self.sequences[sample.index];
+            if sequence.is_finished() || sequence.request_id != sample.request_id {
+                continue;
+            }
             sequence.rng = sample.rng;
             let token = sample.token;
             let stop_token = sample.stop_token;
             if !sample.eos {
                 sequence.push(token);
             }
-            let reason = if sample.eos || stop_token.is_some() {
-                Some(FinishReason::Stop)
-            } else if sequence.output_len() >= sequence.params.max_tokens as usize
-                || sequence.tokens() >= max_model_len
-            {
-                Some(FinishReason::Length)
-            } else {
-                None
-            };
-            let first_token = sequence.output_len() == 1;
+            let reason = sample.finish_reason;
+            let is_prefilling = !sequence.prefill_reported;
+            sequence.prefill_reported = true;
             outputs.outputs.push(EngineCoreOutput {
                 request_id: sequence.request_id,
                 new_token_ids: if sample.eos { Vec::new() } else { vec![token] },
                 finish_reason: reason,
                 stop_reason: stop_token.map(StopReason::TokenId),
-                num_cached_tokens: if first_token {
+                num_cached_tokens: if is_prefilling {
                     sequence.num_cached_tokens
                 } else {
                     0
@@ -537,6 +607,9 @@ impl EngineCore {
                 self.release_if_idle(sample.index);
             }
         }
+        for index in drained {
+            self.release_if_idle(index);
+        }
         Ok(outputs)
     }
 
@@ -545,35 +618,26 @@ impl EngineCore {
     /// after a later step swapped the page out of the sequence. When the connector takes the
     /// blocks, they stay held until the store has them.
     fn offer_to_store(&mut self, index: usize) {
+        if self.config.kv_connector.is_none() {
+            return;
+        }
         let sequence = &mut self.sequences[index];
         let boundary = sequence.checkpoint;
-        let kept = match boundary {
-            Some(hash) => self.cache.find_checkpoint(hash).unwrap_or_else(|| {
-                sequence
-                    .state
-                    .iter()
-                    .filter_map(|state| state.kept_page().cloned())
-                    .collect()
-            }),
-            None => Vec::new(),
-        };
+        let kept = boundary
+            .and_then(|hash| self.cache.find_checkpoint(hash))
+            .unwrap_or_default();
         let mut blocks = finished_blocks(sequence);
-        let key_value = blocks.len();
         if let Some(hash) = boundary {
             blocks.extend(kept.iter().enumerate().flat_map(|(group, page)| {
-                page.iter().map(move |&block_id| BlockRef {
-                    block_id,
-                    hash,
-                    kind: BlockKind::State { group },
-                })
+                page.iter()
+                    .enumerate()
+                    .map(move |(fragment, &block_id)| BlockRef {
+                        block_id,
+                        hash,
+                        kind: BlockKind::State { group, fragment },
+                    })
             }));
         }
-        debug!(
-            "request {} finished: {} key/value blocks and {} state pages offered",
-            sequence.request_id,
-            key_value,
-            kept.len()
-        );
         let taken = self
             .connector
             .request_finished(sequence.request_id, &blocks);
@@ -587,33 +651,34 @@ impl EngineCore {
     }
 
     fn update_from_output(&mut self, output: ExecutorOutput) -> Result<EngineCoreOutputs> {
-        let Some((_, entries)) = self.in_flight.pop_front() else {
+        let Some((id, entries)) = self.in_flight.pop_front() else {
             return Err(Error::Engine(
                 "a batch came back that was not submitted".into(),
             ));
         };
+        if output.id != id
+            || entries
+                .iter()
+                .any(|entry| self.sequences[entry.index].request_id != entry.request_id)
+        {
+            return Err(Error::Engine("unexpected executor completion".into()));
+        }
         self.book(entries, output)
     }
 
-    fn process_input_queue(&mut self, block: bool) -> Result<bool> {
-        if block {
-            match self.input.recv() {
-                Err(_) => return Ok(false),
-                Ok(message) => self.handle(message)?,
-            }
-        }
-        while let Ok(message) = self.input.try_recv() {
-            self.handle(message)?;
-        }
-        Ok(true)
-    }
-
-    fn handle(&mut self, message: EngineCoreMessage) -> Result<()> {
-        match message {
-            EngineCoreMessage::Add(request) => self.add_request(request),
-            EngineCoreMessage::Abort(ids) => {
-                self.abort_requests(&ids);
-                Ok(())
+    fn process_input_queue(&mut self, mut block: bool) {
+        while !self.input_closed {
+            let message = if block {
+                self.input.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                self.input.try_recv()
+            };
+            block = false;
+            match message {
+                Ok(EngineCoreMessage::Add(request)) => self.enqueue(request),
+                Ok(EngineCoreMessage::Abort(ids)) => self.abort_requests(&ids),
+                Err(TryRecvError::Disconnected) => self.input_closed = true,
+                Err(TryRecvError::Empty) => break,
             }
         }
     }

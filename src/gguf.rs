@@ -76,20 +76,23 @@ pub struct Gguf {
     tensors: Vec<TensorInfo>,
     data_offset: u64,
     path: PathBuf,
+    pub(crate) file: std::fs::File,
 }
 
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = std::fs::File::open(path).map_err(|error| file_error(path, error))?;
-        let mut r = BufReader::with_capacity(1 << 20, file);
-        Self::read_header(&mut r, path).map_err(|error| match error {
+        Self::read_header(file, path).map_err(|error| match error {
             Error::Io(error) => file_error(path, error),
             error => error,
         })
     }
 
-    fn read_header<R: Read + Seek>(r: &mut R, path: &Path) -> Result<Self> {
+    fn read_header(file: std::fs::File, path: &Path) -> Result<Self> {
+        let file_len = file.metadata()?.len();
+        let r = &mut BufReader::with_capacity(1 << 20, &file);
+        let mut budget = HeaderBudget((128 << 20).min(file_len.saturating_mul(32)));
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if magic != *b"GGUF" {
@@ -104,20 +107,24 @@ impl Gguf {
         let tensor_count = read_u64(r)?;
         let kv_count = read_u64(r)?;
 
-        let mut metadata = HashMap::with_capacity(usize::try_from(kv_count).unwrap_or(0));
+        let entries = budget.reserve::<(String, Value)>(kv_count)?;
+        let mut metadata = HashMap::with_capacity(entries);
         for _ in 0..kv_count {
-            let key = read_string(r)?;
+            let key = read_string(r, &mut budget)?;
             let ty = read_u32(r)?;
-            let value = read_value(r, ty)?;
+            let value = read_value(r, ty, &mut budget, 0)?;
             if metadata.insert(key, value).is_some() {
                 return Err(Error::Gguf("duplicate metadata key".into()));
             }
         }
 
-        let mut tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
+        let mut tensors = Vec::with_capacity(budget.reserve::<TensorInfo>(tensor_count)?);
         for _ in 0..tensor_count {
-            let name = read_string(r)?;
+            let name = read_string(r, &mut budget)?;
             let n_dims = read_u32(r)?;
+            if !(1..=4).contains(&n_dims) {
+                return Err(Error::Gguf("invalid tensor dimension count".into()));
+            }
             let mut dims = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
                 dims.push(read_u64(r)?);
@@ -152,6 +159,7 @@ impl Gguf {
             tensors,
             data_offset,
             path: path.to_path_buf(),
+            file,
         })
     }
 
@@ -280,15 +288,27 @@ fn read_f64(r: &mut impl Read) -> Result<f64> {
     Ok(f64::from_le_bytes(read_bytes(r)?))
 }
 
-fn read_string(r: &mut impl Read) -> Result<String> {
-    let len = read_u64(r)?;
-    let mut bytes =
-        vec![0u8; usize::try_from(len).map_err(|_| Error::Gguf("string too large".into()))?];
+// Bound allocations from length fields before reserving memory, including nested arrays.
+struct HeaderBudget(u64);
+
+impl HeaderBudget {
+    fn reserve<T>(&mut self, count: u64) -> Result<usize> {
+        self.0 = count
+            .checked_mul(size_of::<T>() as u64)
+            .and_then(|bytes| self.0.checked_sub(bytes))
+            .ok_or_else(|| Error::Gguf("metadata exceeds the header budget".into()))?;
+        Ok(count as usize)
+    }
+}
+
+fn read_string(r: &mut impl Read, budget: &mut HeaderBudget) -> Result<String> {
+    let len = budget.reserve::<u8>(read_u64(r)?)?;
+    let mut bytes = vec![0u8; len];
     r.read_exact(&mut bytes)?;
     String::from_utf8(bytes).map_err(|_| Error::Gguf("a string is not valid UTF-8".into()))
 }
 
-fn read_value(r: &mut impl Read, ty: u32) -> Result<Value> {
+fn read_value(r: &mut impl Read, ty: u32, budget: &mut HeaderBudget, depth: u8) -> Result<Value> {
     Ok(match ty {
         0 => Value::U8(read_u8(r)?),
         1 => Value::I8(read_i8(r)?),
@@ -298,13 +318,16 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<Value> {
         5 => Value::I32(read_i32(r)?),
         6 => Value::F32(read_f32(r)?),
         7 => Value::Bool(read_u8(r)? != 0),
-        8 => Value::String(read_string(r)?),
+        8 => Value::String(read_string(r, budget)?),
         9 => {
+            if depth >= 16 {
+                return Err(Error::Gguf("metadata arrays nested too deeply".into()));
+            }
             let elem_ty = read_u32(r)?;
             let count = read_u64(r)?;
-            let mut items = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut items = Vec::with_capacity(budget.reserve::<Value>(count)?);
             for _ in 0..count {
-                items.push(read_value(r, elem_ty)?);
+                items.push(read_value(r, elem_ty, budget, depth + 1)?);
             }
             Value::Array(items)
         }
@@ -502,5 +525,29 @@ mod tests {
         assert!(gguf.string("meta.no_such_key").is_err());
         assert!(gguf.string("meta.u32").is_err());
         assert!(gguf.f32("meta.string").is_err());
+    }
+
+    #[test]
+    fn refuses_excessive_header_counts_without_allocating_them() {
+        let mut budget = HeaderBudget(1024);
+        assert!(read_string(&mut &u64::MAX.to_le_bytes()[..], &mut budget).is_err());
+        let mut array = 1u32.to_le_bytes().to_vec();
+        array.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read_value(&mut &array[..], 9, &mut budget, 0).is_err());
+    }
+
+    #[test]
+    fn weights_map_the_file_that_supplied_the_header() {
+        let path = TempPath::new("gguf");
+        let mut data = Vec::new();
+        put_u32(&mut data, u32::from_le_bytes(*b"GGUF")).unwrap();
+        put_u32(&mut data, 3).unwrap();
+        put_u64(&mut data, 0).unwrap();
+        put_u64(&mut data, 0).unwrap();
+        data.resize(32, 0);
+        std::fs::write(&path.0, data).unwrap();
+        let gguf = Gguf::open(&path.0).unwrap();
+        std::fs::remove_file(&path.0).unwrap();
+        crate::weights::Weights::from_gguf(&gguf).unwrap();
     }
 }

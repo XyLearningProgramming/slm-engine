@@ -48,7 +48,7 @@ impl CacheValues for F16 {
             *r = f16::from_f32(value).to_f32();
         }
         vkq.fill(0.0);
-        let head_bytes = hd * cache.layout.format.bytes_per_value();
+        let head_bytes = cache.layout.format.head_bytes(hd);
         let mut m = f32::NEG_INFINITY;
         let mut sum = 0.0f32;
         for t in 0..=end {
@@ -100,13 +100,32 @@ pub fn kv_store(
     k_rows: &[f32],
     v_rows: &[f32],
 ) {
+    let slots: Vec<_> = (first_pos..)
+        .take(k_rows.len() / (layout.n_kv_heads * layout.head_dim))
+        .map(|p| {
+            block_table[p / layout.block_tokens] as usize * layout.block_tokens
+                + p % layout.block_tokens
+        })
+        .collect();
+    do_kv_cache_update(k, v, layout, &slots, k_rows, v_rows);
+}
+
+pub fn do_kv_cache_update(
+    k: &mut [u8],
+    v: &mut [u8],
+    layout: &KvLayout,
+    slot_mapping: &[usize],
+    k_rows: &[f32],
+    v_rows: &[f32],
+) {
     let row = layout.n_kv_heads * layout.head_dim;
     let tokens = k_rows.len() / row;
     assert_eq!(k_rows.len(), tokens * row, "the key rows are not whole");
     assert_eq!(v_rows.len(), k_rows.len(), "the key and value rows differ");
     let bytes = layout.row_bytes();
-    for t in 0..tokens {
-        let offset = layout.row_offset(block_table, first_pos + t);
+    assert_eq!(slot_mapping.len(), tokens);
+    for (t, &slot) in slot_mapping.iter().enumerate() {
+        let offset = layout.slot_offset(slot);
         match layout.format {
             CacheFormat::F16 => {
                 F16::pack(&mut k[offset..][..bytes], &k_rows[t * row..][..row]);
@@ -129,19 +148,37 @@ pub fn attention(
     block_table: &[u32],
     seq_len: usize,
 ) {
+    let q_len = q.len() / (n_heads * 2 * cache.layout.head_dim);
+    cpu_attention_with_kv_cache(
+        out,
+        q,
+        cache,
+        n_heads,
+        &[0, q_len as u32],
+        &[seq_len as u32],
+        block_table,
+    );
+}
+
+/// Work spans the packed batch. One worker owns a complete (token, head) reduction.
+pub fn cpu_attention_with_kv_cache(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    n_heads: usize,
+    query_start_loc: &[u32],
+    seq_lens: &[u32],
+    block_tables: &[u32],
+) {
     let hd = cache.layout.head_dim;
-    let per_token = n_heads * 2 * hd;
-    let q_len = q.len() / per_token;
-    assert_eq!(q.len(), q_len * per_token, "the query rows are not whole");
-    assert!(
-        q_len > 0 && q_len <= seq_len,
-        "a chunk of {q_len} query tokens cannot attend to a sequence of {seq_len} tokens"
-    );
-    assert_eq!(
-        out.len(),
-        q_len * n_heads * hd,
-        "the output rows differ from the query rows"
-    );
+    assert_eq!(query_start_loc.len(), seq_lens.len() + 1);
+    let tokens = query_start_loc[seq_lens.len()] as usize;
+    assert_eq!(out.len(), tokens * n_heads * hd);
+    assert_eq!(q.len(), 2 * out.len());
+    if tokens == 0 {
+        return;
+    }
+    let stride = block_tables.len() / seq_lens.len();
     let group = n_heads / cache.layout.n_kv_heads;
     assert_eq!(
         group * cache.layout.n_kv_heads,
@@ -152,12 +189,14 @@ pub fn attention(
     let scale = 1.0 / (hd as f32).sqrt();
     // One head of one query token is a piece: each piece writes its own span of the output and
     // works in its own buffer.
-    let blocks = q_len * n_heads;
+    let blocks = tokens * n_heads;
     for_pieces(count(), blocks, hd, out, |_, start, end, span| {
         let mut work = vec![0.0f32; 2 * hd];
         for block in start..end {
             let (i, h) = (block / n_heads, block % n_heads);
-            let end = seq_len - q_len + i;
+            let b = query_start_loc.partition_point(|&start| start as usize <= i) - 1;
+            let end = seq_lens[b] as usize - (query_start_loc[b + 1] as usize - i);
+            let block_table = &block_tables[b * stride..][..stride];
             let row = block * hd;
             let output = &mut span[(block - start) * hd..][..hd];
             match cache.layout.format {
@@ -327,6 +366,32 @@ mod tests {
                 let delta = (expected - got[h * HD + i] as f64).abs();
                 assert!(delta < 1e-5, "head {h}, value {i}: {delta}");
             }
+        }
+    }
+
+    #[test]
+    fn packed_queries_with_shared_prefix_and_distinct_tails_match_separate_calls() {
+        let mut k = slab(4);
+        let mut v = slab(4);
+        store(&mut k, &mut v, 6);
+        let tail = [2, 3, 0];
+        kv_store(&mut k, &mut v, &layout(), &tail, 2, &keys(40), &keys(80));
+        let cache = KvView { k: &k, v: &v, layout: layout() };
+        let mut queries = query(4);
+        queries.extend(query(5));
+        queries.extend(query(2));
+        let mut separate = attend(&queries[..2 * HEADS * 2 * HD], &k, &v, 6);
+        let mut last = vec![0.0; HEADS * HD];
+        attention(&mut last, &query(2), &cache, HEADS, &tail, 3);
+        separate.extend(last);
+        let mut tables = table();
+        tables.extend(tail);
+        let mut packed = vec![0.0; separate.len()];
+        for threads in [1, 2] {
+            crate::kernels::ThreadPool::new(threads).unwrap().install(|| {
+                cpu_attention_with_kv_cache(&mut packed, &queries, &cache, HEADS, &[0, 2, 3], &[6, 3], &tables);
+            });
+            assert_eq!(packed, separate);
         }
     }
 }

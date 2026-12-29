@@ -1,6 +1,7 @@
 use crate::error::Error;
 use crate::error::Result;
 use crate::gguf::Gguf;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tokenizers::DecodeOptions;
 use tokenizers::EncodeOptions;
@@ -27,6 +28,9 @@ const BYTE: i32 = 6;
 
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+    // Decoding individual tokens to String loses incomplete UTF-8 sequences.
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
 }
 
 /// The text-splitting rules named in `tokenizer.ggml.pre`; the GGUF stores the name, not the rule.
@@ -58,6 +62,20 @@ impl Tokenizer {
         let tokens = gguf.string_array("tokenizer.ggml.tokens")?;
         let token_types = gguf.i32_array("tokenizer.ggml.token_type")?;
         let merges = gguf.string_array("tokenizer.ggml.merges")?;
+        Self::from_parts(pattern, &tokens, &token_types, &merges)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_vocab() -> Self {
+        Self::from_parts(SPLIT_RULES[0].1, &["a", "b", "c"], &[NORMAL; 3], &[]).unwrap()
+    }
+
+    fn from_parts(
+        pattern: &str,
+        tokens: &[&str],
+        token_types: &[i32],
+        merges: &[&str],
+    ) -> Result<Self> {
         if tokens.len() != token_types.len() {
             return Err(Error::Tokenizer(
                 "tokenizer.ggml.tokens and tokenizer.ggml.token_type have different lengths".into(),
@@ -126,7 +144,33 @@ impl Tokenizer {
             None,
             None,
         );
-        Ok(Self { inner })
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0];
+        for token in &tokens[..vocab_size] {
+            for c in token.chars() {
+                // Inverse of GPT-2 bytes_to_unicode for non-printing bytes.
+                bytes.push(match c as u32 {
+                    b @ (33..=126 | 161..=172 | 174..=255) => b as u8,
+                    b @ 256..=288 => (b - 256) as u8,
+                    b @ 289..=322 => (b - 289 + 127) as u8,
+                    323 => 173,
+                    _ => {
+                        return Err(Error::Tokenizer(format!(
+                            "invalid byte-level token {token}"
+                        )));
+                    }
+                });
+            }
+            offsets.push(
+                u32::try_from(bytes.len())
+                    .map_err(|_| Error::Tokenizer("byte vocabulary too large".into()))?,
+            );
+        }
+        Ok(Self {
+            inner,
+            bytes,
+            offsets,
+        })
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -138,9 +182,20 @@ impl Tokenizer {
         Ok(self.inner.decode(ids, &DecodeOptions::default())?)
     }
 
-    /// How many bytes one token stands for. The tokenizer's vocabulary is byte-level, so
-    /// every character of a token's spelling is one byte.
+    pub(crate) fn decode_token(&self, id: u32) -> Result<Cow<'_, [u8]>> {
+        let id = id as usize;
+        if id < self.offsets.len() - 1 {
+            let start = self.offsets[id] as usize;
+            let end = self.offsets[id + 1] as usize;
+            return Ok(Cow::Borrowed(&self.bytes[start..end]));
+        }
+        // Use the decoder's usual handling of added and special tokens.
+        Ok(Cow::Owned(self.decode(&[id as u32])?.into_bytes()))
+    }
+
+    /// How many bytes the token contributes before UTF-8 decoding.
     pub fn token_bytes(&self, id: u32) -> Option<usize> {
-        self.inner.id_to_token(id).map(|token| token.len())
+        self.inner.id_to_token(id)?;
+        self.decode_token(id).ok().map(|bytes| bytes.len())
     }
 }

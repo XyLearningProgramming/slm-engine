@@ -83,51 +83,26 @@ impl GatedAttention {
             for h in 0..self.n_kv_heads {
                 self.k_norm.forward(&mut s.k[i * s.kv_row + h * hd..][..hd]);
             }
-            let pos = ctx.positions[i];
-            for h in 0..self.n_heads {
-                self.rope
-                    .apply(&mut s.qg[i * s.q_row + h * 2 * hd..][..hd], pos);
-            }
-            for h in 0..self.n_kv_heads {
-                self.rope
-                    .apply(&mut s.k[i * s.kv_row + h * hd..][..hd], pos);
-            }
+            self.rope.apply_heads(
+                &mut s.qg[i * s.q_row..][..s.q_row],
+                &mut s.k[i * s.kv_row..][..s.kv_row],
+                hd,
+                ctx.positions[i],
+            );
         }
 
         let layout = caches.layout();
         let (k, v) = caches.kv(layer);
-        for b in 0..ctx.sequences() {
-            let first = ctx.queries[b] as usize;
-            let n = (ctx.queries[b + 1] - ctx.queries[b]) as usize;
-            if n == 0 {
-                continue;
-            }
-            kernels::kv_store(
-                k,
-                v,
-                &layout,
-                ctx.block_table(b),
-                ctx.positions[first] as usize,
-                &s.k[first * s.kv_row..][..n * s.kv_row],
-                &s.v[first * s.kv_row..][..n * s.kv_row],
-            );
-        }
-        let cache = KvView { k, v, layout };
-        for b in 0..ctx.sequences() {
-            let first = ctx.queries[b] as usize;
-            let n = (ctx.queries[b + 1] - ctx.queries[b]) as usize;
-            if n == 0 {
-                continue;
-            }
-            kernels::attention(
-                &mut s.gated[first * s.out_row..][..n * s.out_row],
-                &s.qg[first * s.q_row..][..n * s.q_row],
-                &cache,
-                self.n_heads,
-                ctx.block_table(b),
-                ctx.seq_lens[b] as usize,
-            );
-        }
+        kernels::do_kv_cache_update(k, v, &layout, ctx.slot_mapping, &s.k, &s.v);
+        kernels::cpu_attention_with_kv_cache(
+            &mut s.gated,
+            &s.qg,
+            &KvView { k, v, layout },
+            self.n_heads,
+            ctx.queries,
+            ctx.seq_lens,
+            ctx.block_tables,
+        );
         self.out.forward(out, &s.gated, tokens);
     }
 }

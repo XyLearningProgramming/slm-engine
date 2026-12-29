@@ -10,12 +10,11 @@ use crate::config::EngineConfig;
 use crate::engine::kv_bytes::KVBytes;
 use crate::error::Error;
 use crate::error::Result;
-use log::debug;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// A connector that keeps blocks in this process's memory under their hashes: the simplest
+/// An unbounded test connector that keeps blocks in this process's memory under their hashes: the simplest
 /// store, and the shape of one that keeps them on a local drive. A finished request's full
 /// key/value blocks and the state it kept at its last block boundary are stored for later requests.
 #[derive(Debug, Default)]
@@ -28,6 +27,8 @@ impl MemoryStore {
             Box::new(Scheduler {
                 store: store.clone(),
                 state_groups: 0,
+                fragments: 0,
+                submitted: HashMap::new(),
                 block_size: 0,
                 loads: HashMap::new(),
                 saves: HashMap::new(),
@@ -45,6 +46,8 @@ type Store = Arc<Mutex<HashMap<(BlockHash, BlockKind), Vec<u8>>>>;
 struct Scheduler {
     store: Store,
     state_groups: usize,
+    fragments: usize,
+    submitted: HashMap<u64, Vec<BlockRef>>,
     block_size: usize,
     /// The blocks each running request loads, until its first batch is prepared.
     loads: HashMap<u64, Vec<BlockRef>>,
@@ -55,15 +58,20 @@ struct Scheduler {
 impl Scheduler {
     /// How many whole blocks of a prefix the store holds, the key/value blocks and the state at a
     /// block boundary together, for the longest such prefix.
-    fn matched_blocks(&self, hashes: &[BlockHash]) -> usize {
+    fn matched_blocks(&self, hashes: &[BlockHash], local: usize) -> usize {
         let store = self.store.lock().expect("the store");
-        // The last block is always read again, as in the local prefix cache, to get its logits.
-        for blocks in (1..hashes.len().saturating_sub(1) + 1).rev() {
-            let boundary = hashes[blocks - 1];
-            let state = (0..self.state_groups)
-                .all(|group| store.contains_key(&(boundary, BlockKind::State { group })));
-            if state && (0..blocks).all(|i| store.contains_key(&(hashes[i], BlockKind::KeyValue))) {
-                return blocks;
+        let available = hashes[local..]
+            .iter()
+            .take_while(|&&hash| store.contains_key(&(hash, BlockKind::KeyValue)))
+            .count();
+        for extra in (1..=available).rev() {
+            let boundary = hashes[local + extra - 1];
+            if (0..self.state_groups).all(|group| {
+                (0..self.fragments).all(|fragment| {
+                    store.contains_key(&(boundary, BlockKind::State { group, fragment }))
+                })
+            }) {
+                return extra;
             }
         }
         0
@@ -71,27 +79,27 @@ impl Scheduler {
 }
 
 impl SchedulerConnector for Scheduler {
-    fn bind_cache_layout(&mut self, state_groups: usize, block_size: usize) {
-        self.state_groups = state_groups;
+    fn bind_cache_layout(&mut self, groups: usize, fragments: usize, block_size: usize) {
+        self.state_groups = groups;
+        self.fragments = fragments;
         self.block_size = block_size;
     }
 
-    fn get_num_new_matched_tokens(&mut self, _request_id: u64, hashes: &[BlockHash]) -> Matched {
-        let pending =
-            self.saves.values().flatten().any(|block| {
-                hashes.contains(&block.hash) && matches!(block.kind, BlockKind::KeyValue)
-            });
-        if pending {
-            // A request with these tokens is being stored; asking again after the next batch
-            // finds it.
+    fn get_num_new_matched_tokens(
+        &mut self,
+        _request_id: u64,
+        hashes: &[BlockHash],
+        num_computed_tokens: usize,
+    ) -> Matched {
+        let local = num_computed_tokens / self.block_size;
+        let pending = self.saves.values().chain(self.submitted.values());
+        if pending
+            .flatten()
+            .any(|block| block.kind == BlockKind::KeyValue && hashes[local..].contains(&block.hash))
+        {
             return Matched::Pending;
         }
-        let matched = self.matched_blocks(hashes);
-        debug!(
-            "{} of {} blocks of a request are in the store",
-            matched,
-            hashes.len()
-        );
+        let matched = self.matched_blocks(hashes, local);
         match matched {
             0 => Matched::None,
             blocks => Matched::Tokens(blocks * self.block_size),
@@ -112,25 +120,21 @@ impl SchedulerConnector for Scheduler {
 
     fn build_connector_meta(&mut self) -> ConnectorMeta {
         let loads = self.loads.drain().flat_map(|(_, blocks)| blocks).collect();
-        let saves = self.saves.iter().map(|(id, b)| (*id, b.clone())).collect();
+        let saves: Vec<_> = self.saves.drain().collect();
+        self.submitted.extend(saves.iter().cloned());
         ConnectorMeta { loads, saves }
     }
 
     fn saves_done(&mut self, request_ids: &[u64]) -> Vec<u64> {
-        let done: Vec<u64> = self
-            .saves
-            .keys()
-            .filter(|id| request_ids.contains(id))
+        request_ids
+            .iter()
             .copied()
-            .collect();
-        for id in &done {
-            self.saves.remove(id);
-        }
-        done
+            .filter(|id| self.submitted.remove(id).is_some())
+            .collect()
     }
 
     fn has_pending_saves(&self) -> bool {
-        !self.saves.is_empty()
+        !self.saves.is_empty() || !self.submitted.is_empty()
     }
 }
 

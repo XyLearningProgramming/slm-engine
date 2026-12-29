@@ -66,6 +66,7 @@ pub struct Sequence {
     pub(super) checkpoint: Option<BlockHash>,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
+    pub(super) prefill_reported: bool,
     /// The request's generator: seeded by the request, or drawn from the engine's.
     pub(super) rng: Rng,
 }
@@ -90,6 +91,7 @@ impl Sequence {
             block_hashes: Vec::new(),
             checkpoint: None,
             num_cached_tokens: 0,
+            prefill_reported: false,
             rng,
         }
     }

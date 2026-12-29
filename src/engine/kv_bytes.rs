@@ -7,7 +7,7 @@ use std::mem::size_of;
 /// One recurrent state group. A pool block has two halves, key pages and value pages, and a group
 /// reads its state as equally sized pieces, some in each half; a layer's state runs through its pieces.
 #[derive(Clone)]
-pub(super) struct StateGroup {
+pub(crate) struct StateGroup {
     /// 32-bit floats of one sequence's state in one layer.
     floats: usize,
     piece_floats: usize,
@@ -15,7 +15,7 @@ pub(super) struct StateGroup {
     /// Pieces one layer's slot in a block counts.
     pieces_per_layer: usize,
     /// Pool blocks one state page spans.
-    pub(super) blocks_per_page: usize,
+    pub(crate) blocks_per_page: usize,
 }
 
 /// The layout of one recurrent state group in a pool block of `bytes_per_block` bytes.
@@ -24,10 +24,17 @@ pub(super) fn state_group(
     bytes_per_sequence: usize,
     bytes_per_block: usize,
 ) -> Result<StateGroup> {
+    if layers == 0
+        || bytes_per_sequence == 0
+        || !bytes_per_sequence.is_multiple_of(size_of::<f32>())
+        || bytes_per_block < 2
+    {
+        return Err(Error::Cache("empty recurrent state layout".into()));
+    }
     let slot = bytes_per_block / layers;
     let half = bytes_per_block / 2;
     let piece = slot.min(half);
-    if bytes_per_block == 0
+    if piece == 0
         || slot * layers != bytes_per_block
         || !half.is_multiple_of(piece)
         || !slot.is_multiple_of(piece)
@@ -55,6 +62,8 @@ pub struct KVBytes {
     bytes_per_block: usize,
     groups: Vec<StateGroup>,
     pool: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    order: Vec<usize>,
 }
 
 impl KVBytes {
@@ -69,6 +78,8 @@ impl KVBytes {
             bytes_per_block,
             groups,
             pool: vec![0u8; num_blocks * bytes_per_block],
+            ranges: Vec::new(),
+            order: Vec::new(),
         }
     }
 
@@ -78,6 +89,8 @@ impl KVBytes {
             bytes_per_block: self.bytes_per_block,
             groups: &self.groups,
             pool: &mut self.pool,
+            ranges: &mut self.ranges,
+            order: &mut self.order,
         }
     }
 
@@ -128,6 +141,8 @@ pub struct CacheStore<'a> {
     bytes_per_block: usize,
     groups: &'a [StateGroup],
     pool: &'a mut [u8],
+    ranges: &'a mut Vec<(usize, usize)>,
+    order: &'a mut Vec<usize>,
 }
 
 impl CacheStore<'_> {
@@ -154,7 +169,10 @@ impl CacheStore<'_> {
         piece: usize,
     ) -> Option<(usize, usize)> {
         let group = &self.groups[group];
-        let floats = (group.floats - group.piece_floats * piece).min(group.piece_floats);
+        let floats = group
+            .floats
+            .checked_sub(group.piece_floats * piece)?
+            .min(group.piece_floats);
         if floats == 0 {
             return None;
         }
@@ -181,49 +199,45 @@ impl CacheStore<'_> {
             read, write,
             "a sequence reads and writes different state pages"
         );
-        let pieces_per_page = self.groups[group].pieces_per_layer * read.len();
-        let mut ranges = Vec::with_capacity(2 * pieces_per_page);
+        assert_eq!(read.len(), self.groups[group].blocks_per_page);
+        assert_eq!(write.len(), read.len());
+        self.ranges.clear();
         for page in [read, write] {
             for (block_index, &block) in page.iter().enumerate() {
                 let first = block_index * self.groups[group].pieces_per_layer;
                 for piece in first..first + self.groups[group].pieces_per_layer {
                     if let Some(range) = self.piece_range(group, layer, block, piece) {
-                        ranges.push(range);
+                        self.ranges.push(range);
                     }
                 }
             }
         }
-        let pieces: Vec<&mut [f32]> = disjoint_mut(self.pool, &ranges)
-            .into_iter()
-            .map(as_f32)
-            .collect();
-        let write_at = ranges.len() / 2;
-        let mut pieces = pieces.into_iter();
-        let read = (0..write_at)
-            .map(|_| pieces.next().expect("a piece per range"))
-            .collect();
-        let write = pieces.collect();
+        let mut read = disjoint_mut(self.pool, self.ranges, self.order);
+        let write = read.split_off(read.len() / 2);
         (read, write)
     }
 }
 
-/// Splits out byte ranges of a slice that do not overlap, in the order given.
-fn disjoint_mut<'a>(pool: &'a mut [u8], ranges: &[(usize, usize)]) -> Vec<&'a mut [u8]> {
-    let mut order: Vec<usize> = (0..ranges.len()).collect();
+fn disjoint_mut<'a>(
+    pool: &'a mut [u8],
+    ranges: &[(usize, usize)],
+    order: &mut Vec<usize>,
+) -> Vec<&'a mut [f32]> {
+    order.clear();
+    order.extend(0..ranges.len());
     order.sort_unstable_by_key(|&i| ranges[i].0);
-    let mut out: Vec<Option<&mut [u8]>> = (0..ranges.len()).map(|_| None).collect();
+    let mut out: Vec<&mut [f32]> = Vec::with_capacity(ranges.len());
+    out.resize_with(ranges.len(), || &mut []);
     let mut rest = pool;
     let mut cursor = 0;
-    for i in order {
+    for &i in order.iter() {
         let (start, len) = ranges[i];
         assert!(start >= cursor, "the ranges overlap");
         let (_, at) = rest.split_at_mut(start - cursor);
         let (piece, tail) = at.split_at_mut(len);
-        out[i] = Some(piece);
+        out[i] = as_f32(piece);
         rest = tail;
         cursor = start + len;
     }
-    out.into_iter()
-        .map(|piece| piece.expect("every range gets its piece"))
-        .collect()
+    out
 }

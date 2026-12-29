@@ -291,11 +291,13 @@ fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run(
     let sender = std::thread::spawn(move || {
         for (id, prompt) in [(0u64, first), (1, second)] {
             let tokens = tokenizer.encode(&prompt).unwrap();
-            client.add_request(EngineCoreRequest {
-                request_id: id,
-                prompt_token_ids: tokens,
-                params: greedy(3),
-            });
+            client
+                .add_request(EngineCoreRequest {
+                    request_id: id,
+                    prompt_token_ids: tokens,
+                    params: greedy(3),
+                })
+                .unwrap();
         }
         client
     });
@@ -533,11 +535,13 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
     let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
     let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
     for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {
-        client.add_request(EngineCoreRequest {
-            request_id: id,
-            prompt_token_ids: prompt.clone(),
-            params: greedy(5),
-        });
+        client
+            .add_request(EngineCoreRequest {
+                request_id: id,
+                prompt_token_ids: prompt.clone(),
+                params: greedy(5),
+            })
+            .unwrap();
     }
     let mut ahead: Vec<(u64, Vec<u32>)> = Vec::new();
     let mut tokens: HashMap<u64, Vec<u32>> = HashMap::new();

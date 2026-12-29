@@ -51,10 +51,14 @@ fn matches_llama_cpp_token_by_token() {
     let mut drifts = Vec::new();
     let mut disagreements = Vec::new();
     let (mut steps, mut equal, mut clear, mut clear_equal) = (0, 0, 0, 0);
-    for case in fixture["cases"].as_array().unwrap() {
+    let cases = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 8);
+    for case in cases {
         let prompt = case["prompt"].as_str().unwrap();
         let prompt_ids = ids(case, "prompt_ids");
         let reference = ids(case, "tokens");
+        assert_eq!(reference.len(), 32);
+        assert_eq!(top(case).len(), 32);
 
         let mut sequence = sequence(prompt_ids);
         let mut logits_row = prefill(&mut runner, &mut sequence);
@@ -88,6 +92,7 @@ fn matches_llama_cpp_token_by_token() {
         runner.free(&mut sequence);
     }
 
+    assert_eq!(steps, 256);
     drifts.sort_by(f64::total_cmp);
     let median = drifts[drifts.len() / 2];
     let largest = drifts[drifts.len() - 1];
