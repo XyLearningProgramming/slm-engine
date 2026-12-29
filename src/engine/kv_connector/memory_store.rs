@@ -10,6 +10,7 @@ use crate::config::EngineConfig;
 use crate::engine::kv_bytes::KVBytes;
 use crate::error::Error;
 use crate::error::Result;
+use log::debug;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -85,7 +86,13 @@ impl SchedulerConnector for Scheduler {
             // finds it.
             return Matched::Pending;
         }
-        match self.matched_blocks(hashes) {
+        let matched = self.matched_blocks(hashes);
+        debug!(
+            "{} of {} blocks of a request are in the store",
+            matched,
+            hashes.len()
+        );
+        match matched {
             0 => Matched::None,
             blocks => Matched::Tokens(blocks * self.block_size),
         }

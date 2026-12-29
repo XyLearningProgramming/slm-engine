@@ -1,10 +1,12 @@
 use clap::Parser;
 use clap::Subcommand;
+use slm_engine::LevelFilter;
 use slm_engine::config::Config;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::error::Result;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
+use slm_engine::logging;
 use slm_engine::models;
 use slm_engine::sampling::SamplingParams;
 use slm_engine::tokenizer::Tokenizer;
@@ -19,6 +21,9 @@ const MEMORY_LIMIT_BYTES: u64 = 1 << 30;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// The level the engine logs at
+    #[arg(long, global = true, default_value = "warn")]
+    log_level: LevelFilter,
 }
 
 #[derive(Subcommand)]
@@ -40,20 +45,22 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    let Cli { command, log_level } = Cli::parse();
+    logging::init(log_level);
     let Command::Generate {
         model,
         prompt,
         max_tokens,
         temperature,
         ignore_eos,
-    } = Cli::parse().command;
+    } = command;
     let params = SamplingParams {
         temperature,
         max_tokens,
         ignore_eos,
         ..SamplingParams::default()
     };
-    match generate(&model, &prompt, &params) {
+    match generate(&model, &prompt, &params, log_level) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -65,7 +72,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String> {
+fn generate(
+    model: &str,
+    prompt: &str,
+    params: &SamplingParams,
+    log_level: LevelFilter,
+) -> Result<String> {
     let path = hub::model_path(model)?;
     let gguf = Gguf::open(&path)?;
     let weights = Weights::from_gguf(&gguf)?;
@@ -75,6 +87,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     drop(gguf);
     let config = Config {
         memory_limit_bytes: Some(MEMORY_LIMIT_BYTES),
+        log_level: Some(log_level),
         ..Config::default()
     };
     let mut engine = AsyncLLM::new(model, tokenizer, &config)?;

@@ -16,6 +16,7 @@ slm-engine/
 ├── .github/workflows/ci.yml
 ├── src/
 │   ├── lib.rs                  # public API re-exports only
+│   ├── logging.rs              # the log level, and a logger for command-line programs
 │   ├── error.rs                # Error, Result
 │   ├── config.rs               # Config (client settings), EngineConfig, CacheConfig, SchedulerConfig
 │   ├── sampling.rs             # SamplingParams, Rng
@@ -69,6 +70,7 @@ Conventions:
 - `AsyncLLM` is the single public entry type, named and shaped as vLLM v1's front end; `EngineCore` is public beside it for a caller that runs the core loop itself. A mechanism shared with vLLM v1 keeps vLLM v1's names.
 - A module holds only its own area, and a generic module knows no specific model: `hub.rs` only downloads and caches, and the Qwen3.5 model and its default file live in `models/qwen35.rs`.
 - `#![deny(unsafe_code)]` stays at the crate root; only `weights` and `kernels` allow unsafe code, locally.
+- No component reads an environment variable to decide what it does; a setting enters through `Config`. The Hugging Face cache folder and endpoint in `hub.rs` are the one exception, as they follow Hugging Face's own variables.
 - Unit tests are colocated and integration tests live in `tests/`. What does not depend on the model's output is tested without the model: `tests/connector.rs` runs the core over a mock model in milliseconds.
 
 ## Design
@@ -85,7 +87,7 @@ Conventions:
 - `Config::num_threads` (default: the cgroup's CPU quota, else the CPUs available) sets `kernels::threads`. `matmul` splits output rows and `attention` splits query heads, each piece computed whole on one thread, so every thread count gives the same logits (tested). Tuning the splits is Phase 5.
 
 ### Config
-- `Config` holds only what the client sets, every field optional: scheduling (`max_model_len`, `max_num_batched_tokens`, `max_num_seqs`, `long_prefill_token_threshold`), the cache (`block_size`, `kv_cache_dtype`, `enable_prefix_caching`, `memory_limit_bytes`, `memory_utilization`), `num_threads` and `kv_connector`. `Config::resolve` turns it, with the model's `ModelInfo`, into an `EngineConfig`: a `CacheConfig` (`bytes_per_block`, `block_size`, `kv_cache_dtype`, `num_blocks`, `enable_prefix_caching`) and a `SchedulerConfig` (the four scheduling settings).
+- `Config` holds only what the client sets, every field optional: scheduling (`max_model_len`, `max_num_batched_tokens`, `max_num_seqs`, `long_prefill_token_threshold`), the cache (`block_size`, `kv_cache_dtype`, `enable_prefix_caching`, `memory_limit_bytes`, `memory_utilization`), `num_threads`, `kv_connector` and `log_level`. `Config::resolve` turns it, with the model's `ModelInfo`, into an `EngineConfig`: a `CacheConfig` (`bytes_per_block`, `block_size`, `kv_cache_dtype`, `num_blocks`, `enable_prefix_caching`) and a `SchedulerConfig` (the four scheduling settings).
 - Defaults: `max_model_len` is the model's context length and cannot exceed it; `max_num_seqs` 4; `long_prefill_token_threshold` 8; `block_size` 16; `memory_utilization` 0.9.
 - The pool takes what is left of the memory limit (the cgroup's, or `memory_limit_bytes`) times `memory_utilization` after the weights, the logits rows, a 64 MiB runtime allowance and the step buffers, in whole blocks; the step budget is the tokens that fit in an eighth of the memory left after the model, and at least `max_num_seqs`. Settings are refused unless the pool holds three state pages per group and one key/value block for each of `max_num_seqs` sequences.
 
@@ -111,6 +113,7 @@ Conventions:
 - `AsyncLLM` is the front end, as vLLM's `AsyncLLM`; only the core steps, and the core takes token ids. `AsyncLLM` owns the tokenizer, the `OutputProcessor` and the `EngineCoreClient`. `add_request` returns the request's `RequestOutputCollector`; `generate` streams it and `generate_all` returns the final output; `get` and `process_outputs` read what the core has produced, the second without waiting; `abort` ends each reader with an abort output; dropping the `AsyncLLM` waits for its last request; `AsyncLLM::memory` reports the model, cache and step bytes.
 - `OutputProcessor::process_outputs`, the only loop over a step's outputs, decodes new tokens as they arrive (as vLLM's `IncrementalDetokenizer`) and builds `RequestOutput { request_id, prompt_token_ids, outputs: [CompletionOutput { index, text, token_ids, finish_reason, stop_reason }], finished, num_cached_tokens }`.
 - `SamplingParams`: `output_kind` is cumulative (default), delta or final only; temperature sampling takes an optional per-request seed. `stop` strings end the request once its text contains one (text cut before the string unless `include_stop_str_in_output`), and `stop_token_ids` ends it when one is sampled; `stop_reason` names what stopped it.
+- Logging follows vLLM: `Config::log_level` (none by default) is applied once when an engine starts and only raises the level the process logs at; components call `debug!` and check no setting. The program decides where lines go by installing a logger, and `logging::init` is the one offered for command-line programs, which prints the engine's lines only. One `debug!` line per step names its sequences and tokens.
 
 ### KV connector
 - A KV connector moves cache blocks between the pool and a store outside the engine, as vLLM v1's `KVConnectorBase_V1` does. The local cache is never a connector: every request goes through the pool and the managers, and a connector is a second store reached through them.
@@ -159,7 +162,7 @@ Progress on 2026-12-29: Phases 0 to 3 are built and their gates pass. Phases 4 t
 
 | # | Builds | Gate | Status | Decisions |
 |---|---|---|---|---|
-| 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | A new `metrics` module defines and records metrics only; no HTTP endpoint |
+| 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | A new `metrics` module defines and records metrics only; no HTTP endpoint. Built ahead of this phase: `Config::log_level` and one `debug!` line per step; the time of each part is still to add to that line |
 | 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node. The attention kernel takes the key/value cache and its length, so one function serves both prompt reading and generation. Built in Phase 3: the cache format (16-bit only) and the single attention kernel; the 4-bit format and the AVX2 versions plug into them |
 | 6 | Python binding for slm_server and release pipeline | slm_server runs on the engine; the crate release is published | pending | The release credential stays outside the repository; how it reaches CI is decided in this phase |
 | 7 | Qwen3-0.6B | Compared against llama.cpp | pending | |

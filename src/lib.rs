@@ -8,6 +8,7 @@ pub mod hub;
 #[allow(unsafe_code)]
 pub mod kernels;
 pub mod layers;
+pub mod logging;
 pub mod models;
 pub mod sampling;
 pub mod tokenizer;
@@ -17,4 +18,5 @@ pub mod weights;
 pub use config::{Config, EngineConfig};
 pub use engine::{AsyncLLM, RequestOutput};
 pub use error::{Error, Result};
+pub use log::LevelFilter;
 pub use sampling::{Rng, SamplingParams};

@@ -2,6 +2,10 @@
 //! token into the cache blocks its step touches, so a block the connector stored and loaded
 //! back can be told from one the model never ran. The engine core runs in process.
 
+use log::LevelFilter;
+use log::Log;
+use log::Metadata;
+use log::Record;
 use slm_engine::config::Config;
 use slm_engine::engine::CacheSpec;
 use slm_engine::engine::CacheStore;
@@ -13,6 +17,8 @@ use slm_engine::engine::kv_connector;
 use slm_engine::models::Model;
 use slm_engine::models::ModelInfo;
 use slm_engine::sampling::SamplingParams;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// Two attention layers of one key/value head of size 256 (a 1,024-byte page per layer, so a
 /// block of 2,048 bytes holds four tokens) and one recurrent state layer of 2,048 bytes, whose
@@ -223,4 +229,52 @@ fn a_store_alone_keeps_state_where_a_chunked_prompt_ends() {
     core.add_request(request(1, shared)).unwrap();
     let (_, cached) = to_the_end(&mut core, 1);
     assert_eq!(cached, 8);
+}
+
+/// A logger that keeps the messages it receives.
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl Log for Capture {
+    fn enabled(&self, _: &Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &Record) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+#[test]
+fn a_step_is_logged_only_at_the_debug_level() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    log::set_boxed_logger(Box::new(Capture(lines.clone()))).unwrap();
+    let prompt = (1..=8).collect::<Vec<u32>>();
+
+    log::set_max_level(LevelFilter::Warn);
+    let mut core = core(32, None, false);
+    core.add_request(request(0, prompt.clone())).unwrap();
+    to_the_end(&mut core, 0);
+    assert!(lines.lock().unwrap().is_empty(), "{lines:?}");
+
+    let mut config = config(32, None, false).resolve(&MockModel).unwrap();
+    config.log_level = LevelFilter::Debug;
+    log::set_max_level(LevelFilter::Warn);
+    let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
+    core.add_request(request(1, prompt)).unwrap();
+    to_the_end(&mut core, 1);
+    assert_eq!(log::max_level(), LevelFilter::Debug);
+    let lines = lines.lock().unwrap().clone();
+    let steps = lines
+        .iter()
+        .filter(|line| line.starts_with("step: "))
+        .count();
+    assert!(steps >= 2, "{steps} step lines: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("request 1 finished: ")),
+        "{lines:?}"
+    );
 }

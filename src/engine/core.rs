@@ -8,9 +8,11 @@ use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::error::Result;
 use crate::kernels::set_count;
+use crate::logging::raise_level;
 use crate::models::Model;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
+use log::debug;
 
 use super::KVCacheManager;
 use super::StatePage;
@@ -191,6 +193,7 @@ impl EngineCore {
     /// Builds the core in process: `step` runs each batch on the calling thread.
     pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
         set_count(config.num_threads);
+        raise_level(config.log_level);
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
@@ -228,6 +231,7 @@ impl EngineCore {
         JoinHandle<Result<()>>,
     )> {
         set_count(config.num_threads);
+        raise_level(config.log_level);
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
@@ -368,6 +372,14 @@ impl EngineCore {
             may_preempt,
             self.connector.as_mut(),
         )?;
+        debug!(
+            "step: {} sequences, {} tokens",
+            num_scheduled_tokens.len(),
+            num_scheduled_tokens
+                .iter()
+                .map(|&(_, count)| count)
+                .sum::<usize>()
+        );
         self.pending_zero_pages.extend(fresh_pages);
         Ok(num_scheduled_tokens)
     }
@@ -546,6 +558,7 @@ impl EngineCore {
             None => Vec::new(),
         };
         let mut blocks = finished_blocks(sequence);
+        let key_value = blocks.len();
         if let Some(hash) = boundary {
             blocks.extend(kept.iter().enumerate().flat_map(|(group, page)| {
                 page.iter().map(move |&block_id| BlockRef {
@@ -555,6 +568,12 @@ impl EngineCore {
                 })
             }));
         }
+        debug!(
+            "request {} finished: {} key/value blocks and {} state pages offered",
+            sequence.request_id,
+            key_value,
+            kept.len()
+        );
         let taken = self
             .connector
             .request_finished(sequence.request_id, &blocks);

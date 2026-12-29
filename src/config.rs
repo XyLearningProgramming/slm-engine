@@ -4,6 +4,7 @@ use crate::error::Result;
 use crate::kernels::CacheFormat;
 use crate::kernels::default_count;
 use crate::models::Model;
+use log::LevelFilter;
 
 /// What the client sets. A field left as `None` is derived from the model and the machine's
 /// memory limit, as vLLM v1 derives its settings.
@@ -37,6 +38,8 @@ pub struct Config {
     /// The KV connector by its registered name, which keeps cache blocks in a store outside the
     /// engine; none by default.
     pub kv_connector: Option<String>,
+    /// The level the engine logs at. Default: none, which leaves logging to the program.
+    pub log_level: Option<LevelFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,7 @@ pub struct EngineConfig {
     pub scheduler: SchedulerConfig,
     pub num_threads: usize,
     pub kv_connector: Option<String>,
+    pub log_level: LevelFilter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,7 @@ impl Config {
         }
         let kv_cache_dtype = self.kv_cache_dtype.unwrap_or(CacheFormat::F16);
         let enable_prefix_caching = self.enable_prefix_caching.unwrap_or(true);
+        let log_level = self.log_level.unwrap_or(LevelFilter::Warn);
         let long_prefill_token_threshold = self
             .long_prefill_token_threshold
             .unwrap_or(DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD);
@@ -168,6 +173,7 @@ impl Config {
         Ok(EngineConfig {
             num_threads,
             kv_connector: self.kv_connector.clone(),
+            log_level,
             cache: CacheConfig {
                 bytes_per_block,
                 block_size,
