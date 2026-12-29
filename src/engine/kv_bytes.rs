@@ -100,6 +100,31 @@ impl KVBytes {
     pub fn bytes(&self) -> usize {
         self.pool.len()
     }
+
+    /// The bytes of one pool block.
+    pub fn bytes_per_block(&self) -> usize {
+        self.bytes_per_block
+    }
+
+    /// Copies one pool block out: its key half, then its value half.
+    pub fn read_block(&self, id: u32) -> Vec<u8> {
+        let half = self.bytes_per_block / 2;
+        let pool_half = self.pool.len() / 2;
+        let at = id as usize * half;
+        let mut out = Vec::with_capacity(self.bytes_per_block);
+        out.extend_from_slice(&self.pool[at..at + half]);
+        out.extend_from_slice(&self.pool[pool_half + at..pool_half + at + half]);
+        out
+    }
+
+    /// Writes one pool block from its key half and value half, as `read_block` returns them.
+    pub fn write_block(&mut self, id: u32, bytes: &[u8]) {
+        let half = self.bytes_per_block / 2;
+        let pool_half = self.pool.len() / 2;
+        let at = id as usize * half;
+        self.pool[at..at + half].copy_from_slice(&bytes[..half]);
+        self.pool[pool_half + at..pool_half + at + half].copy_from_slice(&bytes[half..2 * half]);
+    }
 }
 
 /// The caches of one step, borrowed from the cache bytes.

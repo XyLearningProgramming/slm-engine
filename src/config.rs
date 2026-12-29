@@ -32,15 +32,20 @@ pub struct Config {
     /// Threads the model's operations are split over. Default: the CPU quota of the process's
     /// cgroup, else the CPUs available to it.
     pub num_threads: Option<usize>,
+    /// The KV connector by its registered name, which keeps cache blocks in a store outside the
+    /// engine; none by default.
+    pub kv_connector: Option<String>,
 }
 
 /// The settings the engine runs with, after `Config` is reconciled with the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub cache: CacheConfig,
     pub scheduler: SchedulerConfig,
     /// Threads the model's operations are split over.
     pub num_threads: usize,
+    /// The KV connector's name, when one is set.
+    pub kv_connector: Option<String>,
 }
 
 /// The cache pool, sized from the memory limit.
@@ -170,6 +175,7 @@ impl Config {
             .unwrap_or_else(|| crate::kernels::default_count(available));
         Ok(EngineConfig {
             num_threads,
+            kv_connector: self.kv_connector.clone(),
             cache: CacheConfig {
                 bytes_per_block,
                 block_size,

@@ -170,7 +170,7 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     .unwrap();
     assert_eq!(config.cache.block_size, 16);
     assert!(config.cache.enable_prefix_caching);
-    let mut runner = Runner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config.clone()).unwrap();
     let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
     let mut turn = sequence(first.clone());
     turn.set_block_size(16);
@@ -203,7 +203,7 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     .resolve(model.as_ref())
     .unwrap();
     assert!(!config.cache.enable_prefix_caching);
-    let mut runner = Runner::new(model, config).unwrap();
+    let mut runner = Runner::new(model, config.clone()).unwrap();
     let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
     let mut fresh = sequence(follow_up);
     fresh.set_block_size(16);

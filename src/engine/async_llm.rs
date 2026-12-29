@@ -36,12 +36,12 @@ impl AsyncLLM {
                 + engine_config.scheduler.max_num_seqs * model.info().vocab_size as usize * 4)
                 as u64,
         };
-        let (core, outputs, thread) = EngineCore::start(model, engine_config)?;
+        let (core, outputs, thread) = EngineCore::start(model, engine_config.clone())?;
         Ok(Self {
             core: Some(core),
             outputs,
             thread: Some(thread),
-            config: engine_config,
+            config: engine_config.clone(),
             memory,
             dead: None,
             tokenizer,

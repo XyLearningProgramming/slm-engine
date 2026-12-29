@@ -184,7 +184,7 @@ impl EngineCore {
         crate::kernels::set_count(config.num_threads);
         let scheduler = Scheduler::new(config.scheduler);
         let (_input, receiver) = std::sync::mpsc::channel();
-        let (cache, runner) = ModelRunner::new(model, config)?;
+        let (cache, runner) = ModelRunner::new(model, config.clone())?;
         Ok(Self {
             execute: Execute::Inline {
                 runner: Box::new(runner),
@@ -218,7 +218,7 @@ impl EngineCore {
         let scheduler = Scheduler::new(config.scheduler);
         let (input, receiver) = std::sync::mpsc::channel();
         let (output, outputs) = std::sync::mpsc::channel();
-        let (cache, runner) = ModelRunner::new(model, config)?;
+        let (cache, runner) = ModelRunner::new(model, config.clone())?;
         let bytes = runner.bytes();
         let (batches, batch_queue) = std::sync::mpsc::channel::<Batch>();
         let (executor_outputs, executor_queue) = std::sync::mpsc::channel();

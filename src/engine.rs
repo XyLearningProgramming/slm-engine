@@ -5,6 +5,7 @@ mod coordinator;
 mod core;
 mod kv_bytes;
 mod kv_cache_manager;
+pub mod kv_connector;
 mod model_runner;
 mod output_processor;
 mod scheduler;
