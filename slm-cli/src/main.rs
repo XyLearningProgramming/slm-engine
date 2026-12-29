@@ -65,6 +65,8 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     let weights = Weights::from_gguf(&gguf)?;
     let model = Model::from_gguf(&gguf, &weights)?;
     let tokenizer = model.tokenizer(&gguf)?;
+    // The header holds the tokenizer strings (32 MiB) and nothing reads it past this point.
+    drop(gguf);
     let Model::Qwen35(m) = &model;
 
     let prompt_ids = tokenizer.encode(prompt)?;
