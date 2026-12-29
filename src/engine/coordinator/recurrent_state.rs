@@ -34,6 +34,14 @@ impl StateBlocks {
         std::mem::replace(&mut live[step % 2], page)
     }
 
+    /// The page kept as a checkpoint, if either is.
+    pub fn kept_page(&self) -> Option<&StatePage> {
+        let live = self.live.as_ref()?;
+        (0..2)
+            .find(|&slot| self.pinned[slot])
+            .map(|slot| &live[slot])
+    }
+
     /// The page step `step` wrote.
     fn written(&self, step: usize) -> Option<&StatePage> {
         self.live.as_ref().map(|live| &live[1 - step % 2])

@@ -47,6 +47,9 @@ pub(super) struct Coordinator {
     groups: Vec<StateGroup>,
     attention: FullAttentionManager,
     recurrent: RecurrentStateManager,
+    /// Whether a finished step keeps the state it wrote at a block boundary for a connector to
+    /// store, even where the local cache does not reuse prefixes.
+    keep_state: bool,
 }
 
 impl Coordinator {
@@ -118,6 +121,7 @@ impl Coordinator {
             groups,
             attention: FullAttentionManager::new(config.block_size, config.enable_prefix_caching),
             recurrent: RecurrentStateManager::new(),
+            keep_state: false,
         };
         Ok((bytes, coordinator))
     }
@@ -262,7 +266,7 @@ impl Coordinator {
                 sequence.num_computed_tokens += entry.count;
                 sequence.tokens_ahead -= entry.count;
                 sequence.sampling_in_flight -= entry.samples() as usize;
-                if self.enable_prefix_caching() {
+                if self.enable_prefix_caching() || self.keep_state {
                     self.keep(sequence, entry.step);
                 }
             } else {
@@ -284,7 +288,10 @@ impl Coordinator {
     /// sequence takes those blocks and pages over and starts with that many tokens read.
     /// Returns the fresh state pages handed out beside them, which the runner zeroes.
     pub(super) fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
-        let hits = self.find_cache_hits(sequence.block_hashes());
+        // The last token is always read again to get its logits, so a hit never covers it.
+        let reusable = (sequence.tokens() - 1) / self.block_size();
+        let mut hits = self.find_cache_hits(sequence.block_hashes());
+        hits.truncate(reusable);
         let boundary = hits
             .len()
             .checked_sub(1)
@@ -322,11 +329,19 @@ impl Coordinator {
     fn keep(&mut self, sequence: &mut Sequence, step: usize) {
         let block_size = self.block_size();
         let full_blocks = sequence.num_computed_tokens / block_size;
-        self.cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
-        if sequence.num_computed_tokens.is_multiple_of(block_size) {
+        let reuse = self.attention.enable_prefix_caching();
+        if reuse {
+            self.cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
+        }
+        if (reuse || self.keep_state) && sequence.num_computed_tokens.is_multiple_of(block_size) {
             let hash = sequence.block_hashes[full_blocks - 1];
             self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
         }
+    }
+
+    /// Sets whether a finished step keeps its boundary state for a connector to store.
+    pub(super) fn set_keep_state(&mut self, keep: bool) {
+        self.keep_state = keep;
     }
 
     /// Releases everything a sequence holds, so it starts over when it is scheduled again.

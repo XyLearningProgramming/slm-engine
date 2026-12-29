@@ -46,6 +46,8 @@ pub struct Sequence {
     pub(super) tokens_ahead: usize,
     /// Steps in flight that sample a token, which count toward the request's length.
     pub(super) sampling_in_flight: usize,
+    /// A finished sequence whose blocks a connector stores before they are released.
+    pub(super) held_for_save: bool,
     /// How many steps the sequence has run and prepared, which picks its state pages.
     pub(super) steps: usize,
     pub status: SequenceStatus,
@@ -75,6 +77,7 @@ impl Sequence {
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
+            held_for_save: false,
             steps: 0,
             status: SequenceStatus::Waiting,
             prompt,

@@ -2,6 +2,7 @@ use crate::config::EngineConfig;
 use crate::engine::{KVBytes, KVCacheManager, StateBlocks, StatePage};
 
 use crate::engine::context::ForwardContext;
+use crate::engine::kv_connector::{ConnectorMeta, WorkerConnector};
 use crate::engine::sequence::Sequence;
 use crate::error::Result;
 use crate::layers::sampler::sample;
@@ -65,6 +66,8 @@ pub struct Batch {
     state_blocks: Vec<u32>,
     /// The sampling rule of each row, in the order of the entries that sample.
     rules: Vec<SampleRule>,
+    /// What the connector's halves do with this batch.
+    connector_meta: ConnectorMeta,
 }
 
 impl Batch {
@@ -102,6 +105,7 @@ impl Batch {
             state_page: cache.blocks_per_page_of(state_groups),
             state_blocks: Vec::new(),
             rules: Vec::new(),
+            connector_meta: ConnectorMeta::default(),
         };
         for &(index, count) in scheduled {
             let sequence = &mut sequences[index];
@@ -195,6 +199,11 @@ impl Batch {
     pub fn add_zero_pages(&mut self, pages: Vec<StatePage>) {
         self.zero.extend(pages);
     }
+
+    /// Sets what the connector's halves do with this batch.
+    pub fn set_connector_meta(&mut self, meta: ConnectorMeta) {
+        self.connector_meta = meta;
+    }
 }
 
 /// What the model runner sampled for one sequence in one batch: the token, whether that token
@@ -218,6 +227,8 @@ pub struct ExecutorOutput {
     pub id: u64,
     pub samples: Vec<Sample>,
     pub dropped: Vec<usize>,
+    /// The finished requests whose blocks the connector stored in this batch.
+    pub stored: Vec<u64>,
 }
 
 /// One copy of the model and the cache bytes it runs on, as vLLM v1's model runner on the
@@ -236,6 +247,8 @@ pub struct ModelRunner {
     samples: HashMap<u64, (u32, usize)>,
     /// The requests whose last sample ended them.
     finished: HashSet<u64>,
+    /// The executor's half of the KV connector, if one is set.
+    worker: Option<Box<dyn WorkerConnector>>,
 }
 
 /// The step arrays as the model sees them: the kept entries of the last batch, compacted.
@@ -274,7 +287,11 @@ impl Step {
 impl ModelRunner {
     /// Builds the runner over the model and the cache bytes, and the cache manager that the
     /// engine core keeps.
-    pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<(KVCacheManager, Self)> {
+    pub fn new(
+        model: Box<dyn Model>,
+        config: EngineConfig,
+        worker: Option<Box<dyn WorkerConnector>>,
+    ) -> Result<(KVCacheManager, Self)> {
         let info = model.info();
         let (cache, bytes) = KVCacheManager::new(&model.cache_specs(), &config.cache)?;
         Ok((
@@ -288,6 +305,7 @@ impl ModelRunner {
                 step: Step::default(),
                 samples: HashMap::new(),
                 finished: HashSet::new(),
+                worker,
             },
         ))
     }
@@ -315,12 +333,17 @@ impl ModelRunner {
     /// Runs one batch and samples its rows.
     pub fn execute(&mut self, batch: &Batch) -> Result<ExecutorOutput> {
         self.bytes.zero_state_pages(&batch.zero);
+        if let Some(worker) = &mut self.worker {
+            worker.bind_connector_meta(batch.connector_meta.clone());
+            worker.start_load_kv(&mut self.bytes)?;
+        }
         let step = &mut self.step;
         step.clear();
         let mut output = ExecutorOutput {
             id: batch.id,
             samples: Vec::with_capacity(batch.rules.len()),
             dropped: Vec::new(),
+            stored: Vec::new(),
         };
         let mut rules = batch.rules.iter();
         let mut rows: Vec<(usize, u64, usize)> = Vec::with_capacity(batch.rules.len());
@@ -359,6 +382,9 @@ impl ModelRunner {
         }
         step.queries.push(step.tokens.len() as u32);
         if kept == 0 {
+            if let Some(worker) = &mut self.worker {
+                output.stored = worker.wait_for_save(&self.bytes)?;
+            }
             return Ok(output);
         }
         let vocab = self.info.vocab_size as usize;
@@ -379,6 +405,9 @@ impl ModelRunner {
             &mut self.bytes.store(),
             &mut self.logits,
         );
+        if let Some(worker) = &mut self.worker {
+            output.stored = worker.wait_for_save(&self.bytes)?;
+        }
         for (row, rule) in rows.iter().zip(&batch.rules) {
             output.samples.push(self.sample(row.2, row.0, row.1, rule)?);
         }

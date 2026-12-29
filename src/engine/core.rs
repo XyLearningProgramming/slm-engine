@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::models::Model;
 use crate::sampling::{Rng, SamplingParams};
 
+use super::kv_connector::{BlockKind, BlockRef, SchedulerConnector};
 use super::model_runner::{Batch, BatchEntry, ExecutorOutput, ModelRunner};
 use super::scheduler::{Scheduler, SchedulerOutput};
 use super::sequence::{FinishReason, Sequence, SequenceStatus, StopReason};
@@ -160,6 +161,8 @@ pub struct EngineCore {
     in_flight: VecDeque<(u64, Vec<BatchEntry>)>,
     /// Fresh state pages the scheduler handed out, zeroed by the next batch.
     pending_zero_pages: Vec<StatePage>,
+    /// The scheduler's half of the KV connector, if one is set.
+    connector: Box<dyn SchedulerConnector>,
 }
 
 impl Drop for EngineCore {
@@ -183,8 +186,13 @@ impl EngineCore {
     pub fn new(model: Box<dyn Model>, config: EngineConfig) -> Result<Self> {
         crate::kernels::set_count(config.num_threads);
         let scheduler = Scheduler::new(config.scheduler);
+        let (scheduler_side, worker) = crate::engine::kv_connector::build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
-        let (cache, runner) = ModelRunner::new(model, config.clone())?;
+        let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
+        let mut connector = scheduler_side;
+        connector.bind_cache_layout(cache.state_groups(), cache.block_size());
+        let mut cache = cache;
+        cache.set_keep_state(config.kv_connector.is_some());
         Ok(Self {
             execute: Execute::Inline {
                 runner: Box::new(runner),
@@ -200,6 +208,7 @@ impl EngineCore {
             next_batch_id: 0,
             in_flight: VecDeque::new(),
             pending_zero_pages: Vec::new(),
+            connector,
         })
     }
 
@@ -216,9 +225,10 @@ impl EngineCore {
     )> {
         crate::kernels::set_count(config.num_threads);
         let scheduler = Scheduler::new(config.scheduler);
+        let (scheduler_side, worker) = crate::engine::kv_connector::build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
         let (output, outputs) = std::sync::mpsc::channel();
-        let (cache, runner) = ModelRunner::new(model, config.clone())?;
+        let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
         let bytes = runner.bytes();
         let (batches, batch_queue) = std::sync::mpsc::channel::<Batch>();
         let (executor_outputs, executor_queue) = std::sync::mpsc::channel();
@@ -233,6 +243,10 @@ impl EngineCore {
                 }
                 Ok(())
             })?;
+        let mut connector = scheduler_side;
+        connector.bind_cache_layout(cache.state_groups(), cache.block_size());
+        let mut cache = cache;
+        cache.set_keep_state(config.kv_connector.is_some());
         let mut core = EngineCore {
             execute: Execute::Threaded {
                 batches: Some(batches),
@@ -250,6 +264,7 @@ impl EngineCore {
             next_batch_id: 0,
             in_flight: VecDeque::new(),
             pending_zero_pages: Vec::new(),
+            connector,
         };
         let thread = std::thread::Builder::new()
             .name("slm-engine-core".into())
@@ -339,7 +354,7 @@ impl EngineCore {
     /// its slot.
     fn release_if_idle(&mut self, index: usize) {
         let sequence = &mut self.sequences[index];
-        if sequence.in_flight > 0 || !sequence.status.finished() {
+        if sequence.in_flight > 0 || !sequence.status.finished() || sequence.held_for_save {
             return;
         }
         self.cache.free_sequence(sequence);
@@ -352,9 +367,12 @@ impl EngineCore {
             num_scheduled_tokens,
             fresh_pages,
             ..
-        } = self
-            .scheduler
-            .schedule(&mut self.sequences, &mut self.cache, may_preempt)?;
+        } = self.scheduler.schedule(
+            &mut self.sequences,
+            &mut self.cache,
+            may_preempt,
+            self.connector.as_mut(),
+        )?;
         self.pending_zero_pages.extend(fresh_pages);
         Ok(num_scheduled_tokens)
     }
@@ -371,6 +389,7 @@ impl EngineCore {
             id,
         )?;
         batch.add_zero_pages(std::mem::take(&mut self.pending_zero_pages));
+        batch.set_connector_meta(self.connector.build_connector_meta());
         let entries = batch.entries().to_vec();
         self.execute.submit(batch)?;
         self.in_flight.push_back((id, entries));
@@ -383,6 +402,12 @@ impl EngineCore {
         if scheduled.is_empty() {
             if self.scheduler.is_idle() {
                 return Ok(EngineCoreOutputs::default());
+            }
+            // A request waits for blocks a connector is still storing: this step stores them.
+            if self.connector.has_pending_saves() {
+                self.submit_batch(&[])?;
+                let output = self.execute.take()?;
+                return self.book(Vec::new(), output);
             }
             return Err(Error::Cache(
                 "no request can be scheduled: one needs more cache blocks than the pool holds"
@@ -413,6 +438,9 @@ impl EngineCore {
                 }
                 self.submit_batch(&scheduled)?;
             }
+            if self.in_flight.is_empty() && self.connector.has_pending_saves() {
+                self.submit_batch(&[])?;
+            }
             let Some((id, entries)) = self.in_flight.pop_front() else {
                 if !self.has_requests() {
                     continue;
@@ -435,7 +463,11 @@ impl EngineCore {
     pub fn run_busy_loop(&mut self, outputs: &Sender<Result<EngineCoreOutputs>>) -> Result<()> {
         loop {
             let produced = self.step_with_batch_queue()?;
-            if produced.outputs.is_empty() && !self.has_requests() && self.in_flight.is_empty() {
+            if produced.outputs.is_empty()
+                && !self.has_requests()
+                && self.in_flight.is_empty()
+                && !self.connector.has_pending_saves()
+            {
                 return Ok(());
             }
             outputs
@@ -457,6 +489,16 @@ impl EngineCore {
             .complete(&mut self.sequences, &entries, &output.dropped);
         for index in released {
             self.free_slots.push(index);
+        }
+        for request_id in self.connector.saves_done(&output.stored) {
+            if let Some(index) = self
+                .sequences
+                .iter()
+                .position(|sequence| sequence.request_id == request_id)
+            {
+                self.sequences[index].held_for_save = false;
+                self.release_if_idle(index);
+            }
         }
         let max_model_len = self.config.scheduler.max_model_len as usize;
         let mut outputs = EngineCoreOutputs::default();
@@ -492,6 +534,10 @@ impl EngineCore {
             if let Some(finish_reason) = reason {
                 sequence.status = SequenceStatus::Finished(finish_reason);
                 self.scheduler.remove(sample.index);
+                let blocks = finished_blocks(sequence);
+                sequence.held_for_save = self
+                    .connector
+                    .request_finished(sequence.request_id, &blocks);
                 self.release_if_idle(sample.index);
             }
         }
@@ -529,4 +575,30 @@ impl EngineCore {
             }
         }
     }
+}
+
+/// The blocks of a finished request a connector may store: every key/value block that is
+/// full, and the state page each recurrent group kept at the last block boundary.
+fn finished_blocks(sequence: &Sequence) -> Vec<BlockRef> {
+    let block_size = sequence.block_size;
+    let full_blocks = sequence.num_computed_tokens / block_size;
+    let mut blocks: Vec<BlockRef> = (0..full_blocks)
+        .map(|i| BlockRef {
+            block_id: sequence.blocks[i],
+            hash: sequence.block_hashes[i],
+            kind: BlockKind::KeyValue,
+        })
+        .collect();
+    if let Some(boundary) = sequence.checkpoint {
+        for (group, state) in sequence.state.iter().enumerate() {
+            if let Some(page) = state.kept_page() {
+                blocks.extend(page.iter().map(|&block_id| BlockRef {
+                    block_id,
+                    hash: boundary,
+                    kind: BlockKind::State { group },
+                }));
+            }
+        }
+    }
+    blocks
 }

@@ -1,5 +1,6 @@
 use crate::config::SchedulerConfig;
-use crate::engine::{KVCacheManager, StateBlocks, StatePage};
+use crate::engine::kv_connector::{BlockKind, BlockRef, Matched, SchedulerConnector};
+use crate::engine::{BlockTable, KVCacheManager, StateBlocks, StatePage};
 
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
 const MAX_STEPS_IN_FLIGHT: usize = 2;
@@ -63,6 +64,7 @@ impl Scheduler {
         sequences: &mut [Sequence],
         cache: &mut KVCacheManager,
         may_preempt: bool,
+        connector: &mut dyn SchedulerConnector,
     ) -> Result<SchedulerOutput> {
         let mut output = SchedulerOutput::default();
         let mut budget = self.config.max_num_batched_tokens;
@@ -135,10 +137,30 @@ impl Scheduler {
                 let boundary = (sequences[index].num_computed_tokens / block_size + 1) * block_size;
                 count = count.min(boundary.max(1) - sequences[index].num_computed_tokens);
             }
-            if cache.enable_prefix_caching() {
+            let local_hit = cache.enable_prefix_caching();
+            if local_hit {
                 output
                     .fresh_pages
                     .extend(cache.get_computed_blocks(&mut sequences[index]));
+            }
+            // The connector's store may hold more of the prefix than the local cache does.
+            let sequence = &mut sequences[index];
+            let matched =
+                connector.get_num_new_matched_tokens(sequence.request_id, sequence.block_hashes());
+            // A request whose tokens are being stored waits for the batch that stores them, and
+            // with it the requests behind, since the queue is in arrival order.
+            if matched == Matched::Pending {
+                break;
+            }
+            if let Matched::Tokens(external) = matched
+                && external > sequence.num_computed_tokens
+            {
+                output
+                    .fresh_pages
+                    .extend(admit_from_connector(cache, sequence, external));
+                connector.schedule_load(sequence.request_id, external_blocks(sequence));
+            }
+            if local_hit || sequences[index].num_cached_tokens > 0 {
                 remaining = sequences[index].tokens() - sequences[index].num_computed_tokens;
                 count = count.min(remaining.max(1));
             }
@@ -184,4 +206,61 @@ impl Scheduler {
         self.running.retain(|&i| i != index);
         self.waiting.push_front(index);
     }
+}
+
+/// Starts a sequence from the connector's store: it holds the first `external` tokens, so the
+/// sequence takes local blocks for their key/value rows and fresh state pages, all of which
+/// the executor fills from the store, and counts them as read. Returns the fresh state pages
+/// handed out, which the runner zeroes before the load overwrites the ones it fills.
+fn admit_from_connector(
+    cache: &mut KVCacheManager,
+    sequence: &mut Sequence,
+    external: usize,
+) -> Vec<StatePage> {
+    let block_size = cache.block_size();
+    let blocks = external / block_size;
+    sequence
+        .state
+        .resize(cache.state_groups(), StateBlocks::default());
+    let fresh = match cache.allocate_states(&mut sequence.state) {
+        Ok(fresh) => fresh,
+        Err(_) => {
+            cache.free_state(&mut sequence.state);
+            return Vec::new();
+        }
+    };
+    let mut table: BlockTable = Vec::with_capacity(blocks);
+    if cache.allocate_slots(&mut table, 0, external).is_err() {
+        cache.free_state(&mut sequence.state);
+        cache.free(&table);
+        return Vec::new();
+    }
+    sequence.blocks = table;
+    sequence.num_computed_tokens = external;
+    sequence.num_cached_tokens = external;
+    fresh
+}
+
+/// The blocks the executor fills from the store for a sequence admitted from it: the
+/// key/value blocks of the tokens the store holds and, at their last boundary, the state page
+/// each recurrent group reads next.
+fn external_blocks(sequence: &Sequence) -> Vec<BlockRef> {
+    let blocks = sequence.num_cached_tokens / sequence.block_size;
+    let boundary = sequence.block_hashes()[blocks - 1];
+    let mut refs: Vec<BlockRef> = (0..blocks)
+        .map(|i| BlockRef {
+            block_id: sequence.blocks[i],
+            hash: sequence.block_hashes()[i],
+            kind: BlockKind::KeyValue,
+        })
+        .collect();
+    for (group, state) in sequence.state.iter().enumerate() {
+        let read = state.pair(0).expect("the sequence holds state pages").0;
+        refs.extend(read.iter().map(|&block_id| BlockRef {
+            block_id,
+            hash: boundary,
+            kind: BlockKind::State { group },
+        }));
+    }
+    refs
 }

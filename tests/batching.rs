@@ -135,7 +135,12 @@ fn read_prompt(
     scheduler.add(0);
     let (logits, cached) = loop {
         let output = scheduler
-            .schedule(std::slice::from_mut(sequence), &mut runner.cache, true)
+            .schedule(
+                std::slice::from_mut(sequence),
+                &mut runner.cache,
+                true,
+                &mut slm_engine::engine::kv_connector::NoopConnector,
+            )
             .unwrap();
         assert!(!output.num_scheduled_tokens.is_empty());
         runner.fresh.extend(output.fresh_pages);

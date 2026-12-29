@@ -145,6 +145,12 @@ impl KVCacheManager {
         self.coordinator.free_sequence(sequence);
     }
 
+    /// Sets whether a finished step keeps the state it wrote at a block boundary for a
+    /// connector to store, where the local cache does not reuse prefixes.
+    pub fn set_keep_state(&mut self, keep: bool) {
+        self.coordinator.set_keep_state(keep);
+    }
+
     /// Books a batch that came back: each of its entries has run its step, so its tokens are
     /// computed, and with prefix caching its full key/value blocks are kept and, where its
     /// step ended at a block boundary, the state it wrote. An entry in `dropped` did not run.

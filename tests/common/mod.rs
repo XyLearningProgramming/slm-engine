@@ -32,7 +32,7 @@ impl Runner {
         model: Box<dyn slm_engine::models::Model>,
         config: slm_engine::config::EngineConfig,
     ) -> slm_engine::error::Result<Self> {
-        let (cache, runner) = ModelRunner::new(model, config)?;
+        let (cache, runner) = ModelRunner::new(model, config, None)?;
         Ok(Self {
             cache,
             runner,

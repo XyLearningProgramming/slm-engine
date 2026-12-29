@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::EngineConfig;
 use crate::engine::block_pool::BlockHash;
 use crate::engine::kv_bytes::KVBytes;
 use crate::error::{Error, Result};
@@ -101,7 +101,7 @@ pub trait WorkerConnector: Send {
 pub type ConnectorPair = (Box<dyn SchedulerConnector>, Box<dyn WorkerConnector>);
 
 /// Builds a connector's halves from the engine's settings.
-pub type ConnectorFactory = fn(&Config) -> Result<ConnectorPair>;
+pub type ConnectorFactory = fn(&EngineConfig) -> Result<ConnectorPair>;
 
 /// A connector that does nothing, the engine's default.
 #[derive(Debug, Default)]
@@ -162,7 +162,7 @@ pub fn register(name: &'static str, factory: ConnectorFactory) {
 }
 
 /// Builds the connector the settings name, or the one that does nothing.
-pub fn build(config: &Config) -> Result<ConnectorPair> {
+pub fn build(config: &EngineConfig) -> Result<ConnectorPair> {
     let Some(name) = &config.kv_connector else {
         return Ok((Box::new(NoopConnector), Box::new(NoopConnector)));
     };
