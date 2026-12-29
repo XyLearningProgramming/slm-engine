@@ -68,7 +68,7 @@ fn generate(model: &str, prompt: &str, params: &SamplingParams) -> Result<String
     let path = hub::model_path(model)?;
     let gguf = Gguf::open(&path)?;
     let weights = Weights::from_gguf(&gguf)?;
-    let model = models::from_gguf(&gguf, &weights)?;
+    let model = models::from_config(models::ModelConfig::from_gguf(&gguf)?, &weights)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     // The header holds the tokenizer strings (32 MiB) and nothing reads it past this point.
     drop(gguf);

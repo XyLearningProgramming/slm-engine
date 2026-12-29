@@ -41,7 +41,8 @@ fn a_chunked_prompt_equals_one_token_at_a_time() {
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut logits = Vec::new();
     for max_num_batched_tokens in [None, Some(1)] {
-        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let config = Config {
             memory_limit_bytes: Some(1 << 30),
             max_num_batched_tokens,
@@ -71,7 +72,8 @@ fn a_mixed_step_matches_each_sequence_alone() {
 
     let mut alone = Vec::new();
     for prompt in [&prompt_a, &prompt_b] {
-        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let config = Config {
             memory_limit_bytes: Some(1 << 30),
             max_num_batched_tokens: Some(16),
@@ -91,7 +93,8 @@ fn a_mixed_step_matches_each_sequence_alone() {
         }
     }
 
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
         max_num_batched_tokens: Some(16),
@@ -166,7 +169,8 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     let weights = Weights::from_gguf(&gguf).unwrap();
 
     // The first turn reads the prompt and goes on for six tokens.
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
         ..Config::default()
@@ -199,7 +203,8 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
     again.set_block_size(16);
     let (reused, cached) = read_prompt(&mut runner, &mut scheduler, &mut again);
     assert_eq!(cached, 48);
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
         enable_prefix_caching: Some(false),
@@ -236,7 +241,8 @@ fn the_thread_count_does_not_change_the_logits() {
     ];
     for count in threads {
         slm_engine::kernels::set_count(count);
-        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let config = Config {
             memory_limit_bytes: Some(1 << 30),
             max_num_batched_tokens: Some(16),

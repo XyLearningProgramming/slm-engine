@@ -60,7 +60,8 @@ fn samples_with_a_temperature_and_stops_at_the_length() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(model, tokenizer, &config(Some(8))).unwrap();
     assert_eq!(engine.config().scheduler.max_num_batched_tokens, 8);
@@ -109,7 +110,7 @@ fn a_seeded_request_repeats_its_tokens_and_generate_all_matches_streaming() {
     let weights = Weights::from_gguf(&gguf).unwrap();
     let new_engine = || {
         AsyncLLM::new(
-            models::from_gguf(&gguf, &weights).unwrap(),
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
             Tokenizer::from_gguf(&gguf).unwrap(),
             &config(Some(8)),
         )
@@ -148,7 +149,8 @@ fn output_kinds_hold_cumulative_tokens_deltas_or_only_the_final_output() {
     let (prompt, _) = prompts();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(model, tokenizer, &config(Some(8))).unwrap();
     let base = SamplingParams {
@@ -203,7 +205,7 @@ fn an_aborted_request_ends_with_an_abort_output() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
@@ -234,7 +236,7 @@ fn two_requests_added_together_are_both_read_to_the_end() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
@@ -266,7 +268,8 @@ fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run(
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let engine_config = config(None).resolve(model.as_ref()).unwrap();
     let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
     assert_ne!(client.thread(), std::thread::current().id());
@@ -328,7 +331,7 @@ fn two_requests_together_generate_what_each_generates_alone() {
     let mut alone = Vec::new();
     for prompt in [&first, &second] {
         let mut engine = AsyncLLM::new(
-            models::from_gguf(&gguf, &weights).unwrap(),
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
             Tokenizer::from_gguf(&gguf).unwrap(),
             &config(None),
         )
@@ -337,7 +340,7 @@ fn two_requests_together_generate_what_each_generates_alone() {
     }
 
     let mut engine = AsyncLLM::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
@@ -356,7 +359,7 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
@@ -421,7 +424,7 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
     let mut engine = AsyncLLM::new(
-        models::from_gguf(&gguf, &weights).unwrap(),
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap(),
         Tokenizer::from_gguf(&gguf).unwrap(),
         &config(Some(8)),
     )
@@ -454,7 +457,8 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
 fn the_memory_report_matches_the_resolved_settings() {
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let info = model.info();
     let engine = AsyncLLM::new(
         model,
@@ -491,7 +495,8 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
     // In process: each batch runs on the calling thread as it is scheduled, one step behind.
     let mut in_process = Vec::new();
     for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {
-        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
         let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
         let mut core = EngineCore::new(model, engine_config).unwrap();
         core.add_request(EngineCoreRequest {
@@ -515,7 +520,8 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
 
     // On its own thread: the next step is prepared while the model runs the one before,
     // with a placeholder token the model runner fills from that step's sample.
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
     let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
     for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {

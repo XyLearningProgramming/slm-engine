@@ -1,7 +1,6 @@
 use slm_engine::error::Error;
 use slm_engine::gguf::Gguf;
 use slm_engine::models;
-use slm_engine::weights::Weights;
 use std::io::{Seek, Write};
 
 #[test]
@@ -25,8 +24,7 @@ fn load_rejects_an_unknown_architecture() {
     }
 
     let gguf = Gguf::open(&path).unwrap();
-    let weights = Weights::from_gguf(&gguf).unwrap();
-    let err = match models::from_gguf(&gguf, &weights) {
+    let err = match models::ModelConfig::from_gguf(&gguf) {
         Err(e) => e,
         Ok(_) => panic!("an unknown architecture must be rejected"),
     };

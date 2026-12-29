@@ -33,7 +33,8 @@ fn matches_llama_cpp_token_by_token() {
     .unwrap();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
         ..Config::default()

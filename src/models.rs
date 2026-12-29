@@ -31,15 +31,26 @@ pub struct ModelInfo {
     pub model_bytes: u64,
 }
 
-/// Builds the model that the file's `general.architecture` names.
-pub fn from_gguf(gguf: &Gguf, weights: &Weights) -> Result<Box<dyn Model>> {
-    match gguf.string("general.architecture")? {
-        "qwen35" => Ok(Box::new(Qwen35::new(
-            Qwen35Config::from_gguf(gguf)?,
-            weights,
-        )?)),
-        architecture => Err(Error::ModelConfig(format!(
-            "general.architecture `{architecture}`, only `qwen35` is supported"
-        ))),
+/// A model's own config, which names the architecture it belongs to.
+pub enum ModelConfig {
+    Qwen35(Qwen35Config),
+}
+
+impl ModelConfig {
+    /// Reads the config of the model that the file's `general.architecture` names.
+    pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
+        match gguf.string("general.architecture")? {
+            "qwen35" => Ok(Self::Qwen35(Qwen35Config::from_gguf(gguf)?)),
+            architecture => Err(Error::ModelConfig(format!(
+                "general.architecture `{architecture}`, only `qwen35` is supported"
+            ))),
+        }
+    }
+}
+
+/// Builds the model from its config and the weights.
+pub fn from_config(config: ModelConfig, weights: &Weights) -> Result<Box<dyn Model>> {
+    match config {
+        ModelConfig::Qwen35(config) => Ok(Box::new(Qwen35::new(config, weights)?)),
     }
 }
