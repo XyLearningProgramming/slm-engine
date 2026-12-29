@@ -13,7 +13,6 @@ pub struct AttentionScratch {
     k: Vec<f32>,
     v: Vec<f32>,
     gated: Vec<f32>,
-    work: Vec<f32>,
 }
 
 impl AttentionScratch {
@@ -27,7 +26,6 @@ impl AttentionScratch {
             k: Vec::new(),
             v: Vec::new(),
             gated: Vec::new(),
-            work: vec![0.0; 2 * head_dim],
         }
     }
 
@@ -127,7 +125,6 @@ impl GatedAttention {
                 self.n_heads,
                 ctx.block_table(b),
                 ctx.seq_lens[b] as usize,
-                &mut s.work,
             );
         }
         self.out.forward(out, &s.gated, tokens);

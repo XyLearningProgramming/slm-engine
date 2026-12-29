@@ -21,6 +21,12 @@ struct Choice {
 
 #[test]
 fn matches_llama_cpp_token_by_token() {
+    // The engine splits its operations over the available CPUs by default.
+    slm_engine::kernels::set_count(slm_engine::kernels::default_count(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    ));
     let fixture: Value = serde_json::from_str(
         &std::fs::read_to_string("tests/fixtures/generation_qwen35.json")
             .expect("tests/fixtures/generation_qwen35.json is missing"),

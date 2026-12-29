@@ -116,7 +116,7 @@ pub fn kv_store(
 /// followed by its gate: `[q_len][n_heads][2 * head_dim]`; `out` receives
 /// `[q_len][n_heads][head_dim]`, each head scaled by `sigmoid(gate)`. Query token `i` of the
 /// chunk attends to positions `0..=seq_len - q_len + i`, so a decoding sequence passes one
-/// query token and a prefilling one passes its chunk. `work` holds `2 * head_dim` values.
+/// query token and a prefilling one passes its chunk.
 pub fn attention(
     out: &mut [f32],
     q: &[f32],
@@ -124,7 +124,6 @@ pub fn attention(
     n_heads: usize,
     block_table: &[u32],
     seq_len: usize,
-    work: &mut [f32],
 ) {
     let hd = cache.layout.head_dim;
     let per_token = n_heads * 2 * hd;
@@ -139,13 +138,6 @@ pub fn attention(
         q_len * n_heads * hd,
         "the output rows differ from the query rows"
     );
-    assert_eq!(
-        work.len(),
-        2 * hd,
-        "the work buffer holds {} values, not {}",
-        work.len(),
-        2 * hd
-    );
     let group = n_heads / cache.layout.n_kv_heads;
     assert_eq!(
         group * cache.layout.n_kv_heads,
@@ -154,24 +146,36 @@ pub fn attention(
         cache.layout.n_kv_heads
     );
     let scale = 1.0 / (hd as f32).sqrt();
-    for i in 0..q_len {
-        let end = seq_len - q_len + i;
-        for h in 0..n_heads {
-            let row = (i * n_heads + h) * hd;
-            match cache.layout.format {
-                CacheFormat::F16 => F16::attend(
-                    &mut out[row..row + hd],
-                    &q[row * 2..row * 2 + 2 * hd],
-                    cache,
-                    h / group,
-                    block_table,
-                    end,
-                    scale,
-                    work,
-                ),
+    // One head of one query token is a piece: each piece writes its own span of the output and
+    // works in its own buffer.
+    let blocks = q_len * n_heads;
+    crate::kernels::for_pieces(
+        crate::kernels::count(),
+        blocks,
+        hd,
+        out,
+        |_, start, end, span| {
+            let mut work = vec![0.0f32; 2 * hd];
+            for block in start..end {
+                let (i, h) = (block / n_heads, block % n_heads);
+                let end = seq_len - q_len + i;
+                let row = block * hd;
+                let output = &mut span[(block - start) * hd..][..hd];
+                match cache.layout.format {
+                    CacheFormat::F16 => F16::attend(
+                        output,
+                        &q[row * 2..row * 2 + 2 * hd],
+                        cache,
+                        h / group,
+                        block_table,
+                        end,
+                        scale,
+                        &mut work,
+                    ),
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -226,7 +230,6 @@ mod tests {
     fn attend(q: &[f32], k: &[u8], v: &[u8], seq_len: usize) -> Vec<f32> {
         let rows = q.len() / (HEADS * 2 * HD);
         let mut out = vec![0.0; rows * HEADS * HD];
-        let mut work = vec![0.0; 2 * HD];
         attention(
             &mut out,
             q,
@@ -238,7 +241,6 @@ mod tests {
             HEADS,
             &table(),
             seq_len,
-            &mut work,
         );
         out
     }

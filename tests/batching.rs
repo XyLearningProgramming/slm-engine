@@ -216,3 +216,40 @@ fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again()
         .fold(0.0, f32::max);
     assert_eq!(reused, computed, "largest difference {largest}");
 }
+
+#[test]
+fn the_thread_count_does_not_change_the_logits() {
+    let (prompt, _) = prompt_ids();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let mut logits = Vec::new();
+    let threads = [
+        1,
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    ];
+    for count in threads {
+        slm_engine::kernels::set_count(count);
+        let model = models::from_gguf(&gguf, &weights).unwrap();
+        let config = Config {
+            memory_limit_bytes: Some(1 << 30),
+            max_num_batched_tokens: Some(16),
+            ..Config::default()
+        }
+        .resolve(model.as_ref())
+        .unwrap();
+        let mut runner = ModelRunner::new(model, config).unwrap();
+        let mut sequence = sequence(prompt.clone());
+        let row = prefill(&mut runner, &mut sequence);
+        logits.push(runner.logits(row).to_vec());
+        runner.free(&mut sequence);
+    }
+    slm_engine::kernels::set_count(1);
+    let largest = logits[0]
+        .iter()
+        .zip(&logits[1])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert_eq!(logits[0], logits[1], "largest difference {largest}");
+}

@@ -109,6 +109,7 @@ impl EngineCore {
         EngineCoreOutputQueue,
         JoinHandle<Result<()>>,
     )> {
+        crate::kernels::set_count(config.num_threads);
         let eos_token_id = model.info().eos_token_id;
         let scheduler = Scheduler::new(config.scheduler);
         let (input, receiver) = std::sync::mpsc::channel();

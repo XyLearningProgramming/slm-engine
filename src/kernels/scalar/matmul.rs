@@ -39,7 +39,7 @@ pub fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
 
 trait RowDot {
     const BLOCK_BYTES: usize;
-    type Activations;
+    type Activations: Sync;
 
     fn activations(x: &[f32]) -> Self::Activations;
     fn dot(row: &[u8], activations: &Self::Activations) -> f32;
@@ -51,11 +51,34 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
-    for (o, row) in weight.rows().enumerate() {
-        for (t, activations) in activations.iter().enumerate() {
-            out[t * out_dim + o] = Q::dot(row, activations);
-        }
+    let threads = crate::kernels::count();
+    if tokens == 0 || out_dim == 0 {
+        return;
     }
+    // Each piece computes whole output rows for every token into its own span of a row-major
+    // buffer, which is then copied into the token-major output one token at a time.
+    let mut rows_done = vec![0.0f32; out_dim * tokens];
+    crate::kernels::for_pieces(
+        threads,
+        out_dim,
+        tokens,
+        &mut rows_done,
+        |_, start, end, span| {
+            for (o, outputs) in (start..end).zip(span.chunks_mut(tokens)) {
+                let row = weight.row(o);
+                for (t, activations) in activations.iter().enumerate() {
+                    outputs[t] = Q::dot(row, activations);
+                }
+            }
+        },
+    );
+    crate::kernels::for_pieces(threads, tokens, out_dim, out, |_, start, end, span| {
+        for (t, output) in (start..end).zip(span.chunks_mut(out_dim)) {
+            for (o, value) in output.iter_mut().enumerate() {
+                *value = rows_done[o * tokens + t];
+            }
+        }
+    });
 }
 
 pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {

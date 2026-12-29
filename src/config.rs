@@ -29,6 +29,9 @@ pub struct Config {
     pub memory_limit_bytes: Option<u64>,
     /// The share of the memory limit the engine may use. Default: 0.9.
     pub memory_utilization: Option<f64>,
+    /// Threads the model's operations are split over. Default: the CPU quota of the process's
+    /// cgroup, else the CPUs available to it.
+    pub num_threads: Option<usize>,
 }
 
 /// The settings the engine runs with, after `Config` is reconciled with the model.
@@ -36,6 +39,8 @@ pub struct Config {
 pub struct EngineConfig {
     pub cache: CacheConfig,
     pub scheduler: SchedulerConfig,
+    /// Threads the model's operations are split over.
+    pub num_threads: usize,
 }
 
 /// The cache pool, sized from the memory limit.
@@ -157,7 +162,14 @@ impl Config {
             )));
         }
 
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let num_threads = self
+            .num_threads
+            .unwrap_or_else(|| crate::kernels::default_count(available));
         Ok(EngineConfig {
+            num_threads,
             cache: CacheConfig {
                 bytes_per_block,
                 block_size,
@@ -344,6 +356,7 @@ mod tests {
         assert_eq!(config.scheduler.max_model_len, 262_144);
         assert_eq!(config.scheduler.max_num_seqs, 4);
         assert_eq!(config.scheduler.long_prefill_token_threshold, 8);
+        assert!(config.num_threads >= 1);
     }
 
     #[test]
