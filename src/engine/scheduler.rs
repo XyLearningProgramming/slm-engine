@@ -1,5 +1,5 @@
 use crate::config::SchedulerConfig;
-use crate::engine::block_manager::KVCacheManager;
+use crate::engine::block_manager::{KVCacheManager, StateBlocks};
 use crate::engine::sequence::{Sequence, SequenceStatus};
 use crate::error::Result;
 use std::collections::VecDeque;
@@ -64,6 +64,12 @@ impl Scheduler {
             if prefilling && self.running.len() > 1 {
                 count = count.min(threshold);
             }
+            let block_size = cache.block_size();
+            if prefilling && cache.enable_prefix_caching() {
+                // A chunk ends at a block boundary, so the state there is kept whole.
+                let boundary = (sequence.num_computed_tokens / block_size + 1) * block_size;
+                count = count.min(boundary - sequence.num_computed_tokens);
+            }
             let sequence = &mut sequences[index];
             if cache
                 .allocate_slots(&mut sequence.blocks, sequence.num_computed_tokens, count)
@@ -96,14 +102,34 @@ impl Scheduler {
             if !self.running.is_empty() {
                 count = count.min(threshold);
             }
+            let block_size = cache.block_size();
+            if cache.enable_prefix_caching() && remaining > 1 {
+                let boundary = (sequences[index].num_computed_tokens / block_size + 1) * block_size;
+                count = count.min(boundary.max(1) - sequences[index].num_computed_tokens);
+            }
+            if cache.enable_prefix_caching() {
+                self.admit_from_cache(cache, &mut sequences[index]);
+                remaining = sequences[index].tokens() - sequences[index].num_computed_tokens;
+                count = count.min(remaining.max(1));
+            }
             // A waiting sequence is admitted only if the pool can hold its whole prompt, which
             // it then reserves, so it is not stopped halfway for lack of blocks.
+            let state_groups = cache.state_groups();
             let sequence = &mut sequences[index];
-            let blocks = &mut sequence.blocks;
-            let computed = sequence.num_computed_tokens;
-            let fits = cache.has_slots_for(blocks.len(), computed, remaining)
-                && cache.allocate_state(&mut sequence.state).is_ok();
-            let admitted = fits && cache.allocate_slots(blocks, computed, remaining).is_ok();
+            sequence.state.resize(state_groups, StateBlocks::default());
+            let fits = cache.has_slots_for(
+                sequence.blocks.len(),
+                sequence.num_computed_tokens,
+                remaining,
+            ) && cache.allocate_states(&mut sequence.state).is_ok();
+            let admitted = fits
+                && cache
+                    .allocate_slots(
+                        &mut sequence.blocks,
+                        sequence.num_computed_tokens,
+                        remaining,
+                    )
+                    .is_ok();
             if !admitted {
                 cache.free_state(&mut sequence.state);
                 break;
@@ -115,6 +141,39 @@ impl Scheduler {
             budget -= count;
         }
         Ok(output)
+    }
+
+    /// Starts a sequence from the cache where its tokens are already computed: the key/value
+    /// blocks of its full blocks and the state kept at the last of those boundaries. Without
+    /// a kept state the key/value blocks cannot be used, since the delta layers need the state.
+    fn admit_from_cache(&mut self, cache: &mut KVCacheManager, sequence: &mut Sequence) {
+        let hits = cache.find_cache_hits(sequence.block_hashes());
+        let boundary = hits
+            .len()
+            .checked_sub(1)
+            .map(|i| sequence.block_hashes()[i]);
+        let kept = boundary.and_then(|hash| cache.find_checkpoint(hash));
+        let (Some(pages), Some(_)) = (kept, boundary) else {
+            // No boundary holds both; the key/value blocks that were touched go back.
+            cache.free(&hits);
+            return;
+        };
+        sequence
+            .state
+            .resize(cache.state_groups(), StateBlocks::default());
+        if cache.allocate_states(&mut sequence.state).is_err() {
+            cache.free_state(&mut sequence.state);
+            cache.free(&hits);
+            cache.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
+            return;
+        }
+        for (state, page) in sequence.state.iter_mut().zip(&pages) {
+            let fresh = state.replace_first(page.clone());
+            cache.free(&fresh);
+        }
+        sequence.blocks = hits;
+        sequence.num_computed_tokens = sequence.blocks.len() * cache.block_size();
+        sequence.num_cached_tokens = sequence.num_computed_tokens;
     }
 
     /// Frees a sequence's blocks and puts it back at the head of the waiting queue; it is

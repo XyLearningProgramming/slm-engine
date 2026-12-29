@@ -1,5 +1,5 @@
 use crate::config::EngineConfig;
-use crate::engine::block_manager::KVCacheManager;
+use crate::engine::block_manager::{KVCacheManager, StateBlocks};
 use crate::engine::context::ForwardContext;
 use crate::engine::sequence::Sequence;
 use crate::error::Result;
@@ -94,6 +94,7 @@ impl<'a> ModelRunner<'a> {
             self.config.scheduler.max_num_batched_tokens
         );
         let max_model_len = self.config.scheduler.max_model_len as usize;
+        let state_groups = self.cache.state_groups();
         for &(index, count) in scheduled {
             let sequence = &mut sequences[index];
             assert!(
@@ -104,9 +105,12 @@ impl<'a> ModelRunner<'a> {
                 sequence.num_computed_tokens + count <= max_model_len,
                 "a step reads past max_model_len"
             );
-            if sequence.state.current().is_none() {
-                self.cache.allocate_state(&mut sequence.state)?;
+            if sequence.block_size == 0 {
+                sequence.set_block_size(self.cache.block_size());
             }
+            sequence.state.resize(state_groups, StateBlocks::default());
+            self.cache.allocate_states(&mut sequence.state)?;
+            self.cache.ensure_writable(&mut sequence.state)?;
             self.cache
                 .allocate_slots(&mut sequence.blocks, sequence.num_computed_tokens, count)?;
         }
@@ -124,8 +128,13 @@ impl<'a> ModelRunner<'a> {
             table_len = table_len.max(sequence.blocks.len());
             step.seq_lens
                 .push((sequence.num_computed_tokens + count) as u32);
-            let (read, write) = sequence.state.current().expect("two state blocks");
-            step.state_blocks.extend_from_slice(&[read, write]);
+            for state in &sequence.state {
+                let (read, write) = state
+                    .current()
+                    .expect("a scheduled sequence holds state pages");
+                step.state_blocks.extend_from_slice(read);
+                step.state_blocks.extend_from_slice(write);
+            }
         }
         step.queries.push(step.tokens.len() as u32);
         step.block_tables.resize(scheduled.len() * table_len, 0);
@@ -142,12 +151,15 @@ impl<'a> ModelRunner<'a> {
         self.logits.clear();
         self.logits
             .resize(rows.len() * self.info.vocab_size as usize, 0.0);
+        let state_page = self.cache.blocks_per_page_of(state_groups);
         let ctx = ForwardContext {
             tokens: &step.tokens,
             positions: &step.positions,
             queries: &step.queries,
             seq_lens: &step.seq_lens,
             block_tables: &step.block_tables,
+            state_groups,
+            state_page,
             state_blocks: &step.state_blocks,
             logits_indices: &step.logits_indices,
         };
@@ -155,10 +167,29 @@ impl<'a> ModelRunner<'a> {
             .forward(&ctx, &mut self.cache.store(), &mut self.logits);
         for &(index, count) in scheduled {
             let sequence = &mut sequences[index];
-            sequence.state.flip();
+            for state in &mut sequence.state {
+                state.flip();
+            }
             sequence.num_computed_tokens += count;
+            if self.cache.enable_prefix_caching() {
+                self.keep(sequence);
+            }
         }
         Ok(rows)
+    }
+
+    /// Makes a sequence's full key/value blocks reusable and, when a step ended at a block
+    /// boundary, keeps the state pages written in it for that boundary.
+    fn keep(&mut self, sequence: &mut Sequence) {
+        let block_size = self.cache.block_size();
+        let full_blocks = sequence.num_computed_tokens / block_size;
+        self.cache
+            .cache_blocks(&sequence.blocks, &sequence.block_hashes, full_blocks);
+        if sequence.num_computed_tokens.is_multiple_of(block_size) {
+            let hash = sequence.block_hashes[full_blocks - 1];
+            self.cache
+                .keep_checkpoint(hash, &mut sequence.state, &mut sequence.checkpoint);
+        }
     }
 
     /// One sequence's logits from the last step, as `forward` reported its row.

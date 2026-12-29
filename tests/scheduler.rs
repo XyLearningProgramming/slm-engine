@@ -3,9 +3,13 @@ use slm_engine::engine::{KVCacheManager, Scheduler, Sequence, SequenceStatus};
 use slm_engine::kernels::CacheFormat;
 use slm_engine::sampling::SamplingParams;
 
-/// Two attention layers with one key/value head of size 2: a block of 192 bytes holds 12
-/// tokens of key/value rows, so `num_blocks` blocks serve `12 * num_blocks` tokens.
+/// Two attention layers with one key/value head of size 2: a block of 64 bytes holds four
+/// tokens of key/value rows, so `num_blocks` blocks serve `4 * num_blocks` tokens.
 fn new_cache(num_blocks: usize) -> KVCacheManager {
+    new_cache_with(num_blocks, false)
+}
+
+fn new_cache_with(num_blocks: usize, caching: bool) -> KVCacheManager {
     KVCacheManager::new(
         &[slm_engine::engine::CacheSpec::FullAttention {
             layers: 2,
@@ -13,10 +17,11 @@ fn new_cache(num_blocks: usize) -> KVCacheManager {
             head_dim: 2,
         }],
         &CacheConfig {
-            bytes_per_block: 192,
-            block_size: 12,
+            bytes_per_block: 64,
+            block_size: 4,
             kv_cache_dtype: CacheFormat::F16,
             num_blocks,
+            enable_prefix_caching: caching,
         },
     )
     .unwrap()
@@ -80,7 +85,7 @@ fn running_sequences_come_first_within_the_budget() {
 fn a_long_prompt_is_capped_only_while_another_sequence_runs() {
     let mut sequences = [sequence(0, 3), sequence(1, 20)];
     let mut scheduler = new_scheduler(64, 4);
-    let mut cache = new_cache(4);
+    let mut cache = new_cache(6);
     scheduler.add(0);
     // Alone, the first prompt is read whole.
     let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
@@ -138,7 +143,7 @@ fn a_waiting_sequence_waits_for_the_running_limit_and_for_blocks() {
 fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
     let mut sequences = [sequence(0, 12), sequence(1, 12)];
     let mut scheduler = new_scheduler(64, 4);
-    let mut cache = new_cache(2);
+    let mut cache = new_cache(6);
     scheduler.add(0);
     scheduler.add(1);
     // Both prompts fit: the first is read whole, the second eight tokens at a time because it
@@ -167,4 +172,19 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
     advance(&mut sequences, &output);
     assert_eq!(sequences[1].num_computed_tokens, 12);
     assert_eq!(sequences[1].status, SequenceStatus::Running);
+}
+
+#[test]
+fn a_prompt_is_read_up_to_its_next_block_boundary_when_caching() {
+    let mut sequences = [sequence(0, 20)];
+    let mut scheduler = new_scheduler(64, 4);
+    let mut cache = new_cache_with(5, true);
+    scheduler.add(0);
+    // Four tokens a block: every step reads one block, so the state at each boundary is kept.
+    for _ in 0..5 {
+        let output = scheduler.schedule(&mut sequences, &mut cache).unwrap();
+        assert_eq!(scheduled(&output), [(0, 4)]);
+        advance(&mut sequences, &output);
+    }
+    assert_eq!(sequences[0].num_computed_tokens, 20);
 }

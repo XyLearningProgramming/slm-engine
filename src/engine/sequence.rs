@@ -1,4 +1,4 @@
-use crate::engine::block_manager::{BlockTable, StateBlocks};
+use crate::engine::block_manager::{BlockHash, BlockTable, StateBlocks, hash_block_tokens};
 use crate::sampling::SamplingParams;
 
 /// Why a sequence stopped.
@@ -29,7 +29,15 @@ pub struct Sequence {
     prompt: Vec<u32>,
     output: Vec<u32>,
     pub(super) blocks: BlockTable,
-    pub(super) state: StateBlocks,
+    pub(super) state: Vec<StateBlocks>,
+    /// Tokens of a key/value block; the sequence's block hashes are cut at this size.
+    pub(super) block_size: usize,
+    /// The hash of every full block of tokens so far, each built on the one before it.
+    pub(super) block_hashes: Vec<BlockHash>,
+    /// The hash of the block boundary whose state page this sequence keeps for reuse.
+    pub(super) checkpoint: Option<BlockHash>,
+    /// Tokens a prefix cache hit spared this sequence.
+    pub num_cached_tokens: usize,
 }
 
 impl Sequence {
@@ -42,7 +50,11 @@ impl Sequence {
             prompt,
             output: Vec::new(),
             blocks: BlockTable::new(),
-            state: StateBlocks::default(),
+            state: Vec::new(),
+            block_size: 0,
+            block_hashes: Vec::new(),
+            checkpoint: None,
+            num_cached_tokens: 0,
         }
     }
 
@@ -71,6 +83,34 @@ impl Sequence {
 
     pub fn push(&mut self, token: u32) {
         self.output.push(token);
+        self.hash_blocks();
+    }
+
+    /// Cuts the block size the cache uses and hashes every full block of tokens again.
+    pub fn set_block_size(&mut self, block_size: usize) {
+        self.block_size = block_size;
+        self.block_hashes.clear();
+        self.hash_blocks();
+    }
+
+    fn hash_blocks(&mut self) {
+        if self.block_size == 0 {
+            return;
+        }
+        while (self.prompt.len() + self.output.len()) / self.block_size > self.block_hashes.len() {
+            let start = self.block_hashes.len() * self.block_size;
+            let tokens: Vec<u32> = (start..start + self.block_size)
+                .map(|i| self.token(i))
+                .collect();
+            let parent = self.block_hashes.last().copied().unwrap_or(0);
+            let hash = hash_block_tokens(parent, &tokens);
+            self.block_hashes.push(hash);
+        }
+    }
+
+    /// The hashes of the sequence's full blocks of key/value rows.
+    pub fn block_hashes(&self) -> &[BlockHash] {
+        &self.block_hashes
     }
 }
 

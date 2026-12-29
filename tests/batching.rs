@@ -4,6 +4,7 @@ use common::{prefill, sequence, step};
 use serde_json::Value;
 use slm_engine::config::Config;
 use slm_engine::engine::ModelRunner;
+use slm_engine::engine::Sequence;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub::model_path;
 use slm_engine::layers::sampler;
@@ -123,4 +124,95 @@ fn a_mixed_step_matches_each_sequence_alone() {
     }
     assert_eq!(mixed.0.unwrap(), alone[0]);
     assert_eq!(mixed.1.unwrap(), alone[1]);
+}
+
+/// Reads a prompt through the scheduler and the runner as the engine does and returns the
+/// logits of its last token and the number of tokens the cache spared.
+fn read_prompt(
+    runner: &mut ModelRunner<'_>,
+    scheduler: &mut slm_engine::engine::Scheduler,
+    sequence: &mut Sequence,
+) -> (Vec<f32>, usize) {
+    scheduler.add(0);
+    let (logits, cached) = loop {
+        let output = scheduler
+            .schedule(std::slice::from_mut(sequence), runner.cache())
+            .unwrap();
+        assert!(!output.num_scheduled_tokens.is_empty());
+        let done = step(
+            runner,
+            std::slice::from_mut(sequence),
+            &output.num_scheduled_tokens,
+        );
+        if let Some(&(_, row)) = done.last() {
+            break (runner.logits(row).to_vec(), sequence.num_cached_tokens);
+        }
+    };
+    scheduler.remove(0);
+    (logits, cached)
+}
+
+#[test]
+fn a_follow_up_turn_reuses_the_earlier_tokens_and_matches_computing_them_again() {
+    let (prompt, _) = prompt_ids();
+    // Exactly three blocks of sixteen tokens, so the first turn's prompt ends on a boundary.
+    let first: Vec<u32> = (0..48).map(|i| prompt[i % prompt.len()]).collect();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+
+    // The first turn reads the prompt and goes on for six tokens.
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let config = Config {
+        memory_limit_bytes: Some(1 << 30),
+        ..Config::default()
+    }
+    .resolve(model.as_ref())
+    .unwrap();
+    assert_eq!(config.cache.block_size, 16);
+    assert!(config.cache.enable_prefix_caching);
+    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
+    let mut turn = sequence(first.clone());
+    turn.set_block_size(16);
+    let (logits, cached) = read_prompt(&mut runner, &mut scheduler, &mut turn);
+    assert_eq!(cached, 0);
+    let mut follow_up = first;
+    let mut last = logits;
+    for _ in 0..6 {
+        let token = greedy(&last);
+        turn.push(token);
+        follow_up.push(token);
+        let row = step(&mut runner, std::slice::from_mut(&mut turn), &[(0, 1)])[0].1;
+        last = runner.logits(row).to_vec();
+    }
+    assert_eq!(runner.cache().num_cached(), (3, 1));
+    runner.free(&mut turn);
+
+    // The follow-up turn starts with those 48 tokens read, and the logits after the turn are
+    // those of reading everything again.
+    let mut again = sequence(follow_up.clone());
+    again.set_block_size(16);
+    let (reused, cached) = read_prompt(&mut runner, &mut scheduler, &mut again);
+    assert_eq!(cached, 48);
+    let model = models::from_gguf(&gguf, &weights).unwrap();
+    let config = Config {
+        memory_limit_bytes: Some(1 << 30),
+        enable_prefix_caching: Some(false),
+        ..Config::default()
+    }
+    .resolve(model.as_ref())
+    .unwrap();
+    assert!(!config.cache.enable_prefix_caching);
+    let mut runner = ModelRunner::new(model, config).unwrap();
+    let mut scheduler = slm_engine::engine::Scheduler::new(config.scheduler);
+    let mut fresh = sequence(follow_up);
+    fresh.set_block_size(16);
+    let (computed, cached) = read_prompt(&mut runner, &mut scheduler, &mut fresh);
+    assert_eq!(cached, 0);
+    let largest = reused
+        .iter()
+        .zip(&computed)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert_eq!(reused, computed, "largest difference {largest}");
 }

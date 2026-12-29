@@ -10,7 +10,12 @@ pub struct ForwardContext<'a> {
     pub seq_lens: &'a [u32],
     /// `[B][L]`: each sequence's key/value block table, padded to `L` entries.
     pub block_tables: &'a [u32],
-    /// `[B][2]`: for each sequence, the state block this step reads and the one it writes.
+    /// The number of state groups, one per `CacheSpec::RecurrentState` of the model.
+    pub state_groups: usize,
+    /// Pool blocks one state page spans.
+    pub state_page: usize,
+    /// `[B][G][2][P]`: for each sequence and state group, the page this step reads and the one
+    /// it writes, each a list of `state_page` pool blocks.
     pub state_blocks: &'a [u32],
     /// `[S]`: the tokens that get a row of logits.
     pub logits_indices: &'a [u32],
@@ -26,9 +31,12 @@ impl ForwardContext<'_> {
         &self.block_tables[sequence * stride..][..stride]
     }
 
-    /// The state block this step reads and the one it writes, in that order.
-    pub fn state_blocks_of(&self, sequence: usize) -> (u32, u32) {
-        let pair = &self.state_blocks[2 * sequence..][..2];
-        (pair[0], pair[1])
+    /// The state pages of state group `group` that this step reads and writes for `sequence`,
+    /// in that order.
+    pub fn state_blocks_of(&self, sequence: usize, group: usize) -> (&[u32], &[u32]) {
+        let per_group = 2 * self.state_page;
+        let start = (sequence * self.state_groups + group) * per_group;
+        let pair = &self.state_blocks[start..][..per_group];
+        (&pair[..self.state_page], &pair[self.state_page..])
     }
 }

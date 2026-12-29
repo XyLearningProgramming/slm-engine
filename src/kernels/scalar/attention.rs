@@ -188,6 +188,7 @@ mod tests {
             n_kv_heads: KV_HEADS,
             head_dim: HD,
             block_tokens: BLOCK_TOKENS,
+            pages_per_block: 1,
             format: CacheFormat::F16,
         }
     }
@@ -197,7 +198,7 @@ mod tests {
     }
 
     fn slab(blocks: usize) -> Vec<u8> {
-        vec![0; blocks * layout().block_bytes()]
+        vec![0; blocks * layout().pages_per_block * layout().block_bytes()]
     }
 
     fn keys(pos: usize) -> Vec<f32> {

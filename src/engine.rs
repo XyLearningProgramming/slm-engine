@@ -37,6 +37,8 @@ pub struct RequestOutput {
     pub token_ids: Vec<u32>,
     /// The text of those tokens.
     pub text: String,
+    /// Tokens of the prompt a prefix cache hit spared this request.
+    pub num_cached_tokens: usize,
     /// Set in the step in which the request stops.
     pub finish_reason: Option<FinishReason>,
 }
@@ -83,8 +85,9 @@ impl<'a> Engine<'a> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let index = self.sequences.len();
-        self.sequences
-            .push(Sequence::new(request_id, prompt, params));
+        let mut sequence = Sequence::new(request_id, prompt, params);
+        sequence.set_block_size(self.runner.cache().block_size());
+        self.sequences.push(sequence);
         self.scheduler.add(index);
         Ok(request_id)
     }
@@ -138,6 +141,7 @@ impl<'a> Engine<'a> {
                 request_id: sequence.request_id,
                 token_ids: sequence.output_token_ids().to_vec(),
                 text: self.tokenizer.decode(sequence.output_token_ids())?,
+                num_cached_tokens: sequence.num_cached_tokens,
                 finish_reason: reason,
             });
         }

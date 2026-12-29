@@ -311,16 +311,21 @@ impl Model for Qwen35<'_> {
                 head_dim: self.config.attention_key_length as usize,
             });
         }
+        // One state group per delta layer: a group's page sets the pool block, so per-layer
+        // groups give the smallest block and the finest key/value block (see `unify_pages`).
         if self.n_delta > 0 {
-            specs.push(CacheSpec::RecurrentState {
-                layers: self.n_delta,
-                bytes_per_sequence: 4 * DeltaNetState::floats(
-                    self.config.delta_heads(),
-                    self.config.delta_head_dim(),
-                    self.config.delta_conv_width(),
-                    self.config.ssm_conv_kernel as usize,
-                ),
-            });
+            let bytes_per_sequence = 4 * DeltaNetState::floats(
+                self.config.delta_heads(),
+                self.config.delta_head_dim(),
+                self.config.delta_conv_width(),
+                self.config.ssm_conv_kernel as usize,
+            );
+            for _ in 0..self.n_delta {
+                specs.push(CacheSpec::RecurrentState {
+                    layers: 1,
+                    bytes_per_sequence,
+                });
+            }
         }
         specs
     }
@@ -372,7 +377,7 @@ impl Model for Qwen35<'_> {
                         &scratch.normed,
                         ctx,
                         caches,
-                        delta_i,
+                        (delta_i, 0),
                         &mut scratch.gdn,
                     );
                     delta_i += 1;
