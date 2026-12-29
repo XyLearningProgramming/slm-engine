@@ -277,6 +277,46 @@ impl Coordinator {
         released
     }
 
+    /// Restores what the cache holds for a sequence's prefix, as vLLM v1's
+    /// `get_computed_blocks`: the longest run of block hashes for which the cache holds both the
+    /// key/value blocks and the kept state pages of every recurrent group at that boundary,
+    /// since the delta layers cannot reuse key/value blocks without the state there. The
+    /// sequence takes those blocks and pages over and starts with that many tokens read.
+    /// Returns the fresh state pages handed out beside them, which the runner zeroes.
+    pub(super) fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
+        let hits = self.find_cache_hits(sequence.block_hashes());
+        let boundary = hits
+            .len()
+            .checked_sub(1)
+            .map(|i| sequence.block_hashes()[i]);
+        let kept = boundary.and_then(|hash| self.find_checkpoint(hash));
+        let (Some(pages), Some(_)) = (kept, boundary) else {
+            // No boundary holds both; the key/value blocks that were touched go back.
+            self.free(&hits);
+            return Vec::new();
+        };
+        sequence
+            .state
+            .resize(self.state_groups(), StateBlocks::default());
+        let fresh = match self.allocate_states(&mut sequence.state) {
+            Ok(fresh) => fresh,
+            Err(_) => {
+                self.free_state(&mut sequence.state);
+                self.free(&hits);
+                self.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
+                return Vec::new();
+            }
+        };
+        for (state, page) in sequence.state.iter_mut().zip(&pages) {
+            let fresh = state.replace_read(0, page.clone());
+            self.free(&fresh);
+        }
+        sequence.blocks = hits;
+        sequence.num_computed_tokens = sequence.blocks.len() * self.block_size();
+        sequence.num_cached_tokens = sequence.num_computed_tokens;
+        fresh
+    }
+
     /// Keeps what a finished step allows another sequence to reuse: the key/value blocks that
     /// are now full, and the state the step wrote when it ended at a block boundary.
     fn keep(&mut self, sequence: &mut Sequence, step: usize) {

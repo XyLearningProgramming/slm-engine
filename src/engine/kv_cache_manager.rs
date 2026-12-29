@@ -50,6 +50,13 @@ impl KVCacheManager {
         self.coordinator.find_cache_hits(hashes)
     }
 
+    /// Restores what the cache holds for a sequence's prefix and returns the fresh state pages
+    /// handed out beside it, which the runner zeroes; the sequence then starts with that many
+    /// tokens read.
+    pub fn get_computed_blocks(&mut self, sequence: &mut Sequence) -> Vec<StatePage> {
+        self.coordinator.get_computed_blocks(sequence)
+    }
+
     /// Keeps the full blocks of a sequence's key/value table reusable under their hashes.
     pub fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.coordinator.cache_blocks(table, hashes, full_blocks);

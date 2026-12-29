@@ -138,7 +138,7 @@ impl Scheduler {
             if cache.enable_prefix_caching() {
                 output
                     .fresh_pages
-                    .extend(self.admit_from_cache(cache, &mut sequences[index]));
+                    .extend(cache.get_computed_blocks(&mut sequences[index]));
                 remaining = sequences[index].tokens() - sequences[index].num_computed_tokens;
                 count = count.min(remaining.max(1));
             }
@@ -174,49 +174,6 @@ impl Scheduler {
             budget -= count;
         }
         Ok(output)
-    }
-
-    /// Starts a sequence from the cache where its tokens are already computed: the key/value
-    /// blocks of its full blocks and the state kept at the last of those boundaries. Without
-    /// a kept state the key/value blocks cannot be used, since the delta layers need the state.
-    /// Restores what the cache holds for the sequence's prefix and returns the fresh state
-    /// pages handed out, which start at zero.
-    fn admit_from_cache(
-        &mut self,
-        cache: &mut KVCacheManager,
-        sequence: &mut Sequence,
-    ) -> Vec<StatePage> {
-        let hits = cache.find_cache_hits(sequence.block_hashes());
-        let boundary = hits
-            .len()
-            .checked_sub(1)
-            .map(|i| sequence.block_hashes()[i]);
-        let kept = boundary.and_then(|hash| cache.find_checkpoint(hash));
-        let (Some(pages), Some(_)) = (kept, boundary) else {
-            // No boundary holds both; the key/value blocks that were touched go back.
-            cache.free(&hits);
-            return Vec::new();
-        };
-        sequence
-            .state
-            .resize(cache.state_groups(), StateBlocks::default());
-        let fresh = match cache.allocate_states(&mut sequence.state) {
-            Ok(fresh) => fresh,
-            Err(_) => {
-                cache.free_state(&mut sequence.state);
-                cache.free(&hits);
-                cache.free(&pages.iter().flatten().copied().collect::<Vec<_>>());
-                return Vec::new();
-            }
-        };
-        for (state, page) in sequence.state.iter_mut().zip(&pages) {
-            let fresh = state.replace_read(0, page.clone());
-            cache.free(&fresh);
-        }
-        sequence.blocks = hits;
-        sequence.num_computed_tokens = sequence.blocks.len() * cache.block_size();
-        sequence.num_cached_tokens = sequence.num_computed_tokens;
-        fresh
     }
 
     /// Frees a sequence's blocks and puts it back at the head of the waiting queue; it is
