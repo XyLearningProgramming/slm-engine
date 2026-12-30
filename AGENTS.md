@@ -45,8 +45,8 @@ slm-engine/
 │   │   ├── kv_cache_coordinator/   # spec: CacheSpec; coordinator: the policy over the pool and its tests; full_attention, recurrent_state: one manager per cache kind
 │   │   ├── block_pool.rs           # the block pool: reference counts, the free queue, cached block hashes
 │   │   ├── kv_bytes.rs             # the cache bytes, owned by the model runner
-│   │   ├── kv_connector.rs         # SchedulerConnector, WorkerConnector, the registry, the no-op connector
-│   │   ├── kv_connector/           # memory_store: a store in this process
+│   │   ├── kv_connector.rs         # module declarations and re-exports
+│   │   ├── kv_connector/           # base: SchedulerConnector, WorkerConnector and the block types; registry: the name-to-factory table; noop: the connector that does nothing; memory_store: a store in this process
 │   │   ├── model_runner.rs         # ModelRunner on the executor thread: Batch, execute and sample
 │   │   └── output_processor.rs     # step outputs to request outputs; the per-request collector
 ├── slm-cli/

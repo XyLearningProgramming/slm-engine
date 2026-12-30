@@ -1,4 +1,3 @@
-use super::BlockHash;
 use super::BlockKind;
 use super::BlockRef;
 use super::ConnectorMeta;
@@ -7,6 +6,7 @@ use super::Matched;
 use super::SchedulerConnector;
 use super::WorkerConnector;
 use crate::config::EngineConfig;
+use crate::engine::block_pool::BlockHash;
 use crate::engine::kv_bytes::KVBytes;
 use crate::error::Error;
 use crate::error::Result;
