@@ -80,11 +80,6 @@ impl KVCacheCoordinator {
         self.shared_prefix_checkpoint
     }
 
-    /// Whether a request may start from blocks kept in this cache.
-    fn caches_prefixes(&self) -> bool {
-        self.prefix_caching
-    }
-
     pub(crate) fn num_state_groups(&self) -> usize {
         self.recurrent.num_groups()
     }
@@ -316,7 +311,7 @@ impl KVCacheCoordinator {
     fn keep(&mut self, sequence: &mut Sequence, step: usize, start_block: usize) {
         let block_size = self.block_size();
         let full_blocks = sequence.num_computed_tokens / block_size;
-        if self.caches_prefixes() {
+        if self.prefix_caching {
             self.attention.cache_blocks(
                 &mut self.pool,
                 &sequence.blocks,
