@@ -312,11 +312,14 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::Sender;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
     struct Mock {
         fail: Option<Receiver<()>>,
+        /// The 1-based forward this model holds until its release arrives.
+        hold: Option<(usize, Sender<()>, Receiver<()>)>,
         forwards: Arc<AtomicUsize>,
     }
 
@@ -340,10 +343,15 @@ mod tests {
         }
 
         fn forward(&mut self, _: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
-            self.forwards.fetch_add(1, Ordering::Relaxed);
+            let forward = self.forwards.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some(fail) = self.fail.take() {
                 fail.recv_timeout(Duration::from_secs(5)).unwrap();
                 panic!("simulated executor failure");
+            }
+            if self.hold.as_ref().is_some_and(|(at, ..)| *at == forward) {
+                let (.., started, release) = self.hold.take().unwrap();
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
             }
             for row in logits.as_chunks_mut::<3>().0.iter_mut() {
                 row[0] = 1.0;
@@ -354,6 +362,7 @@ mod tests {
     fn mock() -> Mock {
         Mock {
             fail: None,
+            hold: None,
             forwards: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -361,6 +370,7 @@ mod tests {
     fn failing(wait: Receiver<()>) -> Mock {
         Mock {
             fail: Some(wait),
+            hold: None,
             forwards: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -420,8 +430,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_request_stops_the_core_from_scheduling_new_work() {
-        let model = mock();
+    fn a_stopped_request_drains_only_the_batches_already_submitted() {
+        let (started, wait) = channel();
+        let (release, held) = channel();
+        let model = Mock {
+            hold: Some((3, started, held)),
+            ..mock()
+        };
         let forwards = model.forwards.clone();
         let mut llm = engine(model);
         let params = SamplingParams {
@@ -436,10 +451,14 @@ mod tests {
             output.outputs[0].stop_reason,
             Some(StopReason::String("aa".into()))
         );
+        // The abort left while the third forward is held; at most the two batches already
+        // submitted (the held one and the one behind it) still run.
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
         drop(llm);
         let count = forwards.load(Ordering::SeqCst);
         assert!(
-            (2..=6).contains(&count),
+            (3..=4).contains(&count),
             "{count} forwards after a stop string"
         );
     }
