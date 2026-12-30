@@ -20,8 +20,9 @@ pub use core::{
 };
 pub use kv_bytes::{CacheStore, KVBytes};
 pub use kv_cache_coordinator::CacheSpec;
+pub use kv_cache_coordinator::StateBlocks;
 pub(crate) use kv_cache_coordinator::cache_layout;
-pub use kv_cache_manager::{KVCacheManager, StateBlocks};
+pub use kv_cache_manager::KVCacheManager;
 pub use model_runner::{Batch, BatchEntry, ModelRunner};
 pub use output_processor::{
     CompletionOutput, OutputProcessor, OutputProcessorOutput, RequestOutput, RequestOutputCollector,
