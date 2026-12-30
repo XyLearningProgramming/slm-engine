@@ -35,6 +35,13 @@ impl KVCacheManager {
         self.coordinator.keeps_boundary_state()
     }
 
+    /// Whether the state at a shared-prefix junction is kept, as vLLM's
+    /// `enable_mamba_shared_prefix_checkpoint`: true only when the setting is on and the
+    /// local prefix cache is on.
+    pub fn shared_prefix_checkpoint(&self) -> bool {
+        self.coordinator.shared_prefix_checkpoint()
+    }
+
     pub fn state_groups(&self) -> usize {
         self.coordinator.state_groups()
     }
@@ -47,8 +54,10 @@ impl KVCacheManager {
         self.coordinator.block_size()
     }
 
-    /// Probe a joint KV and recurrent prefix. References are acquired only on admission.
-    pub fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize) {
+    /// Probes a joint KV and recurrent prefix. References are acquired only on admission.
+    /// The third value is the shared-prefix junction, whole blocks of key/value cache found
+    /// beyond what the request can resume from.
+    pub fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize, usize) {
         self.coordinator.get_computed_blocks(sequence)
     }
 
@@ -88,6 +97,17 @@ impl KVCacheManager {
     ) {
         self.coordinator
             .keep_checkpoint(hash, step, states, previous);
+    }
+
+    /// Keeps the pages a step wrote under the junction's hash, as a shared-prefix checkpoint
+    /// the publishing sequence's next boundary does not retire.
+    pub fn keep_shared_checkpoint(
+        &mut self,
+        hash: BlockHash,
+        step: usize,
+        states: &mut [StateBlocks],
+    ) {
+        self.coordinator.keep_shared_checkpoint(hash, step, states);
     }
 
     /// How many key/value blocks and how many state boundaries are kept for reuse.
@@ -183,6 +203,7 @@ mod tests {
             kv_cache_dtype: CacheFormat::F16,
             num_blocks,
             enable_prefix_caching: false,
+            enable_mamba_shared_prefix_checkpoint: false,
         }
     }
 
@@ -190,6 +211,13 @@ mod tests {
         CacheConfig {
             enable_prefix_caching: true,
             ..config(num_blocks)
+        }
+    }
+
+    fn shared(num_blocks: usize) -> CacheConfig {
+        CacheConfig {
+            enable_mamba_shared_prefix_checkpoint: true,
+            ..caching(num_blocks)
         }
     }
 
@@ -450,9 +478,10 @@ mod tests {
             Rng::new(0),
         );
         second.set_block_size(4);
-        let (hits, tokens) = cache.get_computed_blocks(&second);
+        let (hits, tokens, junction) = cache.get_computed_blocks(&second);
         assert_eq!(hits, vec![0, 1]);
         assert_eq!(tokens, 8);
+        assert_eq!(junction, 0);
         assert_eq!(cache.num_free_blocks(), 3);
         cache.admit(&mut second, hits, 0).unwrap();
         assert_eq!(second.blocks, [0, 1, 2]);
@@ -470,7 +499,7 @@ mod tests {
         assert!(cache.allocate_slots(&mut fresh, 0, 4));
         assert_eq!(fresh, [2]);
         assert_eq!(cache.num_cached(), (2, 0));
-        assert_eq!(cache.get_computed_blocks(&first), (vec![0, 1], 8));
+        assert_eq!(cache.get_computed_blocks(&first), (vec![0, 1], 8, 0));
     }
 
     #[test]
@@ -526,6 +555,42 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_checkpoint_survives_its_sequences_next_boundary_and_leaves_under_pressure() {
+        assert!(
+            !KVCacheManager::new(&[kv(), state()], &caching(8), false)
+                .unwrap()
+                .0
+                .shared_prefix_checkpoint()
+        );
+        let (mut cache, _) = KVCacheManager::new(&[kv(), state()], &shared(8), false).unwrap();
+        assert!(cache.shared_prefix_checkpoint());
+        let mut states = [StateBlocks::default()];
+        cache.allocate_states(&mut states).unwrap();
+        let mut previous = None;
+        cache.keep_checkpoint(11, 0, &mut states, &mut previous);
+        cache.keep_shared_checkpoint(22, 1, &mut states);
+        // The shared keep leaves the sequence's replaceable checkpoint as it was.
+        assert_eq!(previous, Some(11));
+        cache.keep_checkpoint(33, 2, &mut states, &mut previous);
+        assert_eq!(previous, Some(33));
+        assert!(cache.find_checkpoint(11).is_none());
+        let kept = cache.find_checkpoint(22).expect("the junction is kept");
+        cache.free(&kept[0]);
+        cache.free_state(&mut states);
+
+        // New state pages press the pool; the shared checkpoint leaves like any other,
+        // least recently used first.
+        let mut more = [StateBlocks::default()];
+        cache.allocate_states(&mut more).unwrap();
+        assert_eq!(cache.num_free_blocks(), 0);
+        assert_eq!(cache.num_cached(), (0, 2));
+        let mut last = [StateBlocks::default()];
+        cache.allocate_states(&mut last).unwrap();
+        assert!(cache.find_checkpoint(22).is_none());
+        assert!(cache.find_checkpoint(33).is_none());
+    }
+
+    #[test]
     fn a_failed_admission_never_acquires_the_shorter_joint_hit() {
         let (mut cache, _) =
             KVCacheManager::new(&[kv(), small_state()], &caching(5), true).unwrap();
@@ -540,7 +605,7 @@ mod tests {
         cache.free(&table);
         let order = cache.free_order();
         for _ in 0..100 {
-            let (hits, tokens) = cache.get_computed_blocks(&seq);
+            let (hits, tokens, _) = cache.get_computed_blocks(&seq);
             assert_eq!((hits.len(), tokens), (1, 4));
             assert!(cache.admit(&mut seq, hits, 0).is_none());
             assert_eq!(cache.free_order(), order);
@@ -548,7 +613,7 @@ mod tests {
             assert_eq!((seq.num_computed_tokens, seq.num_cached_tokens), (0, 0));
         }
         cache.free_state(&mut state);
-        let (hits, _) = cache.get_computed_blocks(&seq);
+        let (hits, _, _) = cache.get_computed_blocks(&seq);
         cache.admit(&mut seq, hits, 4).unwrap();
         let previous = cache.find_checkpoint(seq.block_hashes()[0]);
         assert!(previous.is_none());

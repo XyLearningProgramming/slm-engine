@@ -32,6 +32,10 @@ pub struct Config {
     /// Keeps full key/value blocks and the state at block boundaries for later requests that
     /// start with the same tokens. Default: on.
     pub enable_prefix_caching: Option<bool>,
+    /// Also keeps the state at a shared-prefix junction, where an earlier request with the
+    /// same tokens stopped beyond what this one can resume from. Default: off; needs
+    /// `enable_prefix_caching`.
+    pub enable_mamba_shared_prefix_checkpoint: Option<bool>,
     /// The memory the process may use. Default: the cgroup limit; an error where none is set.
     pub memory_limit_bytes: Option<u64>,
     /// The share of the memory limit the engine may use. Default: 0.9.
@@ -64,6 +68,9 @@ pub struct CacheConfig {
     pub kv_cache_dtype: CacheFormat,
     pub num_blocks: usize,
     pub enable_prefix_caching: bool,
+    /// Whether the state at a shared-prefix junction is kept, which needs the local prefix
+    /// cache. As vLLM's `CacheConfig.enable_mamba_shared_prefix_checkpoint`.
+    pub enable_mamba_shared_prefix_checkpoint: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +135,13 @@ impl Config {
         }
         let kv_cache_dtype = self.kv_cache_dtype.unwrap_or(CacheFormat::F16);
         let enable_prefix_caching = self.enable_prefix_caching.unwrap_or(true);
+        let enable_mamba_shared_prefix_checkpoint =
+            self.enable_mamba_shared_prefix_checkpoint.unwrap_or(false);
+        if enable_mamba_shared_prefix_checkpoint && !enable_prefix_caching {
+            return Err(Error::Config(
+                "enable_mamba_shared_prefix_checkpoint needs enable_prefix_caching".into(),
+            ));
+        }
         let log_level = self.log_level.unwrap_or(LevelFilter::Warn);
         let long_prefill_token_threshold = self
             .long_prefill_token_threshold
@@ -235,6 +249,7 @@ impl Config {
                 kv_cache_dtype,
                 num_blocks,
                 enable_prefix_caching,
+                enable_mamba_shared_prefix_checkpoint,
             },
             scheduler: SchedulerConfig {
                 max_model_len,
@@ -448,6 +463,36 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("no memory limit is set")
+        );
+    }
+
+    #[test]
+    fn refuses_the_shared_prefix_checkpoint_without_prefix_caching() {
+        let config = Config {
+            memory_limit_bytes: Some(1 << 30),
+            enable_prefix_caching: Some(false),
+            enable_mamba_shared_prefix_checkpoint: Some(true),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve(&config).err().unwrap().to_string(),
+            "config: enable_mamba_shared_prefix_checkpoint needs enable_prefix_caching"
+        );
+        let config = Config {
+            enable_mamba_shared_prefix_checkpoint: Some(true),
+            ..one_gibibyte()
+        };
+        assert!(
+            resolve(&config)
+                .unwrap()
+                .cache
+                .enable_mamba_shared_prefix_checkpoint
+        );
+        assert!(
+            !resolve(&one_gibibyte())
+                .unwrap()
+                .cache
+                .enable_mamba_shared_prefix_checkpoint
         );
     }
 

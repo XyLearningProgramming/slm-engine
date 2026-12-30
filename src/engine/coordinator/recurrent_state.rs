@@ -209,6 +209,35 @@ impl RecurrentStateManager {
         self.checkpoint_order.push_back(hash);
     }
 
+    /// Keeps the pages a step wrote under the junction's hash, as vLLM's shared-prefix
+    /// checkpoint: the publishing sequence's next boundary does not retire it, so it leaves
+    /// only when the pool needs its blocks.
+    pub(super) fn keep_shared_checkpoint(
+        &mut self,
+        pool: &mut BlockPool,
+        hash: BlockHash,
+        step: usize,
+        states: &mut [StateBlocks],
+    ) {
+        if states.is_empty() {
+            return;
+        }
+        self.drop_checkpoint(pool, hash);
+        // No state records this id, so no later publication of this sequence retires it.
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut pages = Vec::with_capacity(states.len());
+        for state in states {
+            let page = state.written(step).expect("a sequence holds state pages");
+            for &block in page {
+                pool.touch(block as usize);
+            }
+            pages.push(page.clone());
+        }
+        self.checkpoints.insert(hash, Checkpoint { id, pages });
+        self.checkpoint_order.push_back(hash);
+    }
+
     pub(super) fn find_checkpoint(
         &mut self,
         pool: &mut BlockPool,

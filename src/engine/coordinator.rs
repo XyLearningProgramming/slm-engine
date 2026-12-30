@@ -99,6 +99,9 @@ pub(super) struct Coordinator {
     prefix_caching: bool,
     /// A connector's store takes the boundary state of finished requests.
     store: bool,
+    /// Whether the state at a shared-prefix junction is kept, which needs the local prefix
+    /// cache; the one rule the scheduler and the manager both ask.
+    shared_prefix_checkpoint: bool,
 }
 
 impl Coordinator {
@@ -138,6 +141,8 @@ impl Coordinator {
             recurrent: RecurrentStateManager::new(),
             prefix_caching: config.enable_prefix_caching,
             store,
+            shared_prefix_checkpoint: config.enable_mamba_shared_prefix_checkpoint
+                && config.enable_prefix_caching,
         };
         Ok((bytes, coordinator))
     }
@@ -150,6 +155,12 @@ impl Coordinator {
     /// Whether the state at a block boundary is kept, for this cache or for a store.
     pub(super) fn keeps_boundary_state(&self) -> bool {
         !self.groups.is_empty() && (self.prefix_caching || self.store)
+    }
+
+    /// Whether the state at a shared-prefix junction is kept, as vLLM's
+    /// `enable_mamba_shared_prefix_checkpoint`.
+    pub(super) fn shared_prefix_checkpoint(&self) -> bool {
+        self.shared_prefix_checkpoint
     }
 
     pub(super) fn state_groups(&self) -> usize {
@@ -267,6 +278,16 @@ impl Coordinator {
             .keep_checkpoint(&mut self.pool, hash, step, states, previous);
     }
 
+    pub(super) fn keep_shared_checkpoint(
+        &mut self,
+        hash: BlockHash,
+        step: usize,
+        states: &mut [StateBlocks],
+    ) {
+        self.recurrent
+            .keep_shared_checkpoint(&mut self.pool, hash, step, states);
+    }
+
     pub(super) fn num_cached(&self) -> (usize, usize) {
         (self.pool.num_cached(), self.recurrent.num_checkpoints())
     }
@@ -302,9 +323,12 @@ impl Coordinator {
     }
 
     /// A probe holds no references, so a waiting request can be retried without rollback.
-    pub(super) fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize) {
+    /// Reports the blocks and tokens a request resumes from, and the shared-prefix junction:
+    /// the whole blocks of key/value cache it found beyond what it can resume from, because
+    /// the state at that boundary does not exist yet.
+    pub(super) fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize, usize) {
         if !self.prefix_caching {
-            return (Vec::new(), 0);
+            return (Vec::new(), 0, 0);
         }
         let limit = sequence.tokens().saturating_sub(1) / self.block_size();
         let mut hits = Vec::new();
@@ -314,7 +338,9 @@ impl Coordinator {
             };
             hits.push(id as u32);
         }
+        let mut junction = 0;
         if !self.groups.is_empty() {
+            let found = hits.len() * self.block_size();
             while !hits.is_empty()
                 && !self
                     .recurrent
@@ -322,9 +348,11 @@ impl Coordinator {
             {
                 hits.pop();
             }
+            debug_assert_eq!(found % self.block_size(), 0);
+            junction = found;
         }
         let tokens = hits.len() * self.block_size();
-        (hits, tokens)
+        (hits, tokens, junction)
     }
 
     /// Reserve the prompt, its two live state pages and all borrowed blocks together.
@@ -434,7 +462,20 @@ impl Coordinator {
         }
         if self.keeps_boundary_state() && sequence.num_computed_tokens.is_multiple_of(block_size) {
             let hash = sequence.block_hashes[full_blocks - 1];
-            self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
+            if self.shared_prefix_checkpoint
+                && sequence.num_computed_tokens == sequence.shared_prefix_boundary
+            {
+                // The junction's state is shared, not the sequence's to replace: the
+                // sequence's bookkeeping of its previous checkpoint is left as it was.
+                self.recurrent.keep_shared_checkpoint(
+                    &mut self.pool,
+                    hash,
+                    step,
+                    &mut sequence.state,
+                );
+            } else {
+                self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
+            }
         }
     }
 
@@ -449,5 +490,6 @@ impl Coordinator {
         sequence.num_cached_tokens = 0;
         sequence.steps = 0;
         sequence.checkpoint = None;
+        sequence.shared_prefix_boundary = 0;
     }
 }

@@ -38,8 +38,37 @@ fn new_cache_for(num_blocks: usize, caching: bool, store: bool) -> KVCacheManage
             kv_cache_dtype: CacheFormat::F16,
             num_blocks,
             enable_prefix_caching: caching,
+            enable_mamba_shared_prefix_checkpoint: false,
         },
         store,
+    )
+    .unwrap()
+    .0
+}
+
+/// A hybrid cache with one recurrent group whose state page spans two blocks.
+fn new_hybrid_cache(num_blocks: usize, shared_prefix_checkpoint: bool) -> KVCacheManager {
+    KVCacheManager::new(
+        &[
+            slm_engine::engine::CacheSpec::FullAttention {
+                layers: 2,
+                kv_heads: 1,
+                head_dim: 2,
+            },
+            slm_engine::engine::CacheSpec::RecurrentState {
+                layers: 1,
+                bytes_per_sequence: 100,
+            },
+        ],
+        &CacheConfig {
+            bytes_per_block: 64,
+            block_size: 4,
+            kv_cache_dtype: CacheFormat::F16,
+            num_blocks,
+            enable_prefix_caching: true,
+            enable_mamba_shared_prefix_checkpoint: shared_prefix_checkpoint,
+        },
+        false,
     )
     .unwrap()
     .0
@@ -300,6 +329,47 @@ impl SchedulerConnector for Fixed {
     fn has_pending_saves(&self) -> bool {
         false
     }
+}
+
+#[test]
+fn a_prompt_chunk_stops_at_the_shared_prefix_junction() {
+    // The first chunk of eight tokens leaves the next to start at 8; a probe that found a
+    // junction at 12 then ends the next chunk exactly there instead of reading to 16.
+    let mut sequences = [sequence(0, 20)];
+    let mut scheduler = new_scheduler(8, 4);
+    let mut cache = new_hybrid_cache(16, true);
+    scheduler.add(0);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 8)]);
+    advance(&mut sequences, &output);
+    sequences[0].shared_prefix_boundary = 12;
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 4)]);
+    advance(&mut sequences, &output);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 8)]);
+
+    // With the checkpoint off the same junction does not stop the chunk.
+    let mut sequences = [sequence(0, 20)];
+    let mut scheduler = new_scheduler(8, 4);
+    let mut cache = new_hybrid_cache(16, false);
+    scheduler.add(0);
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 8)]);
+    advance(&mut sequences, &output);
+    sequences[0].shared_prefix_boundary = 12;
+    let output = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&output), [(0, 8)]);
 }
 
 #[test]

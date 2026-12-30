@@ -64,6 +64,10 @@ pub struct Sequence {
     pub(super) block_hashes: Vec<BlockHash>,
     /// The hash of the block boundary whose state page this sequence keeps for reuse.
     pub(super) checkpoint: Option<BlockHash>,
+    /// Whole tokens of a shared prefix whose blocks this sequence found but cannot resume
+    /// from, where an earlier request with the same tokens stopped; as vLLM's
+    /// `Request.shared_prefix_boundary`, zero when there is none.
+    pub shared_prefix_boundary: usize,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
     pub(super) prefill_reported: bool,
@@ -90,6 +94,7 @@ impl Sequence {
             block_size: 0,
             block_hashes: Vec::new(),
             checkpoint: None,
+            shared_prefix_boundary: 0,
             num_cached_tokens: 0,
             prefill_reported: false,
             rng,

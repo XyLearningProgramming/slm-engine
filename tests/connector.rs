@@ -127,6 +127,48 @@ fn request(id: u64, prompt: Vec<u32>) -> EngineCoreRequest {
     }
 }
 
+fn shared_config(blocks: usize, on: bool) -> Config {
+    let memory = (64 << 20) + 2 * VOCAB * 4 + 16 * 8 + blocks * BLOCK_BYTES;
+    Config {
+        memory_limit_bytes: Some(memory as u64),
+        memory_utilization: Some(1.0),
+        num_threads: Some(1),
+        max_num_batched_tokens: Some(16),
+        max_num_seqs: Some(2),
+        block_size: Some(4),
+        enable_prefix_caching: Some(true),
+        enable_mamba_shared_prefix_checkpoint: Some(on),
+        ..Config::default()
+    }
+}
+
+fn shared_core(blocks: usize, on: bool) -> EngineCore {
+    let config = shared_config(blocks, on).resolve(&MockModel).unwrap();
+    assert_eq!(config.cache.num_blocks, blocks);
+    EngineCore::new(Box::new(MockModel), config).unwrap()
+}
+
+/// Steps the core until the request finished, returning its tokens, the tokens a cache
+/// spared it and how many steps it took.
+fn to_the_end_counted(core: &mut EngineCore, id: u64) -> (Vec<u32>, usize, usize) {
+    let mut tokens = Vec::new();
+    let mut cached = None;
+    for steps in 1..=128 {
+        let mut finished = false;
+        for output in core.step().unwrap().outputs {
+            if output.request_id == id {
+                tokens.extend(&output.new_token_ids);
+                cached = cached.or(Some(output.num_cached_tokens));
+                finished |= output.finished();
+            }
+        }
+        if finished {
+            return (tokens, cached.unwrap_or(0), steps);
+        }
+    }
+    panic!("the request did not finish");
+}
+
 /// Steps the core until the request finished and returns its tokens and the tokens a cache
 /// or a store spared it.
 fn to_the_end(core: &mut EngineCore, id: u64) -> (Vec<u32>, usize) {
@@ -194,6 +236,115 @@ fn without_either_the_repeated_prompt_is_read_again() {
     core.add_request(request(1, prompt)).unwrap();
     let (_, cached) = to_the_end(&mut core, 1);
     assert_eq!(cached, 0);
+}
+
+/// A shared prefix and each request's own tail of four tokens.
+fn shared_tails(len: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let base = (1..=len as u32).collect::<Vec<u32>>();
+    let tail = |first: u32| (first..first + 4).collect::<Vec<u32>>();
+    (
+        base.iter().copied().chain(tail(17)).collect(),
+        base.iter().copied().chain(tail(21)).collect(),
+        base.iter().copied().chain(tail(25)).collect(),
+    )
+}
+
+#[test]
+fn without_the_checkpoint_the_third_request_resumes_from_nothing() {
+    let (a, b, c) = shared_tails(12);
+    let mut core = shared_core(32, false);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+    core.add_request(request(1, b)).unwrap();
+    let (_, cached, steps) = to_the_end_counted(&mut core, 1);
+    assert_eq!(cached, 0);
+    assert_eq!(steps, 2);
+    core.add_request(request(2, c)).unwrap();
+    let (_, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 0);
+}
+
+#[test]
+fn a_prompt_stops_at_the_junction_and_shares_its_state_there() {
+    let (a, b, c) = shared_tails(12);
+    let mut core = shared_core(32, true);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+
+    // The first request left the shared prefix's blocks but no state it can resume from,
+    // so the second stops at the junction and keeps the state there: one extra step.
+    core.add_request(request(1, b.clone())).unwrap();
+    let (tokens, cached, steps) = to_the_end_counted(&mut core, 1);
+    assert_eq!(cached, 0);
+    assert_eq!(steps, 3);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(1, b)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 1).0, tokens);
+
+    // The third resumes from the junction, where the second kept the shared state.
+    core.add_request(request(2, c.clone())).unwrap();
+    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 12);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(2, c)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
+}
+
+#[test]
+fn a_shared_prefix_off_the_block_grid_resumes_at_the_last_boundary_inside_it() {
+    let (a, b, c) = shared_tails(13);
+    let mut core = shared_core(32, true);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+    core.add_request(request(1, b)).unwrap();
+    to_the_end_counted(&mut core, 1);
+    core.add_request(request(2, c.clone())).unwrap();
+    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 12);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(2, c)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
+}
+
+#[test]
+fn enabling_never_reduces_the_reuse_of_a_follow_up_turn() {
+    let turn = (1..=16).collect::<Vec<u32>>();
+    for on in [false, true] {
+        let mut core = shared_core(32, on);
+        core.add_request(request(0, turn.clone())).unwrap();
+        to_the_end(&mut core, 0);
+        let again = turn.iter().copied().chain(21..=24).collect::<Vec<u32>>();
+        core.add_request(request(1, again)).unwrap();
+        let (_, cached, _) = to_the_end_counted(&mut core, 1);
+        assert_eq!(cached, 16);
+    }
+}
+
+#[test]
+fn a_pool_too_small_for_the_shared_checkpoint_still_answers_every_request() {
+    // The pool holds the second's run, but its own growth takes back the junction's
+    // least recently used blocks, so the third cannot resume from what is gone and still
+    // answers with the tokens it has alone.
+    let (a, b, c) = shared_tails(12);
+    let mut core = shared_core(16, true);
+    core.add_request(request(0, a.clone())).unwrap();
+    let expected = to_the_end_counted(&mut core, 0).0;
+    let mut alone = shared_core(16, true);
+    alone.add_request(request(0, a)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 0).0, expected);
+
+    core.add_request(request(1, b.clone())).unwrap();
+    let (tokens, _, _) = to_the_end_counted(&mut core, 1);
+    let mut alone = shared_core(16, true);
+    alone.add_request(request(1, b)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 1).0, tokens);
+
+    core.add_request(request(2, c.clone())).unwrap();
+    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 0);
+    let mut alone = shared_core(16, true);
+    alone.add_request(request(2, c)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
 }
 
 #[test]

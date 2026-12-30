@@ -108,7 +108,8 @@ impl Scheduler {
             if seq.block_size == 0 {
                 seq.set_block_size(cache.block_size());
             }
-            let (hits, local) = cache.get_computed_blocks(seq);
+            let (hits, local, junction) = cache.get_computed_blocks(seq);
+            seq.shared_prefix_boundary = junction;
             let usable = (seq.tokens() - 1) / cache.block_size();
             let hashes = &seq.block_hashes()[..usable];
             let external = match connector.get_num_new_matched_tokens(seq.request_id, hashes, local)
@@ -173,6 +174,11 @@ impl Scheduler {
         if start < prefill_end {
             if shared && threshold > 0 {
                 count = count.min(threshold);
+            }
+            // A prompt chunk that would cross its sequence's junction ends there, so the
+            // state that step writes is kept under the boundary's hash.
+            if cache.shared_prefix_checkpoint() && seq.shared_prefix_boundary > start {
+                count = count.min(seq.shared_prefix_boundary - start);
             }
             // Materialize the last reachable checkpoint, allowing multiple blocks per forward.
             if cache.keeps_boundary_state() {
