@@ -1,8 +1,8 @@
 use crate::config::CacheConfig;
-use crate::engine::model_runner::BatchEntry;
 use crate::engine::sequence::Sequence;
 use crate::error::Error;
 use crate::error::Result;
+use std::ops::Range;
 
 use super::super::block_pool::BlockHash;
 use super::super::block_pool::BlockPool;
@@ -124,7 +124,7 @@ impl KVCacheCoordinator {
     }
 
     #[cfg(test)]
-    fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
+    fn cache_table(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.attention
             .cache_blocks(&mut self.pool, table, hashes, 0, full_blocks);
     }
@@ -161,34 +161,6 @@ impl KVCacheCoordinator {
     #[cfg(test)]
     fn free_order(&self) -> Vec<u32> {
         self.pool.free_order()
-    }
-
-    pub(crate) fn complete(
-        &mut self,
-        sequences: &mut [Sequence],
-        entries: &[BatchEntry],
-        dropped: &[usize],
-    ) -> Vec<usize> {
-        let mut drained = Vec::new();
-        for entry in entries {
-            let sequence = &mut sequences[entry.index];
-            sequence.in_flight -= 1;
-            sequence.tokens_ahead -= entry.count;
-            sequence.sampling_in_flight -= entry.samples() as usize;
-            if sequence.is_finished() {
-                if sequence.in_flight == 0 {
-                    drained.push(entry.index);
-                }
-            } else if !dropped.contains(&entry.index) {
-                if let Some(first) = sequence.loading_from.take() {
-                    self.keep(sequence, 0, first);
-                }
-                let start_block = sequence.num_computed_tokens / self.block_size();
-                sequence.num_computed_tokens += entry.count;
-                self.keep(sequence, entry.step + 1, start_block);
-            }
-        }
-        drained
     }
 
     /// Returns the resumable blocks and token count. The junction is the end of a
@@ -288,26 +260,44 @@ impl KVCacheCoordinator {
         true
     }
 
-    /// The state after zero steps is the connector's loaded read page.
-    fn keep(&mut self, sequence: &mut Sequence, completed_steps: usize, start_block: usize) {
+    pub(crate) fn cache_blocks(
+        &mut self,
+        sequence: &mut Sequence,
+        computed: Range<usize>,
+        completed_steps: usize,
+    ) {
         let block_size = self.block_size();
-        let full_blocks = sequence.num_computed_tokens / block_size;
+        let imported = sequence.loading_from.take();
         if self.prefix_caching {
             self.attention.cache_blocks(
                 &mut self.pool,
                 &sequence.blocks,
                 &sequence.block_hashes,
-                start_block,
-                full_blocks,
+                imported.unwrap_or(computed.start / block_size),
+                computed.end / block_size,
             );
         }
-        if self.keeps_boundary_state() && sequence.num_computed_tokens.is_multiple_of(block_size) {
-            let hash = sequence.block_hashes[full_blocks - 1];
-            let shared = self.shared_prefix_checkpoint
-                && sequence.num_computed_tokens == sequence.shared_prefix_boundary;
-            self.recurrent
-                .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, shared);
+        if self.keeps_boundary_state() {
+            if imported.is_some() {
+                // The state after zero steps is the connector's loaded read page.
+                self.keep_checkpoint(sequence, computed.start, 0);
+            }
+            if computed.end.is_multiple_of(block_size) {
+                self.keep_checkpoint(sequence, computed.end, completed_steps);
+            }
         }
+    }
+
+    fn keep_checkpoint(
+        &mut self,
+        sequence: &mut Sequence,
+        boundary: usize,
+        completed_steps: usize,
+    ) {
+        let hash = sequence.block_hashes[boundary / self.block_size() - 1];
+        let shared = self.shared_prefix_checkpoint && boundary == sequence.shared_prefix_boundary;
+        self.recurrent
+            .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, shared);
     }
 
     pub(crate) fn free_sequence(&mut self, sequence: &mut Sequence) {
@@ -573,11 +563,11 @@ mod tests {
             assert_eq!(cache.take_zero_pages().len(), 2);
             assert_eq!(cache.num_free_blocks(), num_blocks - 4);
             // The prompt's first half ran and kept the state of its boundary; the second
-            // half then reads, as `Batch::prepare` advances the step counter.
+            // half then reads, as the scheduler advances the step counter.
             assert!(cache.prepare_step(&mut seq, 4));
             seq.num_computed_tokens = 4;
             seq.steps = 1;
-            cache.keep(&mut seq, 1, 0);
+            cache.cache_blocks(&mut seq, 0..4, 1);
             assert!(cache.prepare_step(&mut seq, 4));
             seq.num_computed_tokens = 8;
             seq.steps = 2;
@@ -606,7 +596,7 @@ mod tests {
         first.set_block_size(4);
         assert!(cache.admit(&mut first, Vec::new(), 0));
         first.num_computed_tokens = 4;
-        cache.keep(&mut first, 1, 0);
+        cache.cache_blocks(&mut first, 0..4, 1);
         // The read page returns; the kept one stays held by the cache.
         cache.free_states(&mut first.state);
         assert_eq!(cache.num_free_blocks(), 3);
@@ -639,7 +629,7 @@ mod tests {
         first.set_block_size(4);
         let mut table = BlockTable::new();
         assert!(cache.allocate_table(&mut table, 0, 12));
-        cache.cache_blocks(&table, first.block_hashes(), 3);
+        cache.cache_table(&table, first.block_hashes(), 3);
         cache.release_blocks(&table);
         assert_eq!(cache.num_free_blocks(), 3);
         assert_eq!(cache.num_cached(), (3, 0));
@@ -686,7 +676,7 @@ mod tests {
         assert_eq!(manager.num_free_blocks(), 1);
         let hash = seq.block_hashes()[0];
         seq.num_computed_tokens = 4;
-        manager.keep(&mut seq, 1, 0);
+        manager.cache_blocks(&mut seq, 0..4, 1);
         assert_eq!(seq.replaceable_checkpoint, Some(hash));
         assert_eq!(manager.num_cached(), (0, 1));
         // The sequence gives up its pages; the kept ones stay held by the cache.
@@ -715,10 +705,10 @@ mod tests {
         let mut b = with_pages(&mut cache, 2);
         a.num_computed_tokens = 4;
         b.num_computed_tokens = 4;
-        cache.keep(&mut a, 1, 0);
-        cache.keep(&mut b, 1, 0);
+        cache.cache_blocks(&mut a, 0..4, 1);
+        cache.cache_blocks(&mut b, 0..4, 1);
         a.num_computed_tokens = 8;
-        cache.keep(&mut a, 2, 1);
+        cache.cache_blocks(&mut a, 4..8, 2);
         assert_eq!(cache.num_cached(), (0, 2));
         cache.free_sequence(&mut a);
         cache.free_sequence(&mut b);
@@ -744,13 +734,13 @@ mod tests {
         let [first, junction, last] = seq.block_hashes().try_into().unwrap();
         seq.shared_prefix_boundary = 8;
         seq.num_computed_tokens = 4;
-        cache.keep(&mut seq, 1, 0);
+        cache.cache_blocks(&mut seq, 0..4, 1);
         seq.num_computed_tokens = 8;
-        cache.keep(&mut seq, 2, 1);
+        cache.cache_blocks(&mut seq, 4..8, 2);
         // The shared keep leaves the sequence's replaceable checkpoint as it was.
         assert_eq!(seq.replaceable_checkpoint, Some(first));
         seq.num_computed_tokens = 12;
-        cache.keep(&mut seq, 3, 2);
+        cache.cache_blocks(&mut seq, 8..12, 3);
         assert_eq!(seq.replaceable_checkpoint, Some(last));
         assert!(cache.find_checkpoint(first).is_none());
         let kept = cache
@@ -778,13 +768,13 @@ mod tests {
         let mut other = with_pages(&mut cache, 2);
         first.shared_prefix_boundary = 4;
         first.num_computed_tokens = 4;
-        cache.keep(&mut first, 1, 0);
+        cache.cache_blocks(&mut first, 0..4, 1);
 
         // The other request was already running when the junction was discovered.
         other.num_computed_tokens = 4;
-        cache.keep(&mut other, 1, 0);
+        cache.cache_blocks(&mut other, 0..4, 1);
         other.num_computed_tokens = 8;
-        cache.keep(&mut other, 2, 1);
+        cache.cache_blocks(&mut other, 4..8, 2);
         assert_eq!(
             cache
                 .recurrent
@@ -805,10 +795,10 @@ mod tests {
         seq.set_block_size(4);
         let mut table = Vec::new();
         assert!(cache.allocate_table(&mut table, 0, 8));
-        cache.cache_blocks(&table, seq.block_hashes(), 2);
+        cache.cache_table(&table, seq.block_hashes(), 2);
         let mut publisher = with_pages(&mut cache, 2);
         publisher.num_computed_tokens = 4;
-        cache.keep(&mut publisher, 1, 0);
+        cache.cache_blocks(&mut publisher, 0..4, 1);
         cache.release_blocks(&table);
         let order = cache.free_order();
         for _ in 0..100 {
@@ -840,7 +830,7 @@ mod tests {
         assert!(cache.admit(&mut first, Vec::new(), 0));
         assert_eq!(cache.take_zero_pages().len(), 4);
         first.num_computed_tokens = 4;
-        cache.keep(&mut first, 1, 0);
+        cache.cache_blocks(&mut first, 0..4, 1);
         cache.free_sequence(&mut first);
 
         let mut readers = [2, 3].map(|id| {

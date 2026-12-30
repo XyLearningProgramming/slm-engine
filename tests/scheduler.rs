@@ -6,6 +6,7 @@ static NOOP: std::sync::Mutex<slm_engine::engine::kv_connector::NoopConnector> =
     std::sync::Mutex::new(slm_engine::engine::kv_connector::NoopConnector);
 use slm_engine::config::CacheConfig;
 use slm_engine::config::SchedulerConfig;
+use slm_engine::engine::BatchEntry;
 use slm_engine::engine::KVCacheManager;
 use slm_engine::engine::Scheduler;
 use slm_engine::engine::Sequence;
@@ -98,11 +99,18 @@ fn scheduled(output: &slm_engine::engine::SchedulerOutput) -> Vec<(usize, usize)
     output.num_scheduled_tokens.clone()
 }
 
-/// Does what the model runner does after a step: records the tokens each sequence read.
-fn advance(sequences: &mut [Sequence], output: &slm_engine::engine::SchedulerOutput) {
-    for &(index, count) in &output.num_scheduled_tokens {
-        sequences[index].num_computed_tokens += count;
-    }
+fn advance(
+    sequences: &mut [Sequence],
+    cache: &mut KVCacheManager,
+    output: &slm_engine::engine::SchedulerOutput,
+) {
+    let entries: Vec<_> = output
+        .num_scheduled_tokens
+        .iter()
+        .map(|&(index, count)| BatchEntry::new(index, count, &sequences[index]))
+        .collect();
+    Scheduler::update_after_schedule(sequences, &entries);
+    Scheduler::update_from_output(sequences, &entries, &[], cache);
 }
 
 #[test]
@@ -118,20 +126,20 @@ fn running_sequences_come_first_within_the_budget() {
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 4)]);
     assert_eq!(sequences[1].status, SequenceStatus::Waiting);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 2), (1, 2)]);
     assert_eq!(sequences[1].status, SequenceStatus::Running);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     // The first sequence has sampled a token since, which this step reads.
     sequences[0].push(9);
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 1), (1, 1)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     assert_eq!(sequences[0].num_computed_tokens, 7);
     assert_eq!(sequences[1].num_computed_tokens, 3);
 }
@@ -147,7 +155,7 @@ fn a_long_prompt_is_capped_only_while_another_sequence_runs() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 3)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     sequences[0].push(9);
     // While the first sequence decodes, the long prompt is read eight tokens at a time.
     scheduler.add(1);
@@ -155,14 +163,14 @@ fn a_long_prompt_is_capped_only_while_another_sequence_runs() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 1), (1, 8)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     // The first sequence reads the token it sampled, and the long prompt stays capped.
     sequences[0].push(9);
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 1), (1, 8)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     assert_eq!(sequences[1].num_computed_tokens, 16);
 }
 
@@ -177,7 +185,7 @@ fn a_waiting_sequence_waits_for_the_running_limit_and_for_blocks() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 4)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     sequences[0].push(9);
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
@@ -219,7 +227,7 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 12), (1, 8)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     // The first sequence's next token needs a fourth block; the second gives up its blocks.
     sequences[0].push(9);
     let output = scheduler
@@ -229,7 +237,7 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
     assert_eq!(output.preempted, [1]);
     assert_eq!(sequences[1].status, SequenceStatus::Preempted);
     assert_eq!(sequences[1].num_computed_tokens, 0);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     assert_eq!(sequences[0].num_computed_tokens, 13);
     // The preempted sequence is computed again from its first token once the finished
     // sequence's block is released, as the engine does when a request finishes.
@@ -239,7 +247,7 @@ fn the_newest_running_sequence_is_preempted_when_blocks_run_out() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(1, 12)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     assert_eq!(sequences[1].num_computed_tokens, 12);
     assert_eq!(sequences[1].status, SequenceStatus::Running);
 }
@@ -270,7 +278,7 @@ fn preempting_a_later_row_keeps_the_first_row_once() {
     let first = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut connector)
         .unwrap();
-    advance(&mut sequences, &first);
+    advance(&mut sequences, &mut cache, &first);
     for seq in &mut sequences {
         seq.push(1);
     }
@@ -315,13 +323,13 @@ fn a_prompt_chunk_stops_at_the_shared_prefix_junction() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 8)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     sequences[0].shared_prefix_boundary = 12;
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 4)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
@@ -336,7 +344,7 @@ fn a_prompt_chunk_stops_at_the_shared_prefix_junction() {
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 8)]);
-    advance(&mut sequences, &output);
+    advance(&mut sequences, &mut cache, &output);
     sequences[0].shared_prefix_boundary = 12;
     let output = scheduler
         .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())

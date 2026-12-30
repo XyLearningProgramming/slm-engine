@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// What a request's outputs hold, as vLLM's `RequestOutputKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOutputKind {
@@ -24,6 +26,27 @@ pub struct SamplingParams {
     pub stop: Vec<String>,
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
+}
+
+/// Settings used by the scheduler and sampler. Token stops are shared across
+/// batches. Text stops and output formatting belong to the front end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingMetadata {
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub ignore_eos: bool,
+    pub stop_token_ids: Arc<[u32]>,
+}
+
+impl From<SamplingParams> for SamplingMetadata {
+    fn from(params: SamplingParams) -> Self {
+        Self {
+            temperature: params.temperature,
+            max_tokens: params.max_tokens,
+            ignore_eos: params.ignore_eos,
+            stop_token_ids: params.stop_token_ids.into(),
+        }
+    }
 }
 
 impl Default for SamplingParams {

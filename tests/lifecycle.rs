@@ -393,3 +393,54 @@ fn pending_lookup_is_retried_even_without_a_pending_save() {
     assert_eq!(receive(&outputs)[0].request_id, 1);
     shutdown(client, thread);
 }
+
+#[test]
+fn two_in_flight_steps_retire_aborted_and_dropped_rows_once() {
+    use slm_engine::Rng;
+    use slm_engine::engine::{
+        Batch, KVCacheManager, Scheduler, Sequence, SequenceStatus, kv_connector::NoopConnector,
+    };
+    use std::sync::Arc;
+
+    let mut cfg = config();
+    cfg.scheduler.max_num_batched_tokens = 12;
+    let mut scheduler = Scheduler::new(cfg.scheduler);
+    let (mut cache, _) =
+        KVCacheManager::new(&Script::default().cache_specs(), &cfg.cache, false).unwrap();
+    let mut sequences = [0, 1, 2].map(|id| {
+        scheduler.add(id);
+        let params = SamplingParams {
+            stop_token_ids: vec![3],
+            ..Default::default()
+        };
+        Sequence::new(id as u64, vec![1; 3], params, Rng::new(0))
+    });
+
+    let mut submit = |id, seqs: &mut [Sequence], cache: &mut KVCacheManager| {
+        let plan = scheduler
+            .schedule(seqs, cache, id == 0, &mut NoopConnector)
+            .unwrap();
+        let batch = Batch::prepare(cache, seqs, &plan.num_scheduled_tokens, &cfg, id).unwrap();
+        assert_eq!(batch.entries().len(), 3);
+        Scheduler::update_after_schedule(seqs, batch.entries());
+        batch
+    };
+    let first = submit(0, &mut sequences, &mut cache);
+    let second = submit(1, &mut sequences, &mut cache);
+    assert_eq!(Arc::strong_count(&sequences[2].params.stop_token_ids), 3);
+    assert_eq!(sequences[2].num_computed_tokens, 0);
+    sequences[0].status = SequenceStatus::Finished(FinishReason::Aborted);
+    let drained = Scheduler::update_from_output(&mut sequences, first.entries(), &[], &mut cache);
+    assert!(drained.is_empty());
+    assert_eq!(cache.num_cached(), (0, 0));
+
+    sequences[1].status = SequenceStatus::Finished(FinishReason::Stop);
+    sequences[2].push(2);
+    let drained = Scheduler::update_from_output(&mut sequences, second.entries(), &[1], &mut cache);
+    assert_eq!(drained, [0, 1]);
+    assert_eq!(
+        sequences.each_ref().map(|s| s.num_computed_tokens),
+        [0, 3, 4]
+    );
+    assert_eq!(cache.num_cached(), (1, 0));
+}

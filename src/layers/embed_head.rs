@@ -10,8 +10,8 @@ impl EmbedHead {
         Self { weight }
     }
 
-    pub fn embed(&self, out: &mut [f32], token: u32) {
-        kernels::dequantize(self.weight.row(token as usize), self.weight.format(), out);
+    pub fn embed(&self, out: &mut [f32], tokens: &[u32]) {
+        kernels::embedding(out, tokens, &self.weight);
     }
 
     pub fn logits(&self, out: &mut [f32], x: &[f32], tokens: usize) {

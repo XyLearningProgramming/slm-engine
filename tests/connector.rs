@@ -405,18 +405,20 @@ fn a_loaded_prefix_becomes_local_only_after_a_successful_step() {
         let scheduled = scheduler
             .schedule(&mut sequences, &mut cache, true, &mut connector)
             .unwrap();
-        let batch = Batch::prepare(
-            &cache,
-            &mut sequences,
-            &scheduled.num_scheduled_tokens,
-            &cfg,
-            0,
-        )
-        .unwrap();
+        let batch =
+            Batch::prepare(&cache, &sequences, &scheduled.num_scheduled_tokens, &cfg, 0).unwrap();
         assert_eq!(cache.get_computed_blocks(&next).1, 0);
         assert_eq!(cache.num_cached(), (0, 0));
         let skipped: &[usize] = if dropped { &[0] } else { &[] };
-        cache.complete(&mut sequences, batch.entries(), skipped);
+        Scheduler::update_after_schedule(&mut sequences, batch.entries());
+        assert!(
+            scheduler
+                .schedule(&mut sequences, &mut cache, false, &mut connector)
+                .unwrap()
+                .num_scheduled_tokens
+                .is_empty()
+        );
+        Scheduler::update_from_output(&mut sequences, batch.entries(), skipped, &mut cache);
         cache.free_sequence(&mut sequences[0]);
         assert_eq!(cache.get_computed_blocks(&next).1, expected);
         if dropped {

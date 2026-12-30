@@ -1,6 +1,7 @@
 use slm_engine::engine::Batch;
 use slm_engine::engine::KVCacheManager;
 use slm_engine::engine::ModelRunner;
+use slm_engine::engine::Scheduler;
 use slm_engine::engine::Sequence;
 use slm_engine::sampling::Rng;
 use slm_engine::sampling::SamplingParams;
@@ -84,9 +85,13 @@ pub fn execute(
     .unwrap();
     batch.add_zero_pages(runner.cache.take_zero_pages());
     let output = runner.runner.execute(&batch).unwrap();
-    runner
-        .cache
-        .complete(sequences, batch.entries(), &output.dropped);
+    Scheduler::update_after_schedule(sequences, batch.entries());
+    Scheduler::update_from_output(
+        sequences,
+        batch.entries(),
+        &output.dropped,
+        &mut runner.cache,
+    );
     output
         .samples
         .iter()

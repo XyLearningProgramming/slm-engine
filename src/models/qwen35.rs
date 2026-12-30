@@ -385,9 +385,7 @@ impl Model for Qwen35 {
             ..
         } = self;
         scratch.fit(tokens);
-        for (i, &token) in ctx.tokens.iter().enumerate() {
-            embed.embed(&mut scratch.x[i * hidden..][..hidden], token);
-        }
+        embed.embed(&mut scratch.x, ctx.tokens);
         // The first layer's norm reads the embeddings; every later norm is fused with the add
         // of the layer before it, as vLLM's fused_add_rms_norm, so the residual stream never
         // meets a plain add and the normalized values are placed in `x`.

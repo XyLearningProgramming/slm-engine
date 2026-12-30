@@ -23,9 +23,9 @@ pub use kv_cache_coordinator::CacheSpec;
 pub use kv_cache_coordinator::StateBlocks;
 pub(crate) use kv_cache_coordinator::cache_layout;
 pub use kv_cache_manager::KVCacheManager;
-pub use model_runner::{Batch, BatchEntry, ModelRunner};
+pub use model_runner::{Batch, ModelRunner};
 pub use output_processor::{
     CompletionOutput, OutputProcessor, OutputProcessorOutput, RequestOutput, RequestOutputCollector,
 };
-pub use scheduler::{Scheduler, SchedulerOutput};
+pub use scheduler::{BatchEntry, Scheduler, SchedulerOutput};
 pub use sequence::{FinishReason, Sequence, SequenceStatus, StopReason};

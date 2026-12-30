@@ -5,11 +5,11 @@ use super::kv_bytes::KVBytes;
 use super::kv_cache_coordinator::CacheSpec;
 use super::kv_cache_coordinator::KVCacheCoordinator;
 use super::kv_connector::BlockRef;
-use super::model_runner::BatchEntry;
 use super::sequence::Sequence;
 use crate::config::CacheConfig;
 use crate::error::Result;
 use std::collections::HashMap;
+use std::ops::Range;
 
 struct PendingSave {
     index: usize,
@@ -164,14 +164,14 @@ impl KVCacheManager {
         self.coordinator.free_sequence(sequence);
     }
 
-    /// Books a batch that came back. An entry in `dropped` did not run. Returns the sequences that
-    /// finished earlier and now hold no step in flight. The core owns their release.
-    pub fn complete(
+    /// Publish the confirmed token range and the state at its last boundary.
+    pub(super) fn cache_blocks(
         &mut self,
-        sequences: &mut [Sequence],
-        entries: &[BatchEntry],
-        dropped: &[usize],
-    ) -> Vec<usize> {
-        self.coordinator.complete(sequences, entries, dropped)
+        sequence: &mut Sequence,
+        computed: Range<usize>,
+        completed_steps: usize,
+    ) {
+        self.coordinator
+            .cache_blocks(sequence, computed, completed_steps);
     }
 }

@@ -8,40 +8,22 @@ use crate::kernels::ThreadPool;
 use crate::engine::context::ForwardContext;
 use crate::engine::kv_connector::ConnectorMeta;
 use crate::engine::kv_connector::WorkerConnector;
+use crate::engine::scheduler::BatchEntry;
 use crate::engine::sequence::Sequence;
 use crate::error::Error;
 use crate::error::Result;
-use crate::layers::sampler::sample;
+use crate::layers::sampler::sample_with_temperature;
 use crate::models::Model;
 use crate::models::ModelInfo;
 use crate::sampling::Rng;
-use crate::sampling::SamplingParams;
+use crate::sampling::SamplingMetadata;
 
 /// The token a step reads before the step before it has sampled it, as vLLM v1's placeholder
 /// token: the model runner fills it from that step's sample.
 pub const PLACEHOLDER: u32 = u32::MAX;
 
-/// One scheduled sequence in a batch. A position at or past `known` reads the token the step
-/// before samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchEntry {
-    pub index: usize,
-    /// The runner knows the sequence by this id across batches, since slots are reused.
-    pub request_id: u64,
-    pub count: usize,
-    pub step: usize,
-    known: usize,
-}
-
-impl BatchEntry {
-    /// Whether the step reads through the sequence's last token and so samples one.
-    pub fn samples(&self) -> bool {
-        self.count >= self.known
-    }
-}
-
 struct SampleRule {
-    params: SamplingParams,
+    params: SamplingMetadata,
     rng: Rng,
     last: bool,
 }
@@ -72,7 +54,7 @@ impl Batch {
     /// and each sequence whose tokens are then all read gets a row of logits.
     pub fn prepare(
         cache: &KVCacheManager,
-        sequences: &mut [Sequence],
+        sequences: &[Sequence],
         scheduled: &[(usize, usize)],
         config: &EngineConfig,
         id: u64,
@@ -122,17 +104,11 @@ impl Batch {
             connector_meta: ConnectorMeta::default(),
         };
         for &(index, count) in scheduled {
-            let sequence = &mut sequences[index];
+            let sequence = &sequences[index];
             let known = sequence.tokens();
             let start = sequence.num_computed_tokens + sequence.tokens_ahead;
             let step = sequence.steps;
-            let entry = BatchEntry {
-                index,
-                request_id: sequence.request_id,
-                count,
-                step,
-                known: known - start,
-            };
+            let entry = BatchEntry::new(index, count, sequence);
             batch.queries.push(batch.tokens.len() as u32);
             for position in start..start + count {
                 batch.tokens.push(if position < known {
@@ -154,10 +130,6 @@ impl Batch {
                 .table_len
                 .max((start + count).div_ceil(cache.block_size()));
             batch.entries.push(entry);
-            sequence.in_flight += 1;
-            sequence.tokens_ahead += count;
-            sequence.sampling_in_flight += entry.samples() as usize;
-            sequence.steps += 1;
         }
         batch.queries.push(batch.tokens.len() as u32);
         batch
@@ -169,7 +141,7 @@ impl Batch {
             let visible = (batch.seq_lens[b] as usize).div_ceil(cache.block_size());
             row[..visible].copy_from_slice(&sequence.blocks[..visible]);
             if entry.samples() {
-                let produced = sequence.output_len() + sequence.sampling_in_flight;
+                let produced = sequence.output_len() + sequence.sampling_in_flight + 1;
                 batch.rules.push(SampleRule {
                     params: sequence.params.clone(),
                     rng: sequence.rng,
@@ -433,7 +405,8 @@ impl ModelRunner {
             output.stored = worker.wait_for_save(&self.bytes)?;
         }
         for (row, (entry, rule, mut rng)) in rows.into_iter().enumerate() {
-            let token = sample(self.logits(row), &rule.params, &mut rng)?;
+            let token =
+                sample_with_temperature(self.logits(row), rule.params.temperature, &mut rng)?;
             let eos = !rule.params.ignore_eos && token == self.info.eos_token_id;
             let stop_token = rule.params.stop_token_ids.contains(&token).then_some(token);
             let finish_reason = if eos || stop_token.is_some() {

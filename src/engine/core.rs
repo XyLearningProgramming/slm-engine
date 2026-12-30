@@ -22,18 +22,15 @@ use super::KVCacheManager;
 use super::kv_connector::SchedulerConnector;
 use super::kv_connector::build;
 use super::model_runner::Batch;
-use super::model_runner::BatchEntry;
 use super::model_runner::ExecutorOutput;
 use super::model_runner::ModelRunner;
+use super::scheduler::BatchEntry;
+use super::scheduler::MAX_CONCURRENT_BATCHES;
 use super::scheduler::Scheduler;
 use super::sequence::FinishReason;
 use super::sequence::Sequence;
 use super::sequence::SequenceStatus;
 use super::sequence::StopReason;
-
-/// Steps that may be prepared at once: one running on the model and one waiting for it, as
-/// vLLM v1's `max_concurrent_batches` defaults to two.
-const MAX_CONCURRENT_BATCHES: usize = 2;
 
 const NO_REQUEST_FITS: &str =
     "no request can be scheduled: one needs more cache blocks than the pool holds";
@@ -481,17 +478,12 @@ impl EngineCore {
     fn submit_batch(&mut self, scheduled: &[(usize, usize)]) -> Result<()> {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
-        let mut batch = Batch::prepare(
-            &self.cache,
-            &mut self.sequences,
-            scheduled,
-            &self.config,
-            id,
-        )?;
+        let mut batch = Batch::prepare(&self.cache, &self.sequences, scheduled, &self.config, id)?;
         batch.add_zero_pages(self.cache.take_zero_pages());
         batch.set_connector_meta(self.connector.build_connector_meta());
         let entries = batch.entries().to_vec();
         self.execute.submit(batch)?;
+        Scheduler::update_after_schedule(&mut self.sequences, &entries);
         self.in_flight.push_back((id, entries));
         Ok(())
     }
@@ -574,9 +566,12 @@ impl EngineCore {
                 output.stored.len(),
             );
         }
-        let drained = self
-            .cache
-            .complete(&mut self.sequences, &entries, &output.dropped);
+        let drained = Scheduler::update_from_output(
+            &mut self.sequences,
+            &entries,
+            &output.dropped,
+            &mut self.cache,
+        );
         for request_id in self.connector.saves_done(&output.stored) {
             if let Some(index) = self.cache.release_save(request_id) {
                 self.release_if_idle(index);

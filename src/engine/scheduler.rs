@@ -8,8 +8,37 @@ use crate::error::Error;
 use crate::error::Result;
 use std::collections::VecDeque;
 
+/// One scheduled sequence in a batch. A position at or past `known` reads the token the step
+/// before samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchEntry {
+    pub index: usize,
+    /// The runner knows the sequence by this id across batches, since slots are reused.
+    pub request_id: u64,
+    pub count: usize,
+    pub step: usize,
+    pub(super) known: usize,
+}
+
+impl BatchEntry {
+    pub fn new(index: usize, count: usize, sequence: &Sequence) -> Self {
+        Self {
+            index,
+            request_id: sequence.request_id,
+            count,
+            step: sequence.steps,
+            known: sequence.tokens() - sequence.num_computed_tokens - sequence.tokens_ahead,
+        }
+    }
+
+    /// Whether the step reads through the sequence's last token and so samples one.
+    pub fn samples(&self) -> bool {
+        self.count >= self.known
+    }
+}
+
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
-const MAX_STEPS_IN_FLIGHT: usize = 2;
+pub(super) const MAX_CONCURRENT_BATCHES: usize = 2;
 
 /// What one step reads: each scheduled sequence's index and how many tokens it reads.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -75,7 +104,7 @@ impl Scheduler {
             let limit = known + seq.sampling_in_flight;
             // The next step could overwrite the imported state before its load is confirmed.
             if seq.loading_from.is_some()
-                || seq.in_flight >= MAX_STEPS_IN_FLIGHT
+                || seq.in_flight >= MAX_CONCURRENT_BATCHES
                 || start >= limit
                 || seq.output_len() + seq.sampling_in_flight >= seq.params.max_tokens as usize
                 || limit >= max_model_len && start >= known
@@ -160,6 +189,48 @@ impl Scheduler {
                 })
         );
         Ok(output)
+    }
+
+    /// Record lookahead only after the batch has been submitted successfully.
+    pub fn update_after_schedule(sequences: &mut [Sequence], entries: &[BatchEntry]) {
+        for entry in entries {
+            let seq = &mut sequences[entry.index];
+            debug_assert_eq!(seq.request_id, entry.request_id);
+            debug_assert_eq!(seq.steps, entry.step);
+            seq.in_flight += 1;
+            seq.tokens_ahead += entry.count;
+            seq.sampling_in_flight += usize::from(entry.samples());
+            seq.steps += 1;
+        }
+    }
+
+    /// Retire every submitted row, publishing only work that actually ran.
+    /// The core can release previously finished requests once their last row drains.
+    pub fn update_from_output(
+        sequences: &mut [Sequence],
+        entries: &[BatchEntry],
+        dropped: &[usize],
+        cache: &mut KVCacheManager,
+    ) -> Vec<usize> {
+        let mut drained = Vec::new();
+        for entry in entries {
+            let seq = &mut sequences[entry.index];
+            debug_assert_eq!(seq.request_id, entry.request_id);
+            debug_assert_eq!(seq.steps - seq.in_flight, entry.step);
+            seq.in_flight -= 1;
+            seq.tokens_ahead -= entry.count;
+            seq.sampling_in_flight -= usize::from(entry.samples());
+            if seq.is_finished() {
+                if seq.in_flight == 0 {
+                    drained.push(entry.index);
+                }
+            } else if !dropped.contains(&entry.index) {
+                let start = seq.num_computed_tokens;
+                seq.num_computed_tokens += entry.count;
+                cache.cache_blocks(seq, start..seq.num_computed_tokens, entry.step + 1);
+            }
+        }
+        drained
     }
 
     fn chunk_size(

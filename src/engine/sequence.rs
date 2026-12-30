@@ -3,6 +3,7 @@ use crate::engine::BlockTable;
 use crate::engine::StateBlocks;
 use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
+use crate::sampling::SamplingMetadata;
 use crate::sampling::SamplingParams;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl SequenceStatus {
 /// One request's tokens, its place in the caches, and how far the model has read.
 pub struct Sequence {
     pub request_id: u64,
-    pub params: SamplingParams,
+    pub params: SamplingMetadata,
     pub num_computed_tokens: usize,
     /// First external KV block awaiting local publication on successful completion.
     pub(super) loading_from: Option<usize>,
@@ -78,7 +79,7 @@ impl Sequence {
     pub fn new(request_id: u64, prompt: Vec<u32>, params: SamplingParams, rng: Rng) -> Self {
         Self {
             request_id,
-            params,
+            params: params.into(),
             num_computed_tokens: 0,
             loading_from: None,
             in_flight: 0,
@@ -186,7 +187,7 @@ mod tests {
     fn retiring_a_slot_drops_its_request_buffers() {
         for reason in [FinishReason::Aborted, FinishReason::Length] {
             let params = SamplingParams {
-                stop: vec!["x".repeat(1024)],
+                stop_token_ids: vec![9; 1024],
                 ..Default::default()
             };
             let mut seq = Sequence::new(7, vec![1; 64], params, Rng::new(0));
@@ -197,7 +198,7 @@ mod tests {
             assert!(seq.is_finished());
             assert_eq!(seq.prompt.capacity(), 0);
             assert_eq!(seq.output.capacity(), 0);
-            assert_eq!(seq.params.stop.capacity(), 0);
+            assert!(seq.params.stop_token_ids.is_empty());
             assert_eq!(seq.block_hashes.capacity(), 0);
         }
     }
