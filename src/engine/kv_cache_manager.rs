@@ -47,11 +47,6 @@ impl KVCacheManager {
         self.coordinator.block_size()
     }
 
-    /// The longest run of a prefix's block hashes the cache still holds, each held one more sequence.
-    pub fn find_cache_hits(&mut self, hashes: &[BlockHash]) -> Vec<u32> {
-        self.coordinator.find_cache_hits(hashes)
-    }
-
     /// Probe a joint KV and recurrent prefix. References are acquired only on admission.
     pub fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize) {
         self.coordinator.get_computed_blocks(sequence)
@@ -74,6 +69,7 @@ impl KVCacheManager {
         self.coordinator.prepare_step(sequence, count)
     }
 
+    #[cfg(test)]
     pub fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.coordinator.cache_blocks(table, hashes, full_blocks);
     }
@@ -175,6 +171,8 @@ mod tests {
     use super::*;
     use crate::engine::block_pool::hash_block_tokens;
     use crate::kernels::CacheFormat;
+    use crate::sampling::Rng;
+    use crate::sampling::SamplingParams;
 
     /// Two attention layers of one key/value head of size 2: a block of 64 bytes holds four
     /// tokens of key/value rows, and one state layer's slice of a block is 64 bytes.
@@ -193,17 +191,6 @@ mod tests {
             enable_prefix_caching: true,
             ..config(num_blocks)
         }
-    }
-
-    fn hashes(blocks: &[[u32; 4]]) -> Vec<BlockHash> {
-        let mut parent = 0;
-        blocks
-            .iter()
-            .map(|block| {
-                parent = hash_block_tokens(parent, block);
-                parent
-            })
-            .collect()
     }
 
     fn kv() -> CacheSpec {
@@ -373,6 +360,62 @@ mod tests {
     }
 
     #[test]
+    fn a_step_is_refused_before_anything_changes_when_the_pool_is_short() {
+        // The prompt takes the whole pool, so the next key/value block cannot be had; the
+        // kept boundary state it could swap out is the block the step still writes.
+        for (num_blocks, admitted) in [(4, false), (5, true)] {
+            let (mut cache, _) =
+                KVCacheManager::new(&[kv(), small_state()], &caching(num_blocks), false).unwrap();
+            let mut seq = Sequence::new(1, vec![7; 8], SamplingParams::default(), Rng::new(0));
+            seq.set_block_size(4);
+            cache.admit(&mut seq, Vec::new(), 0).unwrap();
+            assert_eq!(cache.num_free_blocks(), num_blocks - 4);
+            // The prompt's first half ran and kept the state of its boundary; the second
+            // half then reads, as `Batch::prepare` advances the step counter.
+            cache.prepare_step(&mut seq, 4).unwrap();
+            seq.num_computed_tokens = 4;
+            seq.steps = 1;
+            cache.keep_checkpoint(seq.block_hashes()[0], 0, &mut seq.state, &mut None);
+            cache.prepare_step(&mut seq, 4).unwrap();
+            seq.num_computed_tokens = 8;
+            seq.steps = 2;
+            seq.push(7);
+            let step = cache.prepare_step(&mut seq, 1);
+            assert_eq!(step.is_some(), admitted);
+            if admitted {
+                // The kept state was reclaimed rather than swapped, and its block pays for
+                // the key/value row.
+                assert_eq!(seq.blocks.len(), 3);
+                assert!(cache.find_checkpoint(seq.block_hashes()[0]).is_none());
+            } else {
+                assert_eq!(seq.blocks.len(), 2);
+                assert_eq!(seq.num_computed_tokens, 8);
+                assert_eq!(cache.num_free_blocks(), 0);
+                assert_eq!(cache.num_cached(), (0, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_checkpoint_pays_for_another_sequence_prompt() {
+        let (mut cache, _) =
+            KVCacheManager::new(&[kv(), small_state()], &caching(5), false).unwrap();
+        let mut first = Sequence::new(1, vec![7; 4], SamplingParams::default(), Rng::new(0));
+        first.set_block_size(4);
+        cache.admit(&mut first, Vec::new(), 0).unwrap();
+        cache.keep_checkpoint(first.block_hashes()[0], 0, &mut first.state, &mut None);
+        // The read page returns; the kept one stays held by the cache.
+        cache.free_state(&mut first.state);
+        assert_eq!(cache.num_free_blocks(), 3);
+        let mut second = Sequence::new(2, vec![5; 8], SamplingParams::default(), Rng::new(0));
+        second.set_block_size(4);
+        cache.admit(&mut second, Vec::new(), 0).unwrap();
+        assert!(cache.find_checkpoint(first.block_hashes()[0]).is_none());
+        assert_eq!(cache.num_cached(), (0, 0));
+        assert_eq!(cache.num_free_blocks(), 0);
+    }
+
+    #[test]
     fn a_hash_depends_on_the_whole_prefix() {
         let a = hash_block_tokens(0, &[1, 2, 3, 4]);
         assert_eq!(a, hash_block_tokens(0, &[1, 2, 3, 4]));
@@ -383,34 +426,51 @@ mod tests {
 
     #[test]
     fn finds_a_cached_prefix_and_reuses_its_blocks() {
-        let blocks = [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]];
-        let keys = hashes(&blocks);
-        let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &caching(3), false).unwrap();
+        let (mut cache, _) = KVCacheManager::new(&[kv()], &caching(3), false).unwrap();
+        let mut first = Sequence::new(
+            1,
+            vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
+            SamplingParams::default(),
+            Rng::new(0),
+        );
+        first.set_block_size(4);
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 12));
-        manager.cache_blocks(&table, &keys, 3);
-        manager.free(&table);
-        assert_eq!(manager.num_free_blocks(), 3);
-        assert_eq!(manager.num_cached(), (3, 0));
+        assert!(cache.allocate_slots(&mut table, 0, 12));
+        cache.cache_blocks(&table, first.block_hashes(), 3);
+        cache.free(&table);
+        assert_eq!(cache.num_free_blocks(), 3);
+        assert_eq!(cache.num_cached(), (3, 0));
 
-        // The first two blocks of a prefix that shares them are found and held again, and a
-        // prefix that shares nothing is not found at all.
-        let next = hashes(&[blocks[0], blocks[1], [9, 9, 9, 9]]);
-        assert_eq!(manager.find_cache_hits(&next), [0, 1]);
-        assert_eq!(manager.num_free_blocks(), 1);
-        assert_eq!(manager.find_cache_hits(&keys), [0, 1, 2]);
-        assert!(manager.find_cache_hits(&hashes(&[[7, 7, 7, 7]])).is_empty());
-        // Every hold of the three blocks goes back.
-        manager.free(&[0, 0, 1, 1, 2]);
-        assert_eq!(manager.num_free_blocks(), 3);
+        // The probe finds the two blocks a shared prefix reuses without holding them;
+        // admission takes those and one more block for the rest of the prompt.
+        let mut second = Sequence::new(
+            2,
+            vec![1, 1, 1, 1, 2, 2, 2, 2, 9, 9, 9, 9],
+            SamplingParams::default(),
+            Rng::new(0),
+        );
+        second.set_block_size(4);
+        let (hits, tokens) = cache.get_computed_blocks(&second);
+        assert_eq!(hits, vec![0, 1]);
+        assert_eq!(tokens, 8);
+        assert_eq!(cache.num_free_blocks(), 3);
+        cache.admit(&mut second, hits, 0).unwrap();
+        assert_eq!(second.blocks, [0, 1, 2]);
+        assert_eq!(
+            (second.num_computed_tokens, second.num_cached_tokens),
+            (8, 8)
+        );
+        assert_eq!(cache.num_free_blocks(), 0);
+        cache.free_sequence(&mut second);
+        assert_eq!(cache.num_free_blocks(), 3);
 
-        // A new block takes the least recently released one and forgets its hash: the prefix
-        // is then found only from its second block on, which is no longer a prefix hit.
+        // A new block takes the tail block first, because every reusable prefix depends on
+        // the earliest blocks, and forgets only that block's hash.
         let mut fresh = BlockTable::new();
-        assert!(manager.allocate_slots(&mut fresh, 0, 4));
-        assert_eq!(fresh, [0]);
-        assert_eq!(manager.num_cached(), (2, 0));
-        assert!(manager.find_cache_hits(&keys).is_empty());
+        assert!(cache.allocate_slots(&mut fresh, 0, 4));
+        assert_eq!(fresh, [2]);
+        assert_eq!(cache.num_cached(), (2, 0));
+        assert_eq!(cache.get_computed_blocks(&first), (vec![0, 1], 8));
     }
 
     #[test]
@@ -467,9 +527,6 @@ mod tests {
 
     #[test]
     fn a_failed_admission_never_acquires_the_shorter_joint_hit() {
-        use crate::sampling::Rng;
-        use crate::sampling::SamplingParams;
-
         let (mut cache, _) =
             KVCacheManager::new(&[kv(), small_state()], &caching(5), true).unwrap();
         let mut seq = Sequence::new(1, vec![1; 9], SamplingParams::default(), Rng::new(0));

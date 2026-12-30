@@ -202,10 +202,7 @@ impl Coordinator {
         self.pool.num_free()
     }
 
-    pub(super) fn find_cache_hits(&mut self, hashes: &[BlockHash]) -> Vec<u32> {
-        self.attention.find_cache_hits(&mut self.pool, hashes)
-    }
-
+    #[cfg(test)]
     pub(super) fn cache_blocks(&mut self, table: &[u32], hashes: &[BlockHash], full_blocks: usize) {
         self.attention
             .cache_blocks(&mut self.pool, table, hashes, 0, full_blocks);

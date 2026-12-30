@@ -47,19 +47,6 @@ impl FullAttentionManager {
         needed.saturating_sub(table_len) <= pool.num_free()
     }
 
-    /// The longest run of a prefix's block hashes the cache still holds, each held one more sequence.
-    pub(super) fn find_cache_hits(&self, pool: &mut BlockPool, hashes: &[BlockHash]) -> Vec<u32> {
-        let mut hits = Vec::new();
-        for &hash in hashes {
-            let Some(id) = pool.cached_block(hash) else {
-                break;
-            };
-            pool.touch(id);
-            hits.push(id as u32);
-        }
-        hits
-    }
-
     pub(super) fn cache_blocks(
         &self,
         pool: &mut BlockPool,
