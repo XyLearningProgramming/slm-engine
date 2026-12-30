@@ -30,6 +30,10 @@ struct Checkpoint {
     pages: Vec<StatePage>,
 }
 
+/// The policy of the recurrent state's cache, as vLLM v1's `MambaManager`: a sequence holds two
+/// live state pages per group, and the pages written at a block boundary are kept under the
+/// boundary's hash. vLLM names its manager for the Mamba family; here a model declares any
+/// recurrent state as `CacheSpec::RecurrentState`, which Qwen3.5's delta-net layers do.
 pub(super) struct RecurrentStateManager {
     checkpoints: HashMap<BlockHash, Checkpoint>,
     checkpoint_order: VecDeque<BlockHash>,

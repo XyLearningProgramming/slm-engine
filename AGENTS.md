@@ -35,20 +35,20 @@ slm-engine/
 │   │   └── scalar/             # reference kernels, one file per kernel; formats.rs, fixtures.rs
 │   ├── engine.rs               # module declarations and re-exports
 │   └── engine/
-│   │   ├── async_llm.rs        # AsyncLLM: the front end
-│   │   ├── core.rs             # EngineCore: the scheduler side, in process or on its own thread
-│   │   ├── scheduler.rs        # step budget, arrival order, prompt chunks, preemption
-│   │   ├── sequence.rs         # Sequence, SequenceStatus
-│   │   ├── context.rs          # ForwardContext
-│   │   ├── kv_cache_manager.rs # KVCacheManager: what the scheduler calls
-│   │   ├── coordinator.rs      # the cache policy over the pool; CacheSpec
-│   │   ├── coordinator/        # full_attention, recurrent_state: one manager per cache kind
-│   │   ├── block_pool.rs       # the block pool: reference counts, the free queue, cached block hashes
-│   │   ├── kv_bytes.rs         # the cache bytes, owned by the model runner
-│   │   ├── kv_connector.rs     # SchedulerConnector, WorkerConnector, the registry, the no-op connector
-│   │   ├── kv_connector/       # memory_store: a store in this process
-│   │   ├── model_runner.rs     # ModelRunner on the executor thread: Batch, execute and sample
-│   │   └── output_processor.rs # step outputs to request outputs; the per-request collector
+│   │   ├── async_llm.rs            # AsyncLLM: the front end
+│   │   ├── core.rs                 # EngineCore: the scheduler side, in process or on its own thread
+│   │   ├── scheduler.rs            # step budget, arrival order, prompt chunks, preemption
+│   │   ├── sequence.rs             # Sequence, SequenceStatus
+│   │   ├── context.rs              # ForwardContext
+│   │   ├── kv_cache_manager.rs     # KVCacheManager: what the scheduler calls
+│   │   ├── kv_cache_coordinator.rs # the cache policy over the pool; CacheSpec
+│   │   ├── kv_cache_coordinator/   # full_attention, recurrent_state: one manager per cache kind
+│   │   ├── block_pool.rs           # the block pool: reference counts, the free queue, cached block hashes
+│   │   ├── kv_bytes.rs             # the cache bytes, owned by the model runner
+│   │   ├── kv_connector.rs         # SchedulerConnector, WorkerConnector, the registry, the no-op connector
+│   │   ├── kv_connector/           # memory_store: a store in this process
+│   │   ├── model_runner.rs         # ModelRunner on the executor thread: Batch, execute and sample
+│   │   └── output_processor.rs     # step outputs to request outputs; the per-request collector
 ├── slm-cli/
 │   └── src/main.rs             # test CLI: slm generate <model> --prompt <text> --max-tokens <n>
 └── tests/
@@ -97,11 +97,11 @@ Conventions:
 ### Cache
 - Paged key/value cache: one block table per sequence; one block id for a block in every attention layer; `block_size` tokens of rows per block. Every pool block has the same bytes (196,608 for Qwen3.5-0.8B) and every cache group reads its own pages from the same bytes; a state page (1,122,304 bytes) spans six blocks that need not be adjacent. vLLM v1 instead grows the key/value page until it matches a state page (1,680 tokens for this model).
 - `BlockPool`: the blocks' reference counts, the free queue in release order (least recently used first, as vLLM v1's `FreeKVCacheBlockQueue`) and the key/value blocks kept under their hashes. `KVBytes`: the bytes, owned by the model runner alone; nothing else reads or writes the cache.
-- One manager per kind of cache group under a `Coordinator`, as vLLM v1's `SingleTypeKVCacheManager`s: `FullAttentionManager` grows key/value tables and keeps full blocks reusable by hash; `RecurrentStateManager` hands out two state pages per sequence and keeps the pages written at a block boundary under the boundary's hash.
+- One manager per kind of cache group under a `KVCacheCoordinator`, as vLLM v1's `SingleTypeKVCacheManager`s: `FullAttentionManager` grows key/value tables and keeps full blocks reusable by hash; `RecurrentStateManager` hands out two state pages per sequence and keeps the pages written at a block boundary under the boundary's hash.
 - State pages: each step reads one and writes the other, chosen by the sequence's step number, so the state before a step is never overwritten and a step prepared ahead knows its pages; a page is zeroed when handed out, and a kept page is swapped for a fresh one before a later step would write it.
 - `KVCacheManager` is what the scheduler calls (`get_computed_blocks`, `admit`, `prepare_step`, `free_sequence`); neither it nor the scheduler sees bytes, layers, hashes or pages.
 - Prefix cache, as in vLLM v1: each full block is hashed together with the hash of the blocks before it (`hash_block_tokens`), so a chain of hashes names a prefix; after a step, full key/value blocks stay reusable under their hashes, and a new block takes the least recently released one. A prefix lookup is a probe that holds nothing (`get_computed_blocks`); admission commits it with one reservation covering the borrowed blocks, the rest of the prompt and the state pages, and each further step reserves its pages before the runner sees them (`prepare_step`).
-- `Config::enable_prefix_caching` switches the whole local prefix cache, key/value blocks and boundary state together. A configured connector adds boundary state for its store, and prompt steps then end at block boundaries too: the prefix probe asks `caches_prefixes()` and the scheduler asks `keeps_boundary_state()` before ending a prompt step at a block boundary.
+- `Config::enable_prefix_caching` switches the whole local prefix cache, key/value blocks and boundary state together. A configured connector adds boundary state for its store, and prompt steps then end at block boundaries too: the prefix probe runs only while the local prefix cache is on, and the scheduler asks `keeps_boundary_state()` before ending a prompt step at a block boundary.
 - Key/value blocks alone are not reusable, because the delta layers need the state at the boundary. A waiting sequence resumes only at a block boundary where both the key/value blocks of its prefix and that boundary's state pages are held, starting with that many tokens read. A prompt chunk ends at a block boundary when boundary state is kept, so the state at its end exists; a step ending at a boundary keeps its state pages under the same hash, one boundary per sequence, the previous dropped when the next is kept. A request's last token is never restored: it is read again for its logits.
 - Shared-prefix checkpoint, as vLLM's `enable_mamba_shared_prefix_checkpoint`: the prefix probe (`get_computed_blocks`) also reports the shared-prefix junction, the key/value blocks a request found beyond what it can resume from, because the state at that boundary does not exist yet; an earlier request with the same tokens stopped there. A prompt chunk that would cross its sequence's junction (`Sequence.shared_prefix_boundary`) ends there, and the state that step writes is kept under the boundary's hash as a shared-prefix checkpoint, which the sequence's next boundary does not retire and only the pool's need removes, least recently used first. The scheduler stops at a junction and the manager keeps one under one rule (`shared_prefix_checkpoint()`), so a stop is never made where nothing will be kept. In a pool too small to hold the checkpoint and the cached blocks, a later request resumes from nothing, as without the setting, and answers the same.
 

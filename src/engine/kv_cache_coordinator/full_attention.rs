@@ -36,17 +36,6 @@ impl FullAttentionManager {
         true
     }
 
-    pub(super) fn has_slots_for(
-        &self,
-        pool: &BlockPool,
-        table_len: usize,
-        num_computed_tokens: usize,
-        num_new_tokens: usize,
-    ) -> bool {
-        let needed = (num_computed_tokens + num_new_tokens).div_ceil(self.block_size);
-        needed.saturating_sub(table_len) <= pool.num_free()
-    }
-
     pub(super) fn cache_blocks(
         &self,
         pool: &mut BlockPool,

@@ -3,31 +3,26 @@ use crate::config::CacheConfig;
 use super::block_pool::BlockHash;
 use super::block_pool::BlockTable;
 use super::block_pool::StatePage;
-use super::coordinator::CacheSpec;
-use super::coordinator::Coordinator;
 use super::kv_bytes::KVBytes;
+use super::kv_cache_coordinator::CacheSpec;
+use super::kv_cache_coordinator::KVCacheCoordinator;
 use super::model_runner::BatchEntry;
 use super::sequence::Sequence;
 use crate::error::Result;
 
-pub use super::coordinator::recurrent_state::StateBlocks;
+pub use super::kv_cache_coordinator::recurrent_state::StateBlocks;
 
 /// The cache as the scheduler sees it, as vLLM v1's `KVCacheManager`: the scheduler never
 /// sees bytes, hashes or state pages beyond what it hands over.
 pub struct KVCacheManager {
-    coordinator: Coordinator,
+    coordinator: KVCacheCoordinator,
 }
 
 impl KVCacheManager {
     /// `store` says that a connector's store takes the boundary state of finished requests.
     pub fn new(specs: &[CacheSpec], config: &CacheConfig, store: bool) -> Result<(Self, KVBytes)> {
-        let (bytes, coordinator) = Coordinator::new(specs, config, store)?;
+        let (bytes, coordinator) = KVCacheCoordinator::new(specs, config, store)?;
         Ok((Self { coordinator }, bytes))
-    }
-
-    /// Whether a request may start from blocks kept in this cache.
-    pub fn caches_prefixes(&self) -> bool {
-        self.coordinator.caches_prefixes()
     }
 
     /// Whether the state at a block boundary is kept, for this cache or for a store.
@@ -120,18 +115,8 @@ impl KVCacheManager {
             .allocate_slots(table, num_computed_tokens, num_new_tokens)
     }
 
-    pub fn has_slots_for(
-        &self,
-        table_len: usize,
-        num_computed_tokens: usize,
-        num_new_tokens: usize,
-    ) -> bool {
-        self.coordinator
-            .has_slots_for(table_len, num_computed_tokens, num_new_tokens)
-    }
-
-    pub fn free(&mut self, table: &[u32]) {
-        self.coordinator.free(table);
+    pub fn free(&mut self, blocks: &[u32]) {
+        self.coordinator.free(blocks);
     }
 
     /// How many blocks are free, including cached ones that can be reused.

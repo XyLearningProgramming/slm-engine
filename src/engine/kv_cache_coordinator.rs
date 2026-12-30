@@ -89,7 +89,7 @@ pub(crate) fn cache_layout(
 
 /// The cache policy over the block pool, as vLLM v1's `KVCacheCoordinator`; the bytes stay
 /// with the model runner.
-pub(super) struct Coordinator {
+pub(super) struct KVCacheCoordinator {
     pool: BlockPool,
     layout: KvLayout,
     groups: Vec<StateGroup>,
@@ -104,7 +104,7 @@ pub(super) struct Coordinator {
     shared_prefix_checkpoint: bool,
 }
 
-impl Coordinator {
+impl KVCacheCoordinator {
     pub(super) fn new(
         specs: &[CacheSpec],
         config: &CacheConfig,
@@ -193,18 +193,8 @@ impl Coordinator {
             .allocate_slots(&mut self.pool, table, num_computed_tokens, num_new_tokens)
     }
 
-    pub(super) fn has_slots_for(
-        &self,
-        table_len: usize,
-        num_computed_tokens: usize,
-        num_new_tokens: usize,
-    ) -> bool {
-        self.attention
-            .has_slots_for(&self.pool, table_len, num_computed_tokens, num_new_tokens)
-    }
-
-    pub(super) fn free(&mut self, table: &[u32]) {
-        for &id in table {
+    pub(super) fn free(&mut self, blocks: &[u32]) {
+        for &id in blocks {
             self.pool.release(id as usize);
         }
     }
