@@ -54,16 +54,15 @@ impl KVCacheCoordinator {
                 "pool block does not match the attention layout".into(),
             ));
         }
-        let bytes = KVBytes::new(
-            layout,
-            config.bytes_per_block,
-            groups.clone(),
-            config.num_blocks,
+        let recurrent = RecurrentStateManager::new(
+            groups.len(),
+            groups.first().map_or(0, |group| group.blocks_per_page),
         );
+        let bytes = KVBytes::new(layout, config.bytes_per_block, groups, config.num_blocks);
         let coordinator = Self {
             pool: BlockPool::new(config.num_blocks),
             attention: FullAttentionManager::new(config.block_size),
-            recurrent: RecurrentStateManager::new(groups),
+            recurrent,
             prefix_caching: config.enable_prefix_caching,
             store,
             shared_prefix_checkpoint: config.enable_mamba_shared_prefix_checkpoint

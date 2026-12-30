@@ -1,7 +1,6 @@
 use super::super::block_pool::BlockHash;
 use super::super::block_pool::BlockPool;
 use super::super::block_pool::StatePage;
-use super::super::kv_bytes::StateGroup;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
@@ -35,16 +34,19 @@ struct Checkpoint {
 /// boundary's hash. vLLM names its manager for the Mamba family; here a model declares any
 /// recurrent state as `CacheSpec::RecurrentState`, which Qwen3.5's delta-net layers do.
 pub(super) struct RecurrentStateManager {
-    groups: Vec<StateGroup>,
+    num_groups: usize,
+    /// Every group's page spans the same number of blocks; `cache_layout` refuses the others.
+    blocks_per_page: usize,
     checkpoints: HashMap<BlockHash, Checkpoint>,
     checkpoint_order: VecDeque<BlockHash>,
     next_id: u64,
 }
 
 impl RecurrentStateManager {
-    pub(super) fn new(groups: Vec<StateGroup>) -> Self {
+    pub(super) fn new(num_groups: usize, blocks_per_page: usize) -> Self {
         Self {
-            groups,
+            num_groups,
+            blocks_per_page,
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
             next_id: 0,
@@ -52,16 +54,15 @@ impl RecurrentStateManager {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.num_groups == 0
     }
 
     pub(super) fn num_groups(&self) -> usize {
-        self.groups.len()
+        self.num_groups
     }
 
-    /// Every group's page spans the same number of blocks; `cache_layout` refuses the others.
     pub(super) fn blocks_per_page(&self) -> usize {
-        self.groups.first().map_or(0, |group| group.blocks_per_page)
+        self.blocks_per_page
     }
 
     pub(super) fn contains(&self, hash: BlockHash) -> bool {
@@ -107,8 +108,8 @@ impl RecurrentStateManager {
         false
     }
 
-    fn take_page(pool: &mut BlockPool, group: &StateGroup) -> StatePage {
-        (0..group.blocks_per_page)
+    fn take_page(pool: &mut BlockPool, blocks_per_page: usize) -> StatePage {
+        (0..blocks_per_page)
             .map(|_| pool.take().expect("reserved state page") as u32)
             .collect()
     }
@@ -123,16 +124,12 @@ impl RecurrentStateManager {
         step: usize,
         borrowed_read: bool,
     ) -> usize {
-        self.groups
-            .iter()
-            .enumerate()
-            .map(
-                |(i, group)| match states.get(i).and_then(|s| s.written(step)) {
-                    None => group.blocks_per_page * if borrowed_read { 1 } else { 2 },
-                    Some(page) if page.iter().any(|&id| pool.ref_count(id) > 1) => page.len(),
-                    Some(_) => 0,
-                },
-            )
+        (0..self.num_groups)
+            .map(|i| match states.get(i).and_then(|s| s.written(step)) {
+                None => self.blocks_per_page * if borrowed_read { 1 } else { 2 },
+                Some(page) if page.iter().any(|&id| pool.ref_count(id) > 1) => page.len(),
+                Some(_) => 0,
+            })
             .sum()
     }
 
@@ -148,26 +145,26 @@ impl RecurrentStateManager {
     ) -> Vec<StatePage> {
         let mut fresh = Vec::new();
         let mut reads = read.into_iter().flatten();
-        for (state, group) in states.iter_mut().zip(&self.groups) {
+        for state in states.iter_mut() {
             if state.live.is_some() {
                 continue;
             }
             let read = reads.next().unwrap_or_else(|| {
-                let page = Self::take_page(pool, group);
+                let page = Self::take_page(pool, self.blocks_per_page);
                 fresh.push(page.clone());
                 page
             });
-            let write = Self::take_page(pool, group);
+            let write = Self::take_page(pool, self.blocks_per_page);
             fresh.push(write.clone());
             state.live = Some([read, write]);
         }
-        for (state, group) in states.iter_mut().zip(&self.groups) {
+        for state in states.iter_mut() {
             let Some(live) = &mut state.live else {
                 continue;
             };
             let write = &mut live[1 - step % 2];
             if write.iter().any(|&id| pool.ref_count(id) > 1) {
-                let page = Self::take_page(pool, group);
+                let page = Self::take_page(pool, self.blocks_per_page);
                 Self::free_page(pool, write);
                 *write = page.clone();
                 fresh.push(page);

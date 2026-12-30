@@ -8,7 +8,6 @@ use std::mem::size_of;
 
 /// One recurrent state group. A pool block has two halves, key pages and value pages, and a group
 /// reads its state as equally sized pieces, some in each half; a layer's state runs through its pieces.
-#[derive(Clone)]
 pub(crate) struct StateGroup {
     /// 32-bit floats of one sequence's state in one layer.
     floats: usize,
