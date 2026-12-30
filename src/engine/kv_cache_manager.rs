@@ -87,7 +87,7 @@ impl KVCacheManager {
 
     /// Releases blocks by id: a key/value table, or the kept pages a request borrowed.
     pub fn free(&mut self, blocks: &[u32]) {
-        self.coordinator.free(blocks);
+        self.coordinator.release_blocks(blocks);
     }
 
     /// Releases everything a sequence holds, so it starts over when it is scheduled again.

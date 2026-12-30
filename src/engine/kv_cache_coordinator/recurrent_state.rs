@@ -69,9 +69,11 @@ impl RecurrentStateManager {
         self.checkpoints.contains_key(&hash)
     }
 
-    /// Check the whole reservation before evicting anything. An evicted hold on the
-    /// current write slot may avoid a copy even when it does not free the block.
-    pub(super) fn reserve(
+    /// Makes room for `needed` blocks in the whole pool, evicting checkpoints least recently
+    /// used first; `false` when even every checkpoint is not enough. The check runs before
+    /// anything is evicted. An evicted hold on the current write slot may avoid a copy even
+    /// when it does not free the block.
+    pub(super) fn ensure_capacity(
         &mut self,
         pool: &mut BlockPool,
         needed: usize,
@@ -173,7 +175,7 @@ impl RecurrentStateManager {
         fresh
     }
 
-    pub(super) fn free(pool: &mut BlockPool, states: &mut [StateBlocks]) {
+    pub(super) fn free_states(pool: &mut BlockPool, states: &mut [StateBlocks]) {
         for state in states {
             state.checkpoint_id = None;
             if let Some(live) = state.live.take() {

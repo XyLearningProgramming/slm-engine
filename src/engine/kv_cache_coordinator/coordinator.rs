@@ -101,7 +101,10 @@ impl KVCacheCoordinator {
         let needed = self
             .attention
             .blocks_needed(table.len(), num_computed_tokens, num_new_tokens);
-        if !self.recurrent.reserve(&mut self.pool, needed, None, &[], 0) {
+        if !self
+            .recurrent
+            .ensure_capacity(&mut self.pool, needed, None, &[], 0)
+        {
             return false;
         }
         self.attention
@@ -109,7 +112,8 @@ impl KVCacheCoordinator {
         true
     }
 
-    pub(crate) fn free(&mut self, blocks: &[u32]) {
+    /// Drops one hold on each block; a block a checkpoint also holds stays in the pool.
+    pub(crate) fn release_blocks(&mut self, blocks: &[u32]) {
         for &id in blocks {
             self.pool.release(id as usize);
         }
@@ -131,15 +135,15 @@ impl KVCacheCoordinator {
         let needed = self.recurrent.blocks_needed(&self.pool, states, 0, false);
         if !self
             .recurrent
-            .reserve(&mut self.pool, needed, None, states, 0)
+            .ensure_capacity(&mut self.pool, needed, None, states, 0)
         {
             return None;
         }
         Some(self.recurrent.allocate(&mut self.pool, states, 0, None))
     }
 
-    fn free_state(&mut self, states: &mut [StateBlocks]) {
-        RecurrentStateManager::free(&mut self.pool, states);
+    fn free_states(&mut self, states: &mut [StateBlocks]) {
+        RecurrentStateManager::free_states(&mut self.pool, states);
     }
 
     pub(crate) fn find_checkpoint(&mut self, hash: BlockHash) -> Option<Vec<StatePage>> {
@@ -251,7 +255,7 @@ impl KVCacheCoordinator {
                 .blocks_needed(&self.pool, &[], 0, checkpoint.is_some());
         if !self
             .recurrent
-            .reserve(&mut self.pool, needed, checkpoint, &[], 0)
+            .ensure_capacity(&mut self.pool, needed, checkpoint, &[], 0)
         {
             return None;
         }
@@ -292,7 +296,7 @@ impl KVCacheCoordinator {
                 .blocks_needed(&self.pool, &sequence.state, step, false);
         if !self
             .recurrent
-            .reserve(&mut self.pool, needed, None, &sequence.state, step)
+            .ensure_capacity(&mut self.pool, needed, None, &sequence.state, step)
         {
             return None;
         }
@@ -339,7 +343,7 @@ impl KVCacheCoordinator {
         for id in sequence.blocks.drain(..).rev() {
             self.pool.release(id as usize);
         }
-        self.free_state(&mut sequence.state);
+        self.free_states(&mut sequence.state);
         sequence.num_computed_tokens = 0;
         sequence.num_cached_tokens = 0;
         sequence.steps = 0;
@@ -441,8 +445,8 @@ mod tests {
         let mut table = BlockTable::new();
         assert!(manager.allocate_table(&mut table, 0, 12));
         assert_eq!(table, [0, 1, 2]);
-        manager.free(&[1]);
-        manager.free(&[0]);
+        manager.release_blocks(&[1]);
+        manager.release_blocks(&[0]);
         assert_eq!(manager.free_order(), vec![1, 0]);
         let mut again = BlockTable::new();
         assert!(manager.allocate_table(&mut again, 0, 4));
@@ -451,8 +455,8 @@ mod tests {
         assert!(manager.allocate_table(&mut next, 0, 4));
         assert_eq!(next, [0]);
         assert_eq!(manager.num_free_blocks(), 0);
-        manager.free(&[2]);
-        manager.free(&next);
+        manager.release_blocks(&[2]);
+        manager.release_blocks(&next);
         assert_eq!(manager.free_order(), vec![2, 0]);
     }
 
@@ -488,7 +492,7 @@ mod tests {
         }
         let (next_read, next_write) = states[0].pair(1).unwrap();
         assert_eq!((next_read, next_write), (write, read));
-        manager.free_state(&mut states);
+        manager.free_states(&mut states);
         assert_eq!(states[0].pair(0), None);
         // A page handed out again is fresh, and the runner zeroes it.
         let fresh = manager.allocate_pages(&mut states).unwrap();
@@ -596,7 +600,7 @@ mod tests {
         cache.admit(&mut first, Vec::new(), 0).unwrap();
         cache.keep_checkpoint(first.block_hashes()[0], 0, &mut first.state, &mut None);
         // The read page returns; the kept one stays held by the cache.
-        cache.free_state(&mut first.state);
+        cache.free_states(&mut first.state);
         assert_eq!(cache.num_free_blocks(), 3);
         let mut second = Sequence::new(2, vec![5; 8], SamplingParams::default(), Rng::new(0));
         second.set_block_size(4);
@@ -628,7 +632,7 @@ mod tests {
         let mut table = BlockTable::new();
         assert!(cache.allocate_table(&mut table, 0, 12));
         cache.cache_blocks(&table, first.block_hashes(), 3);
-        cache.free(&table);
+        cache.release_blocks(&table);
         assert_eq!(cache.num_free_blocks(), 3);
         assert_eq!(cache.num_cached(), (3, 0));
 
@@ -677,12 +681,12 @@ mod tests {
         assert_eq!(previous, Some(11));
         assert_eq!(manager.num_cached(), (0, 1));
         // The sequence gives up its pages; the kept ones stay held by the cache.
-        manager.free_state(&mut states);
+        manager.free_states(&mut states);
         assert_eq!(manager.num_free_blocks(), 3);
         let kept = manager.find_checkpoint(11).expect("the boundary is kept");
         assert_eq!(kept.len(), 1);
         // Finding it holds it for one more sequence; that hold goes back here.
-        manager.free(&kept[0]);
+        manager.release_blocks(&kept[0]);
         assert!(manager.find_checkpoint(12).is_none());
 
         // Three blocks are free; two more state pages need four, so the boundary is evicted.
@@ -691,7 +695,7 @@ mod tests {
         assert_eq!(manager.num_free_blocks(), 1);
         assert!(manager.find_checkpoint(11).is_none());
         assert_eq!(manager.num_cached(), (0, 0));
-        manager.free_state(&mut more);
+        manager.free_states(&mut more);
         assert_eq!(manager.num_free_blocks(), 5);
     }
 
@@ -707,12 +711,12 @@ mod tests {
         cache.keep_checkpoint(11, 0, &mut b, &mut new);
         cache.keep_checkpoint(22, 1, &mut a, &mut old);
         assert_eq!(cache.num_cached(), (0, 2));
-        cache.free_state(&mut a);
-        cache.free_state(&mut b);
+        cache.free_states(&mut a);
+        cache.free_states(&mut b);
         assert_eq!(cache.num_free_blocks(), 4);
         let mut table = Vec::new();
         assert!(cache.allocate_table(&mut table, 0, 32));
-        cache.free(&table);
+        cache.release_blocks(&table);
         assert_eq!(cache.num_free_blocks(), 8);
         assert_eq!(cache.num_cached(), (0, 0));
     }
@@ -738,8 +742,8 @@ mod tests {
         assert_eq!(previous, Some(33));
         assert!(cache.find_checkpoint(11).is_none());
         let kept = cache.find_checkpoint(22).expect("the junction is kept");
-        cache.free(&kept[0]);
-        cache.free_state(&mut states);
+        cache.release_blocks(&kept[0]);
+        cache.free_states(&mut states);
 
         // New state pages press the pool; the shared checkpoint leaves like any other,
         // least recently used first.
@@ -765,7 +769,7 @@ mod tests {
         let mut state = [StateBlocks::default()];
         cache.allocate_pages(&mut state).unwrap();
         cache.keep_checkpoint(seq.block_hashes()[0], 0, &mut state, &mut None);
-        cache.free(&table);
+        cache.release_blocks(&table);
         let order = cache.free_order();
         for _ in 0..100 {
             let (hits, tokens, _) = cache.get_computed_blocks(&seq);
@@ -775,7 +779,7 @@ mod tests {
             assert!(seq.blocks.is_empty() && seq.state.is_empty());
             assert_eq!((seq.num_computed_tokens, seq.num_cached_tokens), (0, 0));
         }
-        cache.free_state(&mut state);
+        cache.free_states(&mut state);
         let (hits, _, _) = cache.get_computed_blocks(&seq);
         cache.admit(&mut seq, hits, 4).unwrap();
         let previous = cache.find_checkpoint(seq.block_hashes()[0]);
