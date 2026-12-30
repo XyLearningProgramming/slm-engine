@@ -68,7 +68,7 @@ slm-engine/
 Conventions:
 - Rust 2024 edition, `rustfmt` defaults, `clippy -D warnings`. A module is `name.rs` with a `name/` directory beside it (no `mod.rs`); module root files such as `kernels.rs` and `lib.rs` hold only declarations and re-exports.
 - `new` takes configuration arguments; `from_gguf` builds a value from a parsed `Gguf`; `Gguf::open` is the only function that opens a file.
-- `AsyncLLM` is the single public entry type, named and shaped as vLLM v1's front end; `EngineCore` is public beside it for a caller that runs the core loop itself. A mechanism shared with vLLM v1 keeps vLLM v1's names.
+- `AsyncLLM` is the single public entry type, named and shaped as vLLM v1's front end; `EngineCore` is public beside it for a caller that runs the core loop itself. A mechanism shared with vLLM v1 keeps vLLM v1's names. A kernel takes its operation's name (`attention`, `kv_store`, `delta_net`) and names the vLLM op it mirrors in its doc comment; the implementation (scalar, AVX2) shows in the module, not in the name.
 - A module holds only its own area, and a generic module knows no specific model: `hub.rs` only downloads and caches, and the Qwen3.5 model and its default file live in `models/qwen35.rs`.
 - `#![deny(unsafe_code)]` stays at the crate root; only `weights` and `kernels` allow unsafe code, locally.
 - No component reads an environment variable to decide what it does; a setting enters through `Config`. The Hugging Face cache folder and endpoint in `hub.rs` are the one exception, as they follow Hugging Face's own variables.

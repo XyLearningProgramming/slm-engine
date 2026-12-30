@@ -93,8 +93,8 @@ impl GatedAttention {
 
         let layout = caches.layout();
         let (k, v) = caches.kv(layer);
-        kernels::do_kv_cache_update(k, v, &layout, ctx.slot_mapping, &s.k, &s.v);
-        kernels::cpu_attention_with_kv_cache(
+        kernels::kv_store(k, v, &layout, ctx.slot_mapping, &s.k, &s.v);
+        kernels::attention(
             &mut s.gated,
             &s.qg,
             &KvView { k, v, layout },

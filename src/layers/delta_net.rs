@@ -84,12 +84,12 @@ impl GatedDeltaNet {
         self.gate.forward(&mut s.z, x, ctx.tokens.len());
         self.alpha.forward(&mut s.alpha, x, ctx.tokens.len());
         self.beta.forward(&mut s.beta, x, ctx.tokens.len());
-        kernels::cpu_gdn_attention_core(
+        kernels::delta_net(
             &s.qkv,
             &s.beta,
             &s.alpha,
             &mut s.o,
-            kernels::GdnAttention {
+            kernels::DeltaNetLayer {
                 dt_bias: &self.dt_bias,
                 a: &self.a,
                 conv_weight: &self.conv_weight,

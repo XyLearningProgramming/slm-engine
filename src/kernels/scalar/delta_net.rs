@@ -83,7 +83,9 @@ impl<'a> DeltaNetState<'a> {
     }
 }
 
-pub(crate) struct GdnAttention<'a> {
+/// One delta-net layer's weights, shape and working buffers, as the kernel reads them; vLLM's
+/// op takes a layer name instead and looks the layer up in the forward context.
+pub(crate) struct DeltaNetLayer<'a> {
     pub dt_bias: &'a [f32],
     pub a: &'a [f32],
     pub conv_weight: &'a [f32],
@@ -96,14 +98,20 @@ pub(crate) struct GdnAttention<'a> {
     pub state: (usize, usize),
 }
 
-/// vLLM's CPU GDN operation with explicit layer data and paged FP32 state.
-/// A shared prefix can be read by several sequences. Borrow one pair at a time.
-pub(crate) fn cpu_gdn_attention_core(
+/// The recurrent step of a gated delta net over the whole step, one sequence at a time and in
+/// token order: the short causal convolution, the L2-normalized q and k, the decay of the
+/// recurrent state by the token's gate with the token written into it, then the output read from
+/// the state. `mixed_qkv`, `b` and `a` hold one row per token and `core_attn_out` receives one
+/// row of `n_heads * head_dim` per token. A sequence's state before the step is read from its
+/// read page and the new state written to its other page, so a prefix shared by several
+/// sequences is read through one borrowed pair of pages at a time. The shape of vLLM's
+/// `cpu_gdn_attention_core`.
+pub(crate) fn delta_net(
     mixed_qkv: &[f32],
     b: &[f32],
     a: &[f32],
     core_attn_out: &mut [f32],
-    mut layer: GdnAttention<'_>,
+    mut layer: DeltaNetLayer<'_>,
     ctx: &ForwardContext,
     caches: &mut CacheStore<'_>,
 ) {
@@ -146,7 +154,7 @@ pub(crate) fn cpu_gdn_attention_core(
     }
 }
 
-impl GdnAttention<'_> {
+impl DeltaNetLayer<'_> {
     fn token(
         &mut self,
         state: &mut DeltaNetState<'_>,
