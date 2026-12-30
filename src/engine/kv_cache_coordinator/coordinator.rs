@@ -300,13 +300,17 @@ impl KVCacheCoordinator {
             .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, shared);
     }
 
-    pub(crate) fn free_sequence(&mut self, sequence: &mut Sequence) {
+    pub(crate) fn release_except_prefix(&mut self, sequence: &mut Sequence, keep: usize) {
         debug_assert_eq!(sequence.in_flight, 0);
         // Evict the tail first: every reusable prefix depends on the earliest blocks.
-        for id in sequence.blocks.drain(..).rev() {
+        for id in sequence.blocks.drain(keep..).rev() {
             self.pool.release(id as usize);
         }
         self.free_states(&mut sequence.state);
+    }
+
+    pub(crate) fn free_sequence(&mut self, sequence: &mut Sequence) {
+        self.release_except_prefix(sequence, 0);
         sequence.num_computed_tokens = 0;
         sequence.loading_from = None;
         sequence.num_cached_tokens = 0;

@@ -192,7 +192,7 @@ pub struct ExecutorOutput {
     pub id: u64,
     pub samples: Vec<Sample>,
     pub dropped: Vec<usize>,
-    /// The finished requests whose blocks the connector stored in this batch.
+    /// Finished requests whose save sources the connector no longer needs.
     pub stored: Vec<u64>,
 }
 
@@ -402,6 +402,7 @@ impl ModelRunner {
             )
         });
         if let Some(worker) = &mut self.worker {
+            worker.poll_loads(&mut self.bytes)?;
             output.stored = worker.wait_for_save(&self.bytes)?;
         }
         for (row, (entry, rule, mut rng)) in rows.into_iter().enumerate() {

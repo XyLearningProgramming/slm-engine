@@ -6,7 +6,7 @@ use super::io::{self, Job, Queues};
 use crate::config::EngineConfig;
 use crate::engine::BlockHash;
 use crate::error::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
 pub(in crate::engine::kv_connector) fn build(config: &EngineConfig) -> Result<ConnectorPair> {
@@ -23,7 +23,7 @@ pub(in crate::engine::kv_connector) fn build(config: &EngineConfig) -> Result<Co
         block_size: config.cache.block_size,
         state: Vec::new(),
         loads: HashMap::new(),
-        saves: HashMap::new(),
+        saves: VecDeque::new(),
         meta: ConnectorMeta::default(),
     };
     Ok((Box::new(scheduler), Box::new(worker)))
@@ -35,7 +35,9 @@ struct Scheduler {
     block_size: usize,
     state: Vec<BlockKind>,
     loads: HashMap<u64, Vec<BlockRef>>,
-    saves: HashMap<u64, Vec<BlockRef>>,
+    // A staged request ID may be reused before its write finishes. The one
+    // writer always acknowledges jobs in submission order.
+    saves: VecDeque<(u64, Vec<BlockRef>)>,
     meta: ConnectorMeta,
 }
 
@@ -115,7 +117,7 @@ impl SchedulerConnector for Scheduler {
             return false;
         }
         self.meta.saves.push((id, missing.clone()));
-        self.saves.insert(id, missing);
+        self.saves.push_back((id, missing));
         true
     }
 
@@ -123,16 +125,14 @@ impl SchedulerConnector for Scheduler {
         std::mem::take(&mut self.meta)
     }
 
-    fn saves_done(&mut self, _: &[u64]) -> Vec<u64> {
-        self.io
-            .stored
-            .try_iter()
-            .map(|(id, success)| {
-                let blocks = self.saves.remove(&id).expect("pending SSD save");
-                self.index.finish(&blocks, success);
-                id
-            })
-            .collect()
+    fn saves_done(&mut self, staged: &[u64]) -> Vec<u64> {
+        for (id, success) in self.io.stored.try_iter() {
+            let (expected, blocks) = self.saves.pop_front().expect("pending SSD save");
+            assert_eq!(id, expected);
+            self.index.finish(&blocks, success);
+        }
+        // The disk index stays pending, but the writer now owns the bytes.
+        staged.to_vec()
     }
 
     fn has_pending_saves(&self) -> bool {

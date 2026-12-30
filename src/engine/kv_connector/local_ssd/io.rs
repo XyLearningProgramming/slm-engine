@@ -41,7 +41,8 @@ pub(super) struct Queues {
 
 pub(super) struct Worker {
     loads: VecDeque<BlockRef>,
-    saves: VecDeque<BlockRef>,
+    saves: VecDeque<(u64, std::vec::IntoIter<BlockRef>)>,
+    staged: Vec<u64>,
     read: Receiver<ReadBlock>,
     recycle: Sender<Vec<u8>>,
     loaded: Sender<LoadResult>,
@@ -145,6 +146,7 @@ fn start(
         Worker {
             loads: VecDeque::new(),
             saves: VecDeque::new(),
+            staged: Vec::new(),
             read: incoming,
             recycle,
             loaded,
@@ -164,15 +166,19 @@ fn stopped<T>(_: T) -> Error {
 impl Worker {
     fn stage_saves(&mut self, bytes: &KVBytes) -> Result<()> {
         for _ in 0..self.window {
-            let Some(block) = self.saves.front() else {
+            let Some((id, blocks)) = self.saves.front_mut() else {
                 break;
             };
             let Ok(mut buffer) = self.empty.try_recv() else {
                 break;
             };
+            let block = blocks.next().expect("nonempty save");
             bytes.copy_block(block.block_id, &mut buffer);
             self.write.send(buffer).map_err(stopped)?;
-            self.saves.pop_front();
+            if blocks.len() == 0 {
+                self.staged.push(*id);
+                self.saves.pop_front();
+            }
         }
         Ok(())
     }
@@ -181,14 +187,18 @@ impl Worker {
 impl WorkerConnector for Worker {
     fn bind_connector_meta(&mut self, meta: ConnectorMeta) {
         self.loads.extend(meta.loads);
-        for (_, blocks) in meta.saves {
-            self.saves.extend(blocks);
+        for (id, blocks) in meta.saves {
+            self.saves.push_back((id, blocks.into_iter()));
         }
     }
 
     fn start_load_kv(&mut self, bytes: &mut KVBytes) -> Result<()> {
-        self.ready.store(false, Ordering::Release);
+        self.ready.swap(false, Ordering::AcqRel);
         self.stage_saves(bytes)?;
+        self.poll_loads(bytes)
+    }
+
+    fn poll_loads(&mut self, bytes: &mut KVBytes) -> Result<()> {
         // Reads can start at admission. Only the batch owning the destinations
         // (or a later batch) may install them, after fresh pages are zeroed.
         for _ in 0..self.window {
@@ -210,7 +220,7 @@ impl WorkerConnector for Worker {
 
     fn wait_for_save(&mut self, bytes: &KVBytes) -> Result<Vec<u64>> {
         self.stage_saves(bytes)?;
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.staged))
     }
 }
 
@@ -293,7 +303,9 @@ mod tests {
             saves: vec![(2, vec![block(0)])],
         });
         worker.start_load_kv(&mut bytes).unwrap();
-        worker.wait_for_save(&bytes).unwrap();
+        assert_eq!(worker.wait_for_save(&bytes).unwrap(), [2]);
+        // The runner can now reuse the source even while the writer is stalled.
+        bytes.write_block(0, &[3; 64]);
         bytes
     }
 

@@ -122,6 +122,16 @@ impl Scheduler {
         Ok(index)
     }
 
+    // A second request can borrow the imported boundary after the first
+    // successful forward. Until then, avoid another read and private copy.
+    fn importing(&self, sequences: &[Sequence], hash: crate::engine::BlockHash) -> bool {
+        self.loading.values().chain(&self.running).any(|&index| {
+            let seq = &sequences[index];
+            seq.loading_from.is_some()
+                && seq.block_hashes[seq.num_computed_tokens / seq.block_size - 1] == hash
+        })
+    }
+
     /// Running sequences come first in arrival order, then waiting ones are admitted, all within
     /// the token budget. A sequence with every token already in a step reads the token the step
     /// before it samples, as vLLM v1 schedules a decoding request ahead with a placeholder token.
@@ -206,13 +216,16 @@ impl Scheduler {
                 {
                     return Err(Error::Cache("invalid connector prefix length".into()));
                 }
-                if external > 0
-                    && connector.load_async()
-                    && self.loading.len() >= self.config.max_num_seqs
-                {
-                    deferred += 1;
-                    continue;
+                if external > 0 && connector.load_async() {
+                    let boundary = hashes[(local + external) / cache.block_size() - 1];
+                    if self.loading.len() >= self.config.max_num_seqs
+                        || self.importing(sequences, boundary)
+                    {
+                        deferred += 1;
+                        continue;
+                    }
                 }
+                let seq = &mut sequences[index];
                 if !cache.admit(seq, hits, external) {
                     break;
                 }

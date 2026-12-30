@@ -437,8 +437,11 @@ impl EngineCore {
         if sequence.in_flight > 0
             || !sequence.status.finished()
             || self.scheduler.held_for_load(sequence.request_id)
-            || self.cache.held_for_save(sequence.request_id)
         {
+            return;
+        }
+        if self.cache.held_for_save(sequence.request_id) {
+            self.cache.keep_save_sources(sequence);
             return;
         }
         if self.admission.release(sequence.request_id) {

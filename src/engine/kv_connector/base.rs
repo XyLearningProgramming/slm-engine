@@ -122,13 +122,13 @@ pub trait SchedulerConnector: Send {
     }
 
     /// A request finished. Returns whether the connector takes its blocks: they then stay in
-    /// the pool until the executor stored them, which the core learns from `saves_done`.
+    /// the pool until `saves_done` confirms the connector no longer needs the sources.
     fn request_finished(&mut self, request_id: u64, blocks: &[BlockRef]) -> bool;
 
     /// The work for the executor's next batch; what was handed over leaves this side.
     fn build_connector_meta(&mut self) -> ConnectorMeta;
 
-    /// Return the holds to release, including asynchronous saves that finished or failed.
+    /// Return the holds to release. Staged bytes may still be in transit to the store.
     fn saves_done(&mut self, request_ids: &[u64]) -> Vec<u64>;
 
     /// Whether finished requests are waiting for their blocks to be stored.
@@ -144,7 +144,13 @@ pub trait WorkerConnector: Send {
     /// Finish synchronous loads before forward. Asynchronous loads have no row in this batch.
     fn start_load_kv(&mut self, bytes: &mut KVBytes) -> Result<()>;
 
-    /// Submit saves and return any completed request IDs. A transfer can span batches.
+    /// Install asynchronous reads that became ready during a forward without
+    /// waiting for another batch. Synchronous connectors have nothing to poll.
+    fn poll_loads(&mut self, _bytes: &mut KVBytes) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return IDs whose save sources can be reused. A transfer can span batches.
     fn wait_for_save(&mut self, bytes: &KVBytes) -> Result<Vec<u64>>;
 }
 

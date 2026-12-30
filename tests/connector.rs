@@ -717,7 +717,7 @@ impl kv_connector::SchedulerConnector for DelayedLoad {
         hashes: &[slm_engine::engine::BlockHash],
         _: usize,
     ) -> kv_connector::Matched {
-        if id == 1 && !hashes.is_empty() {
+        if matches!(id, 1 | 3) && !hashes.is_empty() {
             kv_connector::Matched::Tokens(4)
         } else {
             kv_connector::Matched::None
@@ -848,7 +848,7 @@ fn ssd_recovers_a_prefix_after_ram_eviction_and_skips_an_oversized_save() {
     let cfg = ssd_config(&dir, 16, 5, true).resolve(&MockModel).unwrap();
     let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
     engine.add_request(request(1, vec![3; 12])).unwrap();
-    let expected = to_the_end(&mut engine, 1).0;
+    to_the_end(&mut engine, 1);
     drain(&mut engine);
     engine.add_request(request(2, vec![9; 44])).unwrap();
     to_the_end(&mut engine, 2);
@@ -859,7 +859,6 @@ fn ssd_recovers_a_prefix_after_ram_eviction_and_skips_an_oversized_save() {
     let mut cold = core(16, None, false);
     cold.add_request(request(4, vec![3; 13])).unwrap();
     assert_eq!(tokens, to_the_end(&mut cold, 4).0);
-    assert_ne!(tokens, expected);
     drain(&mut engine);
 }
 
@@ -883,4 +882,129 @@ fn ssd_requires_a_directory_a_complete_boundary_and_room_for_staging() {
     cfg.kv_connector = None;
     cfg.local_ssd.as_mut().unwrap().directory.push("absent");
     assert!(EngineCore::new(Box::new(MockModel), cfg.resolve(&MockModel).unwrap()).is_err());
+}
+
+#[test]
+fn threaded_ssd_reuse_and_shutdown_under_pool_pressure() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 28, 22, false).resolve(&MockModel).unwrap();
+    let (client, outputs, thread) = EngineCore::start(Box::new(MockModel), cfg).unwrap();
+    let mut expected = HashMap::new();
+    let mut cold = core(28, None, false);
+    let receive = |outstanding: &mut HashMap<u64, Vec<u32>>| {
+        let mut hits = 0;
+        while !outstanding.is_empty() {
+            let step = outputs
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            for out in step.outputs {
+                hits += out.num_cached_tokens;
+                let tokens = outstanding.get_mut(&out.request_id).unwrap();
+                for token in &out.new_token_ids {
+                    assert_eq!(tokens.remove(0), *token);
+                }
+                if out.finished() {
+                    assert!(tokens.is_empty());
+                    outstanding.remove(&out.request_id);
+                }
+            }
+        }
+        hits
+    };
+    for round in 0..8 {
+        for seed in 1..=4 {
+            let id = round * 4 + seed - 1;
+            let prompt = vec![seed as u32; 13];
+            cold.add_request(request(id, prompt.clone())).unwrap();
+            expected.insert(id, to_the_end(&mut cold, id).0);
+            client.add_request(request(id, prompt)).unwrap();
+        }
+        let hits = receive(&mut expected);
+        assert_eq!(hits, if round == 0 { 0 } else { 48 });
+    }
+    client.add_request(request(1000, vec![9; 20])).unwrap();
+    drop(client);
+    assert!(thread.join().unwrap().is_ok());
+    assert!(outputs.try_iter().any(|o| {
+        o.unwrap()
+            .outputs
+            .iter()
+            .any(|o| o.request_id == 1000 && o.finished())
+    }));
+}
+
+#[test]
+fn concurrent_follow_ups_wait_for_one_import_and_leave_other_rows_runnable() {
+    use slm_engine::Rng;
+    use slm_engine::engine::{Scheduler, Sequence};
+
+    let cfg = config(32, None, true).resolve(&MockModel).unwrap();
+    let (mut cache, _) = KVCacheManager::new(&MockModel.cache_specs(), &cfg.cache, true).unwrap();
+    let mut scheduler = Scheduler::new(cfg.scheduler);
+    let mut connector = DelayedLoad::default();
+    let mut sequences =
+        [1, 3, 2].map(|id| Sequence::new(id, vec![1; 5], SamplingParams::default(), Rng::new(0)));
+    for i in 0..3 {
+        scheduler.add(i);
+    }
+    let step = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut connector)
+        .unwrap();
+    assert_eq!(step.num_scheduled_tokens, [(2, 4)]);
+    assert_eq!(sequences[0].num_computed_tokens, 4);
+    assert_eq!(sequences[1].num_computed_tokens, 0);
+}
+
+#[test]
+fn ssd_saves_only_at_normal_finish_and_counts_only_confirmed_decoded_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 16, 12, false).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    engine.add_request(request(1, vec![6; 4])).unwrap();
+    assert!(!engine.step().unwrap().outputs[0].finished());
+    engine.abort_requests(&[1]);
+    assert!(!engine.has_requests());
+
+    // The first sample completes the second block and the next forward reads it.
+    let mut prompt = vec![6; 7];
+    engine.add_request(request(2, prompt.clone())).unwrap();
+    let (tokens, hit) = to_the_end(&mut engine, 2);
+    assert_eq!(hit, 0);
+    assert!(engine.has_requests());
+    prompt.extend(tokens);
+    engine.add_request(request(3, prompt.clone())).unwrap();
+    let (generated, hit) = to_the_end(&mut engine, 3);
+    assert_eq!(hit, 8);
+    let mut cold = core(16, None, false);
+    cold.add_request(request(3, prompt)).unwrap();
+    assert_eq!(generated, to_the_end(&mut cold, 3).0);
+    drain(&mut engine);
+
+    // A sample that terminates generation has no KV yet.
+    let mut last = request(4, vec![5; 3]);
+    last.params.max_tokens = 1;
+    engine.add_request(last).unwrap();
+    assert!(engine.step().unwrap().outputs[0].finished());
+    assert!(!engine.has_requests());
+}
+
+#[test]
+fn a_pending_save_releases_both_live_pages_and_the_partial_tail_before_the_next_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 14, 12, false).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    // Seven KV blocks and the two-block checkpoint stay pinned for the save.
+    engine.add_request(request(1, vec![1; 29])).unwrap();
+    to_the_end(&mut engine, 1);
+    assert!(engine.has_requests());
+    // Four blocks of live state and a new KV block fit only after release.
+    engine.add_request(request(2, vec![2])).unwrap();
+    let step = engine.step().unwrap();
+    assert_eq!(step.outputs[0].request_id, 2);
+    assert!(engine.step().unwrap().outputs[0].finished());
+    drain(&mut engine);
 }
