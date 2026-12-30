@@ -37,12 +37,12 @@ impl KVCacheManager {
         self.coordinator.shared_prefix_checkpoint()
     }
 
-    pub fn state_groups(&self) -> usize {
-        self.coordinator.state_groups()
+    pub fn num_state_groups(&self) -> usize {
+        self.coordinator.num_state_groups()
     }
 
-    pub fn blocks_per_page_of(&self, groups: usize) -> usize {
-        self.coordinator.blocks_per_page_of(groups)
+    pub fn blocks_per_page(&self) -> usize {
+        self.coordinator.blocks_per_page()
     }
 
     pub fn block_size(&self) -> usize {
@@ -105,14 +105,14 @@ impl KVCacheManager {
     }
 
     /// Returns `false` when the pool is short.
-    pub fn allocate_slots(
+    pub fn allocate_table(
         &mut self,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
     ) -> bool {
         self.coordinator
-            .allocate_slots(table, num_computed_tokens, num_new_tokens)
+            .allocate_table(table, num_computed_tokens, num_new_tokens)
     }
 
     pub fn free(&mut self, blocks: &[u32]) {
@@ -126,18 +126,8 @@ impl KVCacheManager {
 
     /// Hands out the two live state pages of every group; the returned pages are fresh and
     /// the runner zeroes them.
-    pub fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
-        self.coordinator.allocate_states(states)
-    }
-
-    /// Swaps a kept state page for a fresh one before it would be written; the runner zeroes
-    /// the returned pages.
-    pub fn ensure_writable(
-        &mut self,
-        states: &mut [StateBlocks],
-        step: usize,
-    ) -> Option<Vec<StatePage>> {
-        self.coordinator.ensure_writable(states, step)
+    pub fn allocate_pages(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
+        self.coordinator.allocate_pages(states)
     }
 
     pub fn free_state(&mut self, states: &mut [StateBlocks]) {
@@ -229,9 +219,9 @@ mod tests {
         let (mut manager, mut bytes) =
             KVCacheManager::new(&[kv(), state()], &config(8), false).unwrap();
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 3));
+        assert!(manager.allocate_table(&mut table, 0, 3));
         assert_eq!(table, [0]);
-        assert!(manager.allocate_slots(&mut table, 3, 2));
+        assert!(manager.allocate_table(&mut table, 3, 2));
         assert_eq!(table, [0, 1]);
         let mut store = bytes.store();
         assert_eq!(store.layout().block_bytes(), 16);
@@ -246,9 +236,9 @@ mod tests {
     fn refuses_a_sequence_beyond_the_pool() {
         let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(2), false).unwrap();
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 8));
+        assert!(manager.allocate_table(&mut table, 0, 8));
         assert_eq!(table.len(), 2);
-        assert!(!manager.allocate_slots(&mut table, 8, 1));
+        assert!(!manager.allocate_table(&mut table, 8, 1));
         assert_eq!(table.len(), 2);
     }
 
@@ -256,16 +246,16 @@ mod tests {
     fn hands_out_freed_blocks_in_the_order_they_were_released() {
         let (mut manager, _bytes) = KVCacheManager::new(&[kv()], &config(3), false).unwrap();
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 12));
+        assert!(manager.allocate_table(&mut table, 0, 12));
         assert_eq!(table, [0, 1, 2]);
         manager.free(&[1]);
         manager.free(&[0]);
         assert_eq!(manager.free_order(), vec![1, 0]);
         let mut again = BlockTable::new();
-        assert!(manager.allocate_slots(&mut again, 0, 4));
+        assert!(manager.allocate_table(&mut again, 0, 4));
         assert_eq!(again, [1]);
         let mut next = BlockTable::new();
-        assert!(manager.allocate_slots(&mut next, 0, 4));
+        assert!(manager.allocate_table(&mut next, 0, 4));
         assert_eq!(next, [0]);
         assert_eq!(manager.num_free_blocks(), 0);
         manager.free(&[2]);
@@ -279,7 +269,7 @@ mod tests {
             KVCacheManager::new(&[kv(), state()], &config(4), false).unwrap();
         let mut states = vec![StateBlocks::default()];
         assert_eq!(states[0].pair(0), None);
-        manager.allocate_states(&mut states).unwrap();
+        manager.allocate_pages(&mut states).unwrap();
         assert_eq!(states[0].pair(0).map(|(r, _)| r.len()), Some(2));
         let (read, write) = {
             let (read, write) = states[0].pair(0).unwrap();
@@ -308,7 +298,7 @@ mod tests {
         manager.free_state(&mut states);
         assert_eq!(states[0].pair(0), None);
         // A page handed out again is fresh, and the runner zeroes it.
-        let fresh = manager.allocate_states(&mut states).unwrap();
+        let fresh = manager.allocate_pages(&mut states).unwrap();
         bytes.zero_state_pages(&fresh);
         let (read, write) = states[0].pair(0).unwrap();
         let mut store = bytes.store();
@@ -327,10 +317,10 @@ mod tests {
         let (mut manager, _bytes) =
             KVCacheManager::new(&[kv(), state()], &config(5), false).unwrap();
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 4));
+        assert!(manager.allocate_table(&mut table, 0, 4));
         assert_eq!(table, [0]);
         let mut states = vec![StateBlocks::default()];
-        manager.allocate_states(&mut states).unwrap();
+        manager.allocate_pages(&mut states).unwrap();
         let (read, write) = states[0].pair(0).unwrap();
         assert_eq!((read.len(), write.len()), (2, 2));
         assert_eq!(read, &[1, 2]);
@@ -343,15 +333,15 @@ mod tests {
         let (mut manager, _bytes) =
             KVCacheManager::new(&[kv(), small_state()], &config(3), false).unwrap();
         manager
-            .allocate_states(&mut [StateBlocks::default()])
+            .allocate_pages(&mut [StateBlocks::default()])
             .unwrap();
         let mut table = BlockTable::new();
-        assert!(manager.allocate_slots(&mut table, 0, 4));
+        assert!(manager.allocate_table(&mut table, 0, 4));
         assert_eq!(manager.num_free_blocks(), 0);
-        assert!(!manager.allocate_slots(&mut table, 8, 1));
+        assert!(!manager.allocate_table(&mut table, 8, 1));
         assert!(
             manager
-                .allocate_states(&mut [StateBlocks::default()])
+                .allocate_pages(&mut [StateBlocks::default()])
                 .is_none()
         );
     }
@@ -361,7 +351,7 @@ mod tests {
         let (mut manager, _bytes) =
             KVCacheManager::new(&[kv(), state()], &config(3), false).unwrap();
         let mut states = vec![StateBlocks::default()];
-        assert!(manager.allocate_states(&mut states).is_none());
+        assert!(manager.allocate_pages(&mut states).is_none());
         assert_eq!(states[0].pair(0), None);
         assert_eq!(manager.num_free_blocks(), 3);
     }
@@ -442,7 +432,7 @@ mod tests {
         );
         first.set_block_size(4);
         let mut table = BlockTable::new();
-        assert!(cache.allocate_slots(&mut table, 0, 12));
+        assert!(cache.allocate_table(&mut table, 0, 12));
         cache.cache_blocks(&table, first.block_hashes(), 3);
         cache.free(&table);
         assert_eq!(cache.num_free_blocks(), 3);
@@ -475,7 +465,7 @@ mod tests {
         // A new block takes the tail block first, because every reusable prefix depends on
         // the earliest blocks, and forgets only that block's hash.
         let mut fresh = BlockTable::new();
-        assert!(cache.allocate_slots(&mut fresh, 0, 4));
+        assert!(cache.allocate_table(&mut fresh, 0, 4));
         assert_eq!(fresh, [2]);
         assert_eq!(cache.num_cached(), (2, 0));
         assert_eq!(cache.get_computed_blocks(&first), (vec![0, 1], 8, 0));
@@ -486,7 +476,7 @@ mod tests {
         let (mut manager, _bytes) =
             KVCacheManager::new(&[kv(), state()], &caching(5), false).unwrap();
         let mut states = vec![StateBlocks::default()];
-        manager.allocate_states(&mut states).unwrap();
+        manager.allocate_pages(&mut states).unwrap();
         assert_eq!(manager.num_free_blocks(), 1);
         let mut previous = None;
         manager.keep_checkpoint(11, 0, &mut states, &mut previous);
@@ -503,7 +493,7 @@ mod tests {
 
         // Three blocks are free; two more state pages need four, so the boundary is evicted.
         let mut more = vec![StateBlocks::default()];
-        manager.allocate_states(&mut more).unwrap();
+        manager.allocate_pages(&mut more).unwrap();
         assert_eq!(manager.num_free_blocks(), 1);
         assert!(manager.find_checkpoint(11).is_none());
         assert_eq!(manager.num_cached(), (0, 0));
@@ -516,8 +506,8 @@ mod tests {
         let (mut cache, _) = KVCacheManager::new(&[kv(), state()], &caching(8), false).unwrap();
         let mut a = [StateBlocks::default()];
         let mut b = [StateBlocks::default()];
-        cache.allocate_states(&mut a).unwrap();
-        cache.allocate_states(&mut b).unwrap();
+        cache.allocate_pages(&mut a).unwrap();
+        cache.allocate_pages(&mut b).unwrap();
         let (mut old, mut new) = (None, None);
         cache.keep_checkpoint(11, 0, &mut a, &mut old);
         cache.keep_checkpoint(11, 0, &mut b, &mut new);
@@ -527,7 +517,7 @@ mod tests {
         cache.free_state(&mut b);
         assert_eq!(cache.num_free_blocks(), 4);
         let mut table = Vec::new();
-        assert!(cache.allocate_slots(&mut table, 0, 32));
+        assert!(cache.allocate_table(&mut table, 0, 32));
         cache.free(&table);
         assert_eq!(cache.num_free_blocks(), 8);
         assert_eq!(cache.num_cached(), (0, 0));
@@ -544,7 +534,7 @@ mod tests {
         let (mut cache, _) = KVCacheManager::new(&[kv(), state()], &shared(8), false).unwrap();
         assert!(cache.shared_prefix_checkpoint());
         let mut states = [StateBlocks::default()];
-        cache.allocate_states(&mut states).unwrap();
+        cache.allocate_pages(&mut states).unwrap();
         let mut previous = None;
         cache.keep_checkpoint(11, 0, &mut states, &mut previous);
         cache.keep_shared_checkpoint(22, 1, &mut states);
@@ -560,11 +550,11 @@ mod tests {
         // New state pages press the pool; the shared checkpoint leaves like any other,
         // least recently used first.
         let mut more = [StateBlocks::default()];
-        cache.allocate_states(&mut more).unwrap();
+        cache.allocate_pages(&mut more).unwrap();
         assert_eq!(cache.num_free_blocks(), 0);
         assert_eq!(cache.num_cached(), (0, 2));
         let mut last = [StateBlocks::default()];
-        cache.allocate_states(&mut last).unwrap();
+        cache.allocate_pages(&mut last).unwrap();
         assert!(cache.find_checkpoint(22).is_none());
         assert!(cache.find_checkpoint(33).is_none());
     }
@@ -576,10 +566,10 @@ mod tests {
         let mut seq = Sequence::new(1, vec![1; 9], SamplingParams::default(), Rng::new(0));
         seq.set_block_size(4);
         let mut table = Vec::new();
-        assert!(cache.allocate_slots(&mut table, 0, 8));
+        assert!(cache.allocate_table(&mut table, 0, 8));
         cache.cache_blocks(&table, seq.block_hashes(), 2);
         let mut state = [StateBlocks::default()];
-        cache.allocate_states(&mut state).unwrap();
+        cache.allocate_pages(&mut state).unwrap();
         cache.keep_checkpoint(seq.block_hashes()[0], 0, &mut state, &mut None);
         cache.free(&table);
         let order = cache.free_order();

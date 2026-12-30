@@ -91,8 +91,6 @@ pub(crate) fn cache_layout(
 /// with the model runner.
 pub(super) struct KVCacheCoordinator {
     pool: BlockPool,
-    layout: KvLayout,
-    groups: Vec<StateGroup>,
     attention: FullAttentionManager,
     recurrent: RecurrentStateManager,
     /// Key/value blocks and boundary state are kept for later requests here.
@@ -135,10 +133,8 @@ impl KVCacheCoordinator {
         );
         let coordinator = Self {
             pool: BlockPool::new(config.num_blocks),
-            layout,
-            groups,
             attention: FullAttentionManager::new(config.block_size),
-            recurrent: RecurrentStateManager::new(),
+            recurrent: RecurrentStateManager::new(groups),
             prefix_caching: config.enable_prefix_caching,
             store,
             shared_prefix_checkpoint: config.enable_mamba_shared_prefix_checkpoint
@@ -147,14 +143,9 @@ impl KVCacheCoordinator {
         Ok((bytes, coordinator))
     }
 
-    /// Whether a request may start from blocks kept in this cache.
-    pub(super) fn caches_prefixes(&self) -> bool {
-        self.prefix_caching
-    }
-
     /// Whether the state at a block boundary is kept, for this cache or for a store.
     pub(super) fn keeps_boundary_state(&self) -> bool {
-        !self.groups.is_empty() && (self.prefix_caching || self.store)
+        !self.recurrent.is_empty() && (self.prefix_caching || self.store)
     }
 
     /// Whether the state at a shared-prefix junction is kept, as vLLM's
@@ -163,34 +154,39 @@ impl KVCacheCoordinator {
         self.shared_prefix_checkpoint
     }
 
-    pub(super) fn state_groups(&self) -> usize {
-        self.groups.len()
+    /// Whether a request may start from blocks kept in this cache.
+    fn caches_prefixes(&self) -> bool {
+        self.prefix_caching
     }
 
-    pub(super) fn blocks_per_page_of(&self, groups: usize) -> usize {
-        groups
-            .checked_sub(1)
-            .map_or(0, |g| self.groups[g].blocks_per_page)
+    pub(super) fn num_state_groups(&self) -> usize {
+        self.recurrent.num_groups()
+    }
+
+    pub(super) fn blocks_per_page(&self) -> usize {
+        self.recurrent.blocks_per_page()
     }
 
     pub(super) fn block_size(&self) -> usize {
-        self.layout.block_tokens
+        self.attention.block_size()
     }
 
-    pub(super) fn allocate_slots(
+    /// Reserves the blocks the table needs and then grows it; `false` when the pool is short.
+    pub(super) fn allocate_table(
         &mut self,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
     ) -> bool {
-        let needed = (num_computed_tokens + num_new_tokens)
-            .div_ceil(self.block_size())
-            .saturating_sub(table.len());
+        let needed = self
+            .attention
+            .blocks_needed(table.len(), num_computed_tokens, num_new_tokens);
         if !self.recurrent.reserve(&mut self.pool, needed, None, &[], 0) {
             return false;
         }
         self.attention
-            .allocate_slots(&mut self.pool, table, num_computed_tokens, num_new_tokens)
+            .allocate(&mut self.pool, table, num_computed_tokens, num_new_tokens);
+        true
     }
 
     pub(super) fn free(&mut self, blocks: &[u32]) {
@@ -209,48 +205,21 @@ impl KVCacheCoordinator {
             .cache_blocks(&mut self.pool, table, hashes, 0, full_blocks);
     }
 
-    pub(super) fn allocate_states(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
-        let needed = self
-            .groups
-            .iter()
-            .zip(states.iter())
-            .filter(|(_, state)| state.pair(0).is_none())
-            .map(|(group, _)| 2 * group.blocks_per_page)
-            .sum();
-        if !self.recurrent.reserve(&mut self.pool, needed, None, &[], 0) {
-            return None;
-        }
-        Some(RecurrentStateManager::allocate_states(
-            &mut self.pool,
-            &self.groups,
-            states,
-            None,
-        ))
-    }
-
-    pub(super) fn ensure_writable(
-        &mut self,
-        states: &mut [StateBlocks],
-        step: usize,
-    ) -> Option<Vec<StatePage>> {
-        let needed =
-            RecurrentStateManager::num_blocks_to_allocate(&self.pool, &self.groups, states, step);
+    /// Reserves the pages the states need and then hands them out; `None` when the pool is
+    /// short.
+    pub(super) fn allocate_pages(&mut self, states: &mut [StateBlocks]) -> Option<Vec<StatePage>> {
+        let needed = self.recurrent.blocks_needed(&self.pool, states, 0, false);
         if !self
             .recurrent
-            .reserve(&mut self.pool, needed, None, states, step)
+            .reserve(&mut self.pool, needed, None, states, 0)
         {
             return None;
         }
-        Some(RecurrentStateManager::ensure_writable(
-            &mut self.pool,
-            &self.groups,
-            states,
-            step,
-        ))
+        Some(self.recurrent.allocate(&mut self.pool, states, 0, None))
     }
 
     pub(super) fn free_state(&mut self, states: &mut [StateBlocks]) {
-        RecurrentStateManager::free_state(&mut self.pool, states);
+        RecurrentStateManager::free(&mut self.pool, states);
     }
 
     pub(super) fn find_checkpoint(&mut self, hash: BlockHash) -> Option<Vec<StatePage>> {
@@ -329,7 +298,7 @@ impl KVCacheCoordinator {
             hits.push(id as u32);
         }
         let mut junction = 0;
-        if !self.groups.is_empty() {
+        if !self.recurrent.is_empty() {
             let found = hits.len() * self.block_size();
             while !hits.is_empty()
                 && !self
@@ -354,7 +323,7 @@ impl KVCacheCoordinator {
     ) -> Option<Vec<StatePage>> {
         debug_assert!(sequence.blocks.is_empty() && sequence.in_flight == 0);
         let local = hits.len() * self.block_size();
-        let checkpoint = if external == 0 && !hits.is_empty() && !self.groups.is_empty() {
+        let checkpoint = if external == 0 && !hits.is_empty() && !self.recurrent.is_empty() {
             Some(sequence.block_hashes()[hits.len() - 1])
         } else {
             None
@@ -363,9 +332,12 @@ impl KVCacheCoordinator {
             .iter()
             .filter(|&&id| self.pool.ref_count(id) == 0)
             .count();
-        let kv = sequence.tokens().div_ceil(self.block_size()) - hits.len();
-        let pages: usize = self.groups.iter().map(|g| g.blocks_per_page).sum();
-        let needed = touched + kv + pages * if checkpoint.is_some() { 1 } else { 2 };
+        let tokens = sequence.tokens();
+        let needed = touched
+            + self.attention.blocks_needed(hits.len(), 0, tokens)
+            + self
+                .recurrent
+                .blocks_needed(&self.pool, &[], 0, checkpoint.is_some());
         if !self
             .recurrent
             .reserve(&mut self.pool, needed, checkpoint, &[], 0)
@@ -378,21 +350,19 @@ impl KVCacheCoordinator {
         let read = checkpoint.map(|hash| self.find_checkpoint(hash).expect("reserved checkpoint"));
         sequence
             .state
-            .resize(self.state_groups(), StateBlocks::default());
-        let fresh = RecurrentStateManager::allocate_states(
-            &mut self.pool,
-            &self.groups,
-            &mut sequence.state,
-            read,
-        );
-        let tokens = sequence.tokens();
+            .resize(self.recurrent.num_groups(), StateBlocks::default());
+        let fresh = self
+            .recurrent
+            .allocate(&mut self.pool, &mut sequence.state, 0, read);
         sequence.blocks = hits;
-        assert!(self.allocate_slots(&mut sequence.blocks, 0, tokens));
+        self.attention
+            .allocate(&mut self.pool, &mut sequence.blocks, 0, tokens);
         sequence.num_computed_tokens = local + external;
         sequence.num_cached_tokens = sequence.num_computed_tokens;
         Some(fresh)
     }
 
+    /// Reserves the step's key/value blocks and state pages before the runner sees them.
     pub(super) fn prepare_step(
         &mut self,
         sequence: &mut Sequence,
@@ -402,17 +372,13 @@ impl KVCacheCoordinator {
             sequence.set_block_size(self.block_size());
         }
         let start = sequence.num_computed_tokens + sequence.tokens_ahead;
-        let kv = (start + count)
-            .div_ceil(self.block_size())
-            .saturating_sub(sequence.blocks.len());
         let step = sequence.steps;
-        let needed = kv
-            + RecurrentStateManager::num_blocks_to_allocate(
-                &self.pool,
-                &self.groups,
-                &sequence.state,
-                step,
-            );
+        let needed = self
+            .attention
+            .blocks_needed(sequence.blocks.len(), start, count)
+            + self
+                .recurrent
+                .blocks_needed(&self.pool, &sequence.state, step, false);
         if !self
             .recurrent
             .reserve(&mut self.pool, needed, None, &sequence.state, step)
@@ -421,20 +387,12 @@ impl KVCacheCoordinator {
         }
         sequence
             .state
-            .resize(self.state_groups(), StateBlocks::default());
-        let mut fresh = RecurrentStateManager::allocate_states(
-            &mut self.pool,
-            &self.groups,
-            &mut sequence.state,
-            None,
-        );
-        fresh.extend(RecurrentStateManager::ensure_writable(
-            &mut self.pool,
-            &self.groups,
-            &mut sequence.state,
-            step,
-        ));
-        assert!(self.allocate_slots(&mut sequence.blocks, start, count));
+            .resize(self.recurrent.num_groups(), StateBlocks::default());
+        let fresh = self
+            .recurrent
+            .allocate(&mut self.pool, &mut sequence.state, step, None);
+        self.attention
+            .allocate(&mut self.pool, &mut sequence.blocks, start, count);
         Some(fresh)
     }
 

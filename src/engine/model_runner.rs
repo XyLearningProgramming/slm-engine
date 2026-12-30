@@ -78,7 +78,7 @@ impl Batch {
         id: u64,
     ) -> Result<Self> {
         let max_model_len = config.scheduler.max_model_len as usize;
-        let state_groups = cache.state_groups();
+        let state_groups = cache.num_state_groups();
         let mut total = 0;
         for (i, &(index, count)) in scheduled.iter().enumerate() {
             let sequence = sequences
@@ -116,7 +116,7 @@ impl Batch {
             block_tables: Vec::new(),
             table_len: 1,
             state_groups,
-            state_page: cache.blocks_per_page_of(state_groups),
+            state_page: cache.blocks_per_page(),
             state_blocks: Vec::new(),
             rules: Vec::new(),
             connector_meta: ConnectorMeta::default(),

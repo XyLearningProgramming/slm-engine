@@ -13,27 +13,33 @@ impl FullAttentionManager {
         Self { block_size }
     }
 
-    /// Grows a sequence's key/value table until it holds `num_computed_tokens + num_new_tokens`
-    /// tokens; `false` when the pool is short.
-    pub(super) fn allocate_slots(
+    pub(super) fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// What the table still needs to hold `num_computed_tokens + num_new_tokens` tokens.
+    pub(super) fn blocks_needed(
+        &self,
+        table_len: usize,
+        num_computed_tokens: usize,
+        num_new_tokens: usize,
+    ) -> usize {
+        (num_computed_tokens + num_new_tokens)
+            .div_ceil(self.block_size)
+            .saturating_sub(table_len)
+    }
+
+    /// Grows the table by `blocks_needed` blocks; the pool has them reserved.
+    pub(super) fn allocate(
         &self,
         pool: &mut BlockPool,
         table: &mut BlockTable,
         num_computed_tokens: usize,
         num_new_tokens: usize,
-    ) -> bool {
-        let needed = (num_computed_tokens + num_new_tokens).div_ceil(self.block_size);
-        let missing = needed.saturating_sub(table.len());
-        if missing > pool.num_free() {
-            return false;
+    ) {
+        for _ in 0..self.blocks_needed(table.len(), num_computed_tokens, num_new_tokens) {
+            table.push(pool.take().expect("reserved key/value block") as u32);
         }
-        for _ in 0..missing {
-            let Some(id) = pool.take() else {
-                return false;
-            };
-            table.push(id as u32);
-        }
-        true
     }
 
     pub(super) fn cache_blocks(

@@ -58,8 +58,8 @@ struct Admission {
 impl Admission {
     fn new(runner: &ModelRunner, cache: &KVCacheManager) -> Self {
         let config = runner.config();
-        let groups = cache.state_groups();
-        let state_blocks = 2 * groups * cache.blocks_per_page_of(groups);
+        let groups = cache.num_state_groups();
+        let state_blocks = 2 * groups * cache.blocks_per_page();
         let kv_blocks = config.cache.num_blocks.saturating_sub(state_blocks);
         Self {
             live: Arc::default(),
@@ -273,8 +273,8 @@ impl EngineCore {
         let admission = Admission::new(&runner, &cache);
         let mut connector = scheduler_side;
         connector.bind_cache_layout(
-            cache.state_groups(),
-            cache.blocks_per_page_of(cache.state_groups()),
+            cache.num_state_groups(),
+            cache.blocks_per_page(),
             cache.block_size(),
         );
         Ok(Self {
@@ -332,8 +332,8 @@ impl EngineCore {
             })?;
         let mut connector = scheduler_side;
         connector.bind_cache_layout(
-            cache.state_groups(),
-            cache.blocks_per_page_of(cache.state_groups()),
+            cache.num_state_groups(),
+            cache.blocks_per_page(),
             cache.block_size(),
         );
         let mut core = EngineCore {

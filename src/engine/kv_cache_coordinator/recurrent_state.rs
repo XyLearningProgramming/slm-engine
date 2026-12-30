@@ -35,18 +35,33 @@ struct Checkpoint {
 /// boundary's hash. vLLM names its manager for the Mamba family; here a model declares any
 /// recurrent state as `CacheSpec::RecurrentState`, which Qwen3.5's delta-net layers do.
 pub(super) struct RecurrentStateManager {
+    groups: Vec<StateGroup>,
     checkpoints: HashMap<BlockHash, Checkpoint>,
     checkpoint_order: VecDeque<BlockHash>,
     next_id: u64,
 }
 
 impl RecurrentStateManager {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(groups: Vec<StateGroup>) -> Self {
         Self {
+            groups,
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
             next_id: 0,
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    pub(super) fn num_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Every group's page spans the same number of blocks; `cache_layout` refuses the others.
+    pub(super) fn blocks_per_page(&self) -> usize {
+        self.groups.first().map_or(0, |group| group.blocks_per_page)
     }
 
     pub(super) fn contains(&self, hash: BlockHash) -> bool {
@@ -98,16 +113,42 @@ impl RecurrentStateManager {
             .collect()
     }
 
-    /// The local read pages have already been acquired. Never zero a borrowed page.
-    pub(super) fn allocate_states(
+    /// The blocks `allocate` takes next for these states: two pages for a group without live
+    /// ones, or one when a checkpoint lends the read page; a fresh write page for a group whose
+    /// write page a checkpoint also holds; nothing for the others.
+    pub(super) fn blocks_needed(
+        &self,
+        pool: &BlockPool,
+        states: &[StateBlocks],
+        step: usize,
+        borrowed_read: bool,
+    ) -> usize {
+        self.groups
+            .iter()
+            .enumerate()
+            .map(
+                |(i, group)| match states.get(i).and_then(|s| s.written(step)) {
+                    None => group.blocks_per_page * if borrowed_read { 1 } else { 2 },
+                    Some(page) if page.iter().any(|&id| pool.ref_count(id) > 1) => page.len(),
+                    Some(_) => 0,
+                },
+            )
+            .sum()
+    }
+
+    /// Takes what `blocks_needed` counted and returns the fresh pages, for the runner to zero.
+    /// A group without pages gets a read page from `read`, the pages a checkpoint lends, or a
+    /// fresh one; never zero a borrowed page.
+    pub(super) fn allocate(
+        &self,
         pool: &mut BlockPool,
-        groups: &[StateGroup],
         states: &mut [StateBlocks],
+        step: usize,
         read: Option<Vec<StatePage>>,
     ) -> Vec<StatePage> {
         let mut fresh = Vec::new();
         let mut reads = read.into_iter().flatten();
-        for (state, group) in states.iter_mut().zip(groups) {
+        for (state, group) in states.iter_mut().zip(&self.groups) {
             if state.live.is_some() {
                 continue;
             }
@@ -120,36 +161,7 @@ impl RecurrentStateManager {
             fresh.push(write.clone());
             state.live = Some([read, write]);
         }
-        fresh
-    }
-
-    pub(super) fn num_blocks_to_allocate(
-        pool: &BlockPool,
-        groups: &[StateGroup],
-        states: &[StateBlocks],
-        step: usize,
-    ) -> usize {
-        groups
-            .iter()
-            .enumerate()
-            .map(
-                |(i, group)| match states.get(i).and_then(|s| s.written(step)) {
-                    None => 2 * group.blocks_per_page,
-                    Some(page) if page.iter().any(|&id| pool.ref_count(id) > 1) => page.len(),
-                    Some(_) => 0,
-                },
-            )
-            .sum()
-    }
-
-    pub(super) fn ensure_writable(
-        pool: &mut BlockPool,
-        groups: &[StateGroup],
-        states: &mut [StateBlocks],
-        step: usize,
-    ) -> Vec<StatePage> {
-        let mut fresh = Vec::new();
-        for (state, group) in states.iter_mut().zip(groups) {
+        for (state, group) in states.iter_mut().zip(&self.groups) {
             let Some(live) = &mut state.live else {
                 continue;
             };
@@ -164,7 +176,7 @@ impl RecurrentStateManager {
         fresh
     }
 
-    pub(super) fn free_state(pool: &mut BlockPool, states: &mut [StateBlocks]) {
+    pub(super) fn free(pool: &mut BlockPool, states: &mut [StateBlocks]) {
         for state in states {
             state.checkpoint_id = None;
             if let Some(live) = state.live.take() {
