@@ -201,8 +201,12 @@ impl Qwen35 {
         let eps = config.attention_layer_norm_rms_epsilon;
 
         let embed = EmbedHead::new(weights.get("token_embd.weight")?);
-        if config.eos_token_id as usize >= embed.vocab_size() || embed.vocab_size() > u32::MAX as usize {
-            return Err(Error::ModelConfig("invalid vocabulary size or EOS token".into()));
+        if config.eos_token_id as usize >= embed.vocab_size()
+            || embed.vocab_size() > u32::MAX as usize
+        {
+            return Err(Error::ModelConfig(
+                "invalid vocabulary size or EOS token".into(),
+            ));
         }
         if embed.in_dim() != embd {
             return Err(Error::ModelConfig(format!(

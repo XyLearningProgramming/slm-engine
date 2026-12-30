@@ -376,7 +376,11 @@ mod tests {
         store(&mut k, &mut v, 6);
         let tail = [2, 3, 0];
         kv_store(&mut k, &mut v, &layout(), &tail, 2, &keys(40), &keys(80));
-        let cache = KvView { k: &k, v: &v, layout: layout() };
+        let cache = KvView {
+            k: &k,
+            v: &v,
+            layout: layout(),
+        };
         let mut queries = query(4);
         queries.extend(query(5));
         queries.extend(query(2));
@@ -388,9 +392,19 @@ mod tests {
         tables.extend(tail);
         let mut packed = vec![0.0; separate.len()];
         for threads in [1, 2] {
-            crate::kernels::ThreadPool::new(threads).unwrap().install(|| {
-                cpu_attention_with_kv_cache(&mut packed, &queries, &cache, HEADS, &[0, 2, 3], &[6, 3], &tables);
-            });
+            crate::kernels::ThreadPool::new(threads)
+                .unwrap()
+                .install(|| {
+                    cpu_attention_with_kv_cache(
+                        &mut packed,
+                        &queries,
+                        &cache,
+                        HEADS,
+                        &[0, 2, 3],
+                        &[6, 3],
+                        &tables,
+                    );
+                });
             assert_eq!(packed, separate);
         }
     }

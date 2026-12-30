@@ -274,13 +274,16 @@ fn four_selected_rows_equal_their_individual_logits() {
     let (prompt, _) = prompt_ids();
     let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
     let weights = Weights::from_gguf(&gguf).unwrap();
-    let model = models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
     let config = Config {
         num_threads: Some(2),
         max_num_batched_tokens: Some(16),
         memory_limit_bytes: Some(1 << 30),
         ..Config::default()
-    }.resolve(model.as_ref()).unwrap();
+    }
+    .resolve(model.as_ref())
+    .unwrap();
     let mut runner = Runner::new(model, config).unwrap();
     let mut sequences = Vec::new();
     let mut expected = Vec::new();
@@ -292,9 +295,16 @@ fn four_selected_rows_equal_their_individual_logits() {
         runner.free(&mut single);
         sequences.push(sequence(tokens));
     }
-    let rows = step(&mut runner, &mut sequences, &[(0, 2), (1, 3), (2, 4), (3, 5)]);
+    let rows = step(
+        &mut runner,
+        &mut sequences,
+        &[(0, 2), (1, 3), (2, 4), (3, 5)],
+    );
     assert_eq!(rows.len(), 4);
     for (index, row) in rows {
-        assert!(runner.logits(row) == expected[index], "different logits for row {index}");
+        assert!(
+            runner.logits(row) == expected[index],
+            "different logits for row {index}"
+        );
     }
 }
