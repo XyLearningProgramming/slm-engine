@@ -5,6 +5,41 @@ use crate::kernels::CacheFormat;
 use crate::kernels::default_count;
 use crate::models::Model;
 use log::LevelFilter;
+use std::path::PathBuf;
+
+/// A private, temporary prefix store on the filesystem containing `directory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSsdConfig {
+    pub directory: PathBuf,
+    /// Hard file size limit, rounded down to whole pool blocks.
+    pub capacity_bytes: u64,
+}
+
+impl LocalSsdConfig {
+    pub(crate) fn window(block_bytes: usize) -> usize {
+        ((4 << 20) / block_bytes).clamp(1, 16)
+    }
+
+    pub(crate) fn buffer_bytes(block_bytes: usize) -> Option<usize> {
+        block_bytes.checked_mul(2 * Self::window(block_bytes))
+    }
+
+    pub(crate) fn slots(&self, block_bytes: usize) -> Result<u64> {
+        let slots = self
+            .capacity_bytes
+            .checked_div(block_bytes as u64)
+            .unwrap_or(0);
+        if slots == 0
+            || self.capacity_bytes > i64::MAX as u64
+            || self.directory.as_os_str().is_empty()
+        {
+            return Err(Error::Config(
+                "local_ssd needs a directory and space for at least one block".into(),
+            ));
+        }
+        Ok(slots)
+    }
+}
 
 /// What the client sets. A field left as `None` is derived from the model and the machine's
 /// memory limit, as vLLM v1 derives its settings.
@@ -47,6 +82,8 @@ pub struct Config {
     /// The KV connector by its registered name, which keeps cache blocks in a store outside the
     /// engine; none by default.
     pub kv_connector: Option<String>,
+    /// Enables the local_ssd connector. Cannot be combined with another connector.
+    pub local_ssd: Option<LocalSsdConfig>,
     /// The level the engine logs at. Default: none, which leaves logging to the program.
     pub log_level: Option<LevelFilter>,
 }
@@ -57,6 +94,8 @@ pub struct EngineConfig {
     pub scheduler: SchedulerConfig,
     pub num_threads: usize,
     pub kv_connector: Option<String>,
+    /// Enables the local_ssd connector. Cannot be combined with another connector.
+    pub local_ssd: Option<LocalSsdConfig>,
     pub log_level: LevelFilter,
 }
 
@@ -214,7 +253,7 @@ impl Config {
         let buffers = max_num_batched_tokens
             .checked_mul(info.step_bytes_per_token)
             .ok_or_else(overflow)? as u64;
-        let cache_bytes = rest.checked_sub(buffers).ok_or_else(|| {
+        let mut cache_bytes = rest.checked_sub(buffers).ok_or_else(|| {
             Error::Config(format!(
                 "the step buffers of {buffers} bytes do not fit in the {rest} bytes left"
             ))
@@ -222,13 +261,39 @@ impl Config {
 
         let (layout, groups) = cache_layout(&specs, block_size, kv_cache_dtype)?;
         let bytes_per_block = layout.pool_block_bytes().ok_or_else(overflow)?;
-        let num_blocks = (cache_bytes / bytes_per_block as u64) as usize;
-        // A sequence holds two live state pages per state group, the page it keeps at a block
-        // boundary, and at least one key/value block.
         let pages = groups
             .iter()
             .try_fold(0usize, |n, g| n.checked_add(g.blocks_per_page))
             .ok_or_else(overflow)?;
+        let mut kv_connector = self.kv_connector.clone();
+        if let Some(ssd) = &self.local_ssd {
+            if kv_connector
+                .as_deref()
+                .is_some_and(|name| name != "local_ssd")
+            {
+                return Err(Error::Config(
+                    "local_ssd conflicts with another KV connector".into(),
+                ));
+            }
+            kv_connector = Some("local_ssd".into());
+            let slots = ssd.slots(bytes_per_block)?;
+            if slots <= pages as u64 {
+                return Err(Error::Config(
+                    "local_ssd must fit a KV block and its recurrent state".into(),
+                ));
+            }
+            let buffers = LocalSsdConfig::buffer_bytes(bytes_per_block).ok_or_else(overflow)?;
+            cache_bytes = cache_bytes.checked_sub(buffers as u64).ok_or_else(|| {
+                Error::Config("local_ssd transfer buffers do not fit in memory".into())
+            })?;
+        } else if kv_connector.as_deref() == Some("local_ssd") {
+            return Err(Error::Config(
+                "local_ssd needs a directory and capacity_bytes".into(),
+            ));
+        }
+        let num_blocks = (cache_bytes / bytes_per_block as u64) as usize;
+        // A sequence holds two live state pages per state group, the page it keeps at a block
+        // boundary, and at least one key/value block.
         let least_blocks = pages
             .checked_mul(3)
             .and_then(|n| n.checked_add(1))
@@ -262,7 +327,8 @@ impl Config {
         }
         Ok(EngineConfig {
             num_threads,
-            kv_connector: self.kv_connector.clone(),
+            kv_connector,
+            local_ssd: self.local_ssd.clone(),
             log_level,
             cache,
             scheduler: SchedulerConfig {

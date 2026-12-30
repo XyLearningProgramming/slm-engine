@@ -801,3 +801,86 @@ fn an_async_load_yields_the_forward_slot_and_holds_its_blocks_even_on_abort() {
         assert!(!engine.has_requests());
     }
 }
+
+fn ssd_config(dir: &tempfile::TempDir, ram: usize, disk: usize, local: bool) -> Config {
+    let mut cfg = config(ram + 32, None, local);
+    cfg.local_ssd = Some(slm_engine::LocalSsdConfig {
+        directory: dir.path().into(),
+        capacity_bytes: (disk * BLOCK_BYTES) as u64,
+    });
+    cfg
+}
+
+fn drain(core: &mut EngineCore) {
+    let start = std::time::Instant::now();
+    while core.has_requests() {
+        assert!(start.elapsed().as_secs() < 5, "connector did not drain");
+        assert!(core.step().unwrap().outputs.is_empty());
+    }
+}
+
+#[test]
+fn ssd_replays_a_prefix_larger_than_the_transfer_window_and_starts_cold_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ssd_config(&dir, 64, 40, false).resolve(&MockModel).unwrap();
+    assert_eq!(config.cache.num_blocks, 64);
+    assert_eq!(config.kv_connector.as_deref(), Some("local_ssd"));
+    let mut cold = core(64, None, false);
+    cold.add_request(request(0, vec![7; 125])).unwrap();
+    let expected = to_the_end(&mut cold, 0).0;
+    for _ in 0..2 {
+        let mut engine = EngineCore::new(Box::new(MockModel), config.clone()).unwrap();
+        engine.add_request(request(1, vec![7; 124])).unwrap();
+        assert_eq!(to_the_end(&mut engine, 1).1, 0);
+        assert!(engine.has_requests());
+        engine.add_request(request(2, vec![7; 125])).unwrap();
+        let (tokens, hits) = to_the_end(&mut engine, 2);
+        assert_eq!(tokens, expected);
+        assert_eq!(hits, 124);
+        drain(&mut engine);
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn ssd_recovers_a_prefix_after_ram_eviction_and_skips_an_oversized_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 16, 5, true).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    engine.add_request(request(1, vec![3; 12])).unwrap();
+    let expected = to_the_end(&mut engine, 1).0;
+    drain(&mut engine);
+    engine.add_request(request(2, vec![9; 44])).unwrap();
+    to_the_end(&mut engine, 2);
+    assert!(!engine.has_requests());
+    engine.add_request(request(3, vec![3; 13])).unwrap();
+    let (tokens, hits) = to_the_end(&mut engine, 3);
+    assert_eq!(hits, 12);
+    let mut cold = core(16, None, false);
+    cold.add_request(request(4, vec![3; 13])).unwrap();
+    assert_eq!(tokens, to_the_end(&mut cold, 4).0);
+    assert_ne!(tokens, expected);
+    drain(&mut engine);
+}
+
+#[test]
+fn ssd_requires_a_directory_a_complete_boundary_and_room_for_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    for capacity in [0, 2 * BLOCK_BYTES as u64, u64::MAX] {
+        let mut cfg = ssd_config(&dir, 16, 5, false);
+        cfg.local_ssd.as_mut().unwrap().capacity_bytes = capacity;
+        assert!(cfg.resolve(&MockModel).is_err());
+    }
+    let mut cfg = ssd_config(&dir, 16, 5, false);
+    cfg.kv_connector = Some("memory_store".into());
+    assert!(cfg.resolve(&MockModel).is_err());
+    assert!(
+        config(32, Some("local_ssd"), true)
+            .resolve(&MockModel)
+            .is_err()
+    );
+    assert!(ssd_config(&dir, 1, 5, false).resolve(&MockModel).is_err());
+    cfg.kv_connector = None;
+    cfg.local_ssd.as_mut().unwrap().directory.push("absent");
+    assert!(EngineCore::new(Box::new(MockModel), cfg.resolve(&MockModel).unwrap()).is_err());
+}

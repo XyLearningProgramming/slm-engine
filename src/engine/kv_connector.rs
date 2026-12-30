@@ -1,4 +1,5 @@
 mod base;
+mod local_ssd;
 mod memory_store;
 mod noop;
 mod registry;
