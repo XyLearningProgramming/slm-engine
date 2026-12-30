@@ -200,6 +200,9 @@ impl KVCacheCoordinator {
         drained
     }
 
+    /// The cached key/value blocks the sequence can resume from, the tokens they cover, and
+    /// the shared-prefix junction: the whole-block prefix found, longer than the resumable one
+    /// when the state at its end is missing. All zero without prefix caching.
     pub(crate) fn get_computed_blocks(&self, sequence: &Sequence) -> (BlockTable, usize, usize) {
         if !self.prefix_caching {
             return (Vec::new(), 0, 0);
