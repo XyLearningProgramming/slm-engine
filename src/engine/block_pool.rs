@@ -87,6 +87,7 @@ impl FreeQueue {
         self.len -= 1;
     }
 
+    #[cfg(test)]
     fn order(&self, blocks: &[Block]) -> Vec<usize> {
         let mut order = Vec::with_capacity(self.len);
         let mut current = self.head;
@@ -185,6 +186,8 @@ impl BlockPool {
         self.hashes.len()
     }
 
+    /// The free blocks in release order, the least recently released first.
+    #[cfg(test)]
     pub(super) fn free_order(&self) -> Vec<u32> {
         self.free
             .order(&self.blocks)
