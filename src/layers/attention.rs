@@ -75,21 +75,9 @@ impl GatedAttention {
         self.q.forward(&mut s.qg, x, tokens);
         self.k.forward(&mut s.k, x, tokens);
         self.v.forward(&mut s.v, x, tokens);
-        for i in 0..tokens {
-            for h in 0..self.n_heads {
-                self.q_norm
-                    .forward(&mut s.qg[i * s.q_row + h * 2 * hd..][..hd]);
-            }
-            for h in 0..self.n_kv_heads {
-                self.k_norm.forward(&mut s.k[i * s.kv_row + h * hd..][..hd]);
-            }
-            self.rope.apply_heads(
-                &mut s.qg[i * s.q_row..][..s.q_row],
-                &mut s.k[i * s.kv_row..][..s.kv_row],
-                hd,
-                ctx.positions[i],
-            );
-        }
+        self.q_norm.forward(&mut s.qg, 2 * hd);
+        self.k_norm.forward(&mut s.k, hd);
+        self.rope.apply(&mut s.qg, &mut s.k, ctx.positions, hd);
 
         let layout = caches.layout();
         let (k, v) = caches.kv(layer);

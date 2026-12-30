@@ -388,13 +388,18 @@ impl Model for Qwen35 {
         for (i, &token) in ctx.tokens.iter().enumerate() {
             embed.embed(&mut scratch.x[i * hidden..][..hidden], token);
         }
+        // The first layer's norm reads the embeddings; every later norm is fused with the add
+        // of the layer before it, as vLLM's fused_add_rms_norm, so the residual stream never
+        // meets a plain add and the normalized values are placed in `x`.
+        scratch.normed.copy_from_slice(&scratch.x);
+        blocks[0].attn_norm.forward(&mut scratch.normed, hidden);
         let mut kv_i = 0;
         let mut delta_i = 0;
-        for block in blocks.iter() {
-            for i in 0..tokens {
-                let normed = &mut scratch.normed[i * hidden..][..hidden];
-                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
-                block.attn_norm.forward(normed);
+        for (i, block) in blocks.iter().enumerate() {
+            if i > 0 {
+                block
+                    .attn_norm
+                    .forward_fused(&mut scratch.normed, &mut scratch.x);
             }
             match &block.mixer {
                 Mixer::Attention(a) => {
@@ -420,52 +425,33 @@ impl Model for Qwen35 {
                     delta_i += 1;
                 }
             }
-            for i in 0..tokens {
-                add(
-                    &mut scratch.x[i * hidden..][..hidden],
-                    &scratch.block_out[i * hidden..][..hidden],
-                );
-            }
-
-            for i in 0..tokens {
-                let normed = &mut scratch.normed[i * hidden..][..hidden];
-                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
-                block.post_norm.forward(normed);
-            }
+            block
+                .post_norm
+                .forward_fused(&mut scratch.block_out, &mut scratch.x);
             block
                 .ffn_up
-                .forward(&mut scratch.ffn_up, &scratch.normed, tokens);
+                .forward(&mut scratch.ffn_up, &scratch.block_out, tokens);
             block
                 .ffn_gate
-                .forward(&mut scratch.ffn_gate, &scratch.normed, tokens);
+                .forward(&mut scratch.ffn_gate, &scratch.block_out, tokens);
             for (g, &u) in scratch.ffn_gate.iter_mut().zip(&scratch.ffn_up) {
                 *g = kernels::silu(*g) * u;
             }
             block
                 .ffn_down
-                .forward(&mut scratch.block_out, &scratch.ffn_gate, tokens);
-            for i in 0..tokens {
-                add(
-                    &mut scratch.x[i * hidden..][..hidden],
-                    &scratch.block_out[i * hidden..][..hidden],
-                );
-            }
+                .forward(&mut scratch.normed, &scratch.ffn_gate, tokens);
         }
+        // The final norm fuses the last layer's add, and the rows that get logits are gathered
+        // from what it normalized.
+        output_norm.forward_fused(&mut scratch.normed, &mut scratch.x);
         let rows = ctx.logits_indices.len();
         if rows > 0 {
-            let selected = &mut scratch.normed[..rows * hidden];
+            let selected = &mut scratch.block_out[..rows * hidden];
             for (row, &index) in selected.chunks_exact_mut(hidden).zip(ctx.logits_indices) {
-                row.copy_from_slice(&scratch.x[index as usize * hidden..][..hidden]);
-                output_norm.forward(row);
+                row.copy_from_slice(&scratch.normed[index as usize * hidden..][..hidden]);
             }
             embed.logits(logits, selected, rows);
         }
-    }
-}
-
-fn add(x: &mut [f32], o: &[f32]) {
-    for (v, o) in x.iter_mut().zip(o) {
-        *v += o;
     }
 }
 

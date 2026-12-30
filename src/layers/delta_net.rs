@@ -103,14 +103,9 @@ impl GatedDeltaNet {
             ctx.queries,
             caches.state_pages(state, ctx),
         );
-        for (head, gate) in
-            s.o.chunks_exact_mut(self.head_dim)
-                .zip(s.z.chunks_exact(self.head_dim))
-        {
-            self.norm.forward(head);
-            for (value, &z) in head.iter_mut().zip(gate) {
-                *value *= kernels::silu(z);
-            }
+        self.norm.forward(&mut s.o, self.head_dim);
+        for (value, &z) in s.o.iter_mut().zip(&s.z) {
+            *value *= kernels::silu(z);
         }
         self.out.forward(out, &s.o, ctx.tokens.len());
     }
