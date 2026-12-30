@@ -703,3 +703,101 @@ fn replay_after_odd_and_even_steps_matches_running_alone() {
         }
     }
 }
+
+/// Keep a load in flight across two executor steps, then report a failed read.
+#[derive(Default)]
+struct DelayedLoad {
+    polls: usize,
+}
+
+impl kv_connector::SchedulerConnector for DelayedLoad {
+    fn get_num_new_matched_tokens(
+        &mut self,
+        id: u64,
+        hashes: &[slm_engine::engine::BlockHash],
+        _: usize,
+    ) -> kv_connector::Matched {
+        if id == 1 && !hashes.is_empty() {
+            kv_connector::Matched::Tokens(4)
+        } else {
+            kv_connector::Matched::None
+        }
+    }
+
+    fn load_async(&self) -> bool {
+        true
+    }
+
+    fn schedule_load(&mut self, id: u64, blocks: Vec<kv_connector::BlockRef>) {
+        assert_eq!(id, 1);
+        assert_eq!(blocks.len(), 3);
+        self.polls = 3;
+    }
+
+    fn get_finished(&mut self) -> Vec<kv_connector::LoadResult> {
+        if self.polls == 0 {
+            return Vec::new();
+        }
+        self.polls -= 1;
+        if self.polls == 0 {
+            vec![kv_connector::LoadResult {
+                request_id: 1,
+                success: false,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn request_finished(&mut self, _: u64, _: &[kv_connector::BlockRef]) -> bool {
+        false
+    }
+    fn build_connector_meta(&mut self) -> kv_connector::ConnectorMeta {
+        Default::default()
+    }
+    fn saves_done(&mut self, _: &[u64]) -> Vec<u64> {
+        Vec::new()
+    }
+    fn has_pending_saves(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_async_load_yields_the_forward_slot_and_holds_its_blocks_even_on_abort() {
+    kv_connector::register("delayed_load", |_| {
+        Ok((
+            Box::<DelayedLoad>::default(),
+            Box::new(kv_connector::NoopConnector),
+        ))
+    });
+    for abort in [false, true] {
+        let mut cfg = config(16, Some("delayed_load"), true);
+        cfg.max_num_seqs = Some(1);
+        let mut engine =
+            EngineCore::new(Box::new(MockModel), cfg.resolve(&MockModel).unwrap()).unwrap();
+        engine.add_request(request(1, vec![1; 5])).unwrap();
+        engine.add_request(request(2, vec![2])).unwrap();
+        for step in 0..2 {
+            let out = engine.step().unwrap().outputs;
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].request_id, 2);
+            if step == 0 && abort {
+                engine.abort_requests(&[1]);
+            }
+            assert!(engine.add_request(request(1, vec![3])).is_err());
+        }
+        assert!(engine.has_requests());
+        assert!(engine.step().unwrap().outputs.is_empty());
+        if abort {
+            assert!(!engine.has_requests());
+            engine.add_request(request(1, vec![3])).unwrap();
+            assert_eq!(to_the_end(&mut engine, 1).1, 0);
+        } else {
+            let mut cold = core(16, None, false);
+            cold.add_request(request(1, vec![1; 5])).unwrap();
+            assert_eq!(to_the_end(&mut engine, 1), to_the_end(&mut cold, 1));
+        }
+        assert!(!engine.has_requests());
+    }
+}

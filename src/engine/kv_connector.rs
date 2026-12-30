@@ -8,6 +8,7 @@ pub use base::BlockRef;
 pub use base::ConnectorFactory;
 pub use base::ConnectorMeta;
 pub use base::ConnectorPair;
+pub use base::LoadResult;
 pub use base::Matched;
 pub use base::SchedulerConnector;
 pub use base::WorkerConnector;

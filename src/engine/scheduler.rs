@@ -6,6 +6,7 @@ use crate::engine::sequence::Sequence;
 use crate::engine::sequence::SequenceStatus;
 use crate::error::Error;
 use crate::error::Result;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 
 /// One scheduled sequence in a batch. A position at or past `known` reads the token the step
@@ -56,6 +57,9 @@ pub struct Scheduler {
     config: SchedulerConfig,
     waiting: VecDeque<usize>,
     running: Vec<usize>,
+    // Like vLLM's WAITING_FOR_REMOTE_KVS, these own blocks but no forward slot.
+    loading: HashMap<u64, usize>,
+    loaded: VecDeque<usize>,
 }
 
 impl Scheduler {
@@ -64,6 +68,8 @@ impl Scheduler {
             config,
             waiting: VecDeque::new(),
             running: Vec::new(),
+            loading: HashMap::new(),
+            loaded: VecDeque::new(),
         }
     }
 
@@ -72,12 +78,48 @@ impl Scheduler {
     }
 
     pub fn remove(&mut self, index: usize) {
+        self.loaded.retain(|&i| i != index);
         self.waiting.retain(|&i| i != index);
         self.running.retain(|&i| i != index);
     }
 
     pub fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.running.is_empty()
+        self.waiting.is_empty()
+            && self.running.is_empty()
+            && self.loading.is_empty()
+            && self.loaded.is_empty()
+    }
+
+    pub(super) fn has_pending_loads(&self) -> bool {
+        !self.loading.is_empty()
+    }
+
+    pub(super) fn held_for_load(&self, id: u64) -> bool {
+        self.loading.contains_key(&id)
+    }
+
+    pub(super) fn finish_load(
+        &mut self,
+        id: u64,
+        success: bool,
+        sequences: &mut [Sequence],
+        cache: &mut KVCacheManager,
+    ) -> Result<usize> {
+        let index = self
+            .loading
+            .remove(&id)
+            .ok_or_else(|| Error::Cache("unexpected connector load completion".into()))?;
+        let seq = &mut sequences[index];
+        if !seq.is_finished() {
+            if success {
+                self.loaded.push_back(index);
+            } else {
+                cache.free_sequence(seq);
+                seq.load_failed = true;
+                self.waiting.push_front(index);
+            }
+        }
+        Ok(index)
     }
 
     /// Running sequences come first in arrival order, then waiting ones are admitted, all within
@@ -130,38 +172,62 @@ impl Scheduler {
         // Leave deferred requests in arrival order and probe each at most once per pass.
         let mut deferred = 0;
         while budget > 0 && self.running.len() < self.config.max_num_seqs {
-            let Some(&index) = self.waiting.get(deferred) else {
-                break;
-            };
-            let seq = &mut sequences[index];
-            if seq.block_size == 0 {
-                seq.set_block_size(cache.block_size());
-            }
-            let (hits, local, junction) = cache.get_computed_blocks(seq);
-            let usable = (seq.tokens() - 1) / cache.block_size();
-            let hashes = &seq.block_hashes()[..usable];
-            let external = match connector.get_num_new_matched_tokens(seq.request_id, hashes, local)
-            {
-                Matched::Pending => {
-                    output.waiting_for_connector = true;
+            // Loaded requests already own their reservations. They can run even if
+            // the first waiting request cannot acquire any blocks.
+            let index = if let Some(index) = self.loaded.pop_front() {
+                index
+            } else {
+                let Some(&index) = self.waiting.get(deferred) else {
+                    break;
+                };
+                let seq = &mut sequences[index];
+                if seq.block_size == 0 {
+                    seq.set_block_size(cache.block_size());
+                }
+                let (hits, local, junction) = cache.get_computed_blocks(seq);
+                let usable = (seq.tokens() - 1) / cache.block_size();
+                let hashes = &seq.block_hashes()[..usable];
+                let matched = if seq.load_failed {
+                    Matched::None
+                } else {
+                    connector.get_num_new_matched_tokens(seq.request_id, hashes, local)
+                };
+                let external = match matched {
+                    Matched::Pending => {
+                        output.waiting_for_connector = true;
+                        deferred += 1;
+                        continue;
+                    }
+                    Matched::None => 0,
+                    Matched::Tokens(n) => n,
+                };
+                if !external.is_multiple_of(cache.block_size())
+                    || external > usable * cache.block_size() - local
+                {
+                    return Err(Error::Cache("invalid connector prefix length".into()));
+                }
+                if external > 0
+                    && connector.load_async()
+                    && self.loading.len() >= self.config.max_num_seqs
+                {
                     deferred += 1;
                     continue;
                 }
-                Matched::None => 0,
-                Matched::Tokens(n) => n,
+                if !cache.admit(seq, hits, external) {
+                    break;
+                }
+                self.waiting.remove(deferred);
+                seq.shared_prefix_boundary = junction;
+                if external > 0 {
+                    connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
+                    if connector.load_async() {
+                        self.loading.insert(seq.request_id, index);
+                        continue;
+                    }
+                }
+                index
             };
-            if !external.is_multiple_of(cache.block_size())
-                || external > usable * cache.block_size() - local
-            {
-                return Err(Error::Cache("invalid connector prefix length".into()));
-            }
-            if !cache.admit(seq, hits, external) {
-                break;
-            }
-            seq.shared_prefix_boundary = junction;
-            if external > 0 {
-                connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
-            }
+            let seq = &mut sequences[index];
             let count = self.chunk_size(
                 seq,
                 cache,
@@ -170,7 +236,6 @@ impl Scheduler {
                 budget,
                 !self.running.is_empty(),
             );
-            self.waiting.remove(deferred);
             self.running.push(index);
             seq.status = SequenceStatus::Running;
             output.num_scheduled_tokens.push((index, count));

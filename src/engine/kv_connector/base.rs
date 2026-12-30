@@ -66,6 +66,13 @@ pub enum Matched {
     Pending,
 }
 
+/// An asynchronous load has stopped writing to its private destinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadResult {
+    pub request_id: u64,
+    pub success: bool,
+}
+
 /// The work the scheduler side hands the executor side with a batch: blocks to fill from the store
 /// before the model reads them, and finished requests whose blocks to store.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -99,6 +106,21 @@ pub trait SchedulerConnector: Send {
     /// The blocks of a request that the executor fills from the store.
     fn schedule_load(&mut self, request_id: u64, blocks: Vec<BlockRef>);
 
+    /// Defer the first forward until `get_finished` reports the load, as in vLLM v1.
+    fn load_async(&self) -> bool {
+        false
+    }
+
+    /// Drain completed loads, including failures and requests aborted during transfer.
+    fn get_finished(&mut self) -> Vec<LoadResult> {
+        Vec::new()
+    }
+
+    /// Whether an otherwise idle executor can advance outstanding transfers.
+    fn needs_worker(&self) -> bool {
+        true
+    }
+
     /// A request finished. Returns whether the connector takes its blocks: they then stay in
     /// the pool until the executor stored them, which the core learns from `saves_done`.
     fn request_finished(&mut self, request_id: u64, blocks: &[BlockRef]) -> bool;
@@ -106,8 +128,7 @@ pub trait SchedulerConnector: Send {
     /// The work for the executor's next batch; what was handed over leaves this side.
     fn build_connector_meta(&mut self) -> ConnectorMeta;
 
-    /// The executor stored the blocks of these requests, so the pool may reuse them; returns
-    /// the requests whose blocks were taken and are now released.
+    /// Return the holds to release, including asynchronous saves that finished or failed.
     fn saves_done(&mut self, request_ids: &[u64]) -> Vec<u64>;
 
     /// Whether finished requests are waiting for their blocks to be stored.
@@ -115,15 +136,15 @@ pub trait SchedulerConnector: Send {
 }
 
 /// The executor's half of a connector, as vLLM v1's connector in the worker role; it runs on the
-/// executor's thread, beside the cache bytes. Both operations finish before they return.
+/// executor's thread, beside the cache bytes. Only this thread can access the pool.
 pub trait WorkerConnector: Send {
     /// Takes the work of the next batch.
     fn bind_connector_meta(&mut self, meta: ConnectorMeta);
 
-    /// Fills the pool blocks of the batch's loads from the store, before the model reads them.
+    /// Finish synchronous loads before forward. Asynchronous loads have no row in this batch.
     fn start_load_kv(&mut self, bytes: &mut KVBytes) -> Result<()>;
 
-    /// Stores the finished requests' blocks into the store; returns the requests stored.
+    /// Submit saves and return any completed request IDs. A transfer can span batches.
     fn wait_for_save(&mut self, bytes: &KVBytes) -> Result<Vec<u64>>;
 }
 
