@@ -134,6 +134,13 @@ Conventions:
 - Like vLLM's UMBP connector, `memory_store` checks residency before taking a save. It skips stored and pending keys, including individual state fragments, and declines an empty save. A pending state fragment counts for lookup even when the KV is already stored.
 - `Config::kv_connector` names a connector from the registry that `kv_connector::register` fills; no name is the no-op connector. `memory_store`, a store in this process, is built in; a connector for a store outside the process is not built.
 
+### Local SSD connector (in progress, outside the numbered phases)
+
+- Add an opt-in `local_ssd` connector with an explicit directory and byte limit. Give each engine one private temporary file, bounded in whole pool blocks. A new engine starts cold. Keep the default connector disabled. The working set and context length still have to fit in RAM.
+- Save full computed blocks and the last complete recurrent checkpoint on normal request completion. Prefer RAM on reuse. A disk hit needs the missing contiguous KV suffix and all state fragments at its end. Keep the last token for a fresh forward. Skip oversized saves and recompute on failed reads.
+- Follow vLLM v1's `vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py` (`get_finished`) and `vllm/v1/core/sched/scheduler.py` (`WAITING_FOR_REMOTE_KVS`). Hold destinations until completion, including after abort, and keep unrelated rows runnable. Existing synchronous connectors retain their behavior.
+- vLLM's `vllm/v1/kv_offload/tiering/fs/manager.py` can share files between processes. Here one engine owns the index and file so model identity and cache layout cannot mix across engines. Run file I/O off the scheduler and executor threads, bound transfer staging, and keep the runner as the sole owner of `KVBytes`.
+
 ### Files and tokenizer
 - A model file is a local GGUF path, used as it is, or `owner/repo:file.gguf` or `owner/repo@commit:file.gguf`, downloaded once into the Hugging Face cache and reused. Tests use `models::qwen35::MODEL_QWEN3_5_0_8B`, pinned to one commit.
 - `Tokenizer::from_gguf` builds a byte-level BPE tokenizer (`encode`, `decode`) from the file's tokenizer metadata and the splitting rule named in `tokenizer.ggml.pre`; `tokenizer.rs` keeps the table of rules (`qwen35` only), because the GGUF stores the rule's name and not the rule. Chat templates are rendered by the caller.
