@@ -467,12 +467,7 @@ impl Coordinator {
             {
                 // The junction's state is shared, not the sequence's to replace: the
                 // sequence's bookkeeping of its previous checkpoint is left as it was.
-                self.recurrent.keep_shared_checkpoint(
-                    &mut self.pool,
-                    hash,
-                    step,
-                    &mut sequence.state,
-                );
+                self.keep_shared_checkpoint(hash, step, &mut sequence.state);
             } else {
                 self.keep_checkpoint(hash, step, &mut sequence.state, &mut sequence.checkpoint);
             }

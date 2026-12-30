@@ -99,14 +99,8 @@ impl KVCacheManager {
             .keep_checkpoint(hash, step, states, previous);
     }
 
-    /// Keeps the pages a step wrote under the junction's hash, as a shared-prefix checkpoint
-    /// the publishing sequence's next boundary does not retire.
-    pub fn keep_shared_checkpoint(
-        &mut self,
-        hash: BlockHash,
-        step: usize,
-        states: &mut [StateBlocks],
-    ) {
+    #[cfg(test)]
+    fn keep_shared_checkpoint(&mut self, hash: BlockHash, step: usize, states: &mut [StateBlocks]) {
         self.coordinator.keep_shared_checkpoint(hash, step, states);
     }
 
