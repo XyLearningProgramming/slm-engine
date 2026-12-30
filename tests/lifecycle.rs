@@ -25,6 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 struct Script {
     pause: Option<(Sender<()>, Receiver<()>)>,
     equal_logits: bool,
+    /// Adds one recurrent state group of a single 64-byte page, one pool block.
+    state: bool,
 }
 
 impl Model for Script {
@@ -39,11 +41,18 @@ impl Model for Script {
     }
 
     fn cache_specs(&self) -> Vec<CacheSpec> {
-        vec![CacheSpec::FullAttention {
+        let mut specs = vec![CacheSpec::FullAttention {
             layers: 1,
             kv_heads: 1,
             head_dim: 4,
-        }]
+        }];
+        if self.state {
+            specs.push(CacheSpec::RecurrentState {
+                layers: 1,
+                bytes_per_sequence: 64,
+            });
+        }
+        specs
     }
 
     fn forward(&mut self, ctx: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
@@ -247,6 +256,61 @@ fn sampling_uses_the_same_draws_inline_and_with_lookahead() {
         }
     }
     assert_eq!(actual, [expected.clone(), expected]);
+    shutdown(client, thread);
+}
+
+#[test]
+fn a_prompt_the_pool_cannot_serve_alone_is_refused_before_the_queue() {
+    let mut config = config();
+    // 20 blocks hold (20 − 2 live pages of one block) × 4 tokens for one sequence.
+    config.cache.num_blocks = 20;
+    let (client, outputs, thread) = EngineCore::start(
+        Box::new(Script {
+            state: true,
+            ..Script::default()
+        }),
+        config,
+    )
+    .unwrap();
+    // 73 tokens need 19 key/value blocks and 2 of state, more than the pool holds, and
+    // would starve the scheduler to death; admission refuses it before it is queued.
+    let mut req = request(0, 1, 1);
+    req.prompt_token_ids = vec![1; 73];
+    assert!(client.add_request(req).is_err());
+    client.add_request(request(1, 1, 4)).unwrap();
+    let row = &receive(&outputs)[0];
+    assert_eq!(row.request_id, 1);
+    shutdown(client, thread);
+}
+
+#[test]
+fn a_sequence_ends_at_the_derived_length_and_the_core_stays_ready() {
+    let mut config = config();
+    config.cache.num_blocks = 20;
+    // The derived bound: (20 blocks − 2 live pages of one block) × 4 tokens.
+    config.scheduler.max_model_len = 72;
+    let (client, outputs, thread) = EngineCore::start(
+        Box::new(Script {
+            state: true,
+            ..Script::default()
+        }),
+        config,
+    )
+    .unwrap();
+    client.add_request(request(0, 1, 71)).unwrap();
+    let mut reason = None;
+    while reason.is_none() {
+        for row in receive(&outputs) {
+            assert_eq!(row.request_id, 0);
+            reason = row.finish_reason;
+        }
+    }
+    assert_eq!(reason, Some(FinishReason::Length));
+    // The pool was exactly full at the end; the core still takes work.
+    client.add_request(request(1, 2, 1)).unwrap();
+    let row = &receive(&outputs)[0];
+    assert_eq!(row.request_id, 1);
+    assert_eq!(row.new_token_ids, vec![2]);
     shutdown(client, thread);
 }
 

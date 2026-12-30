@@ -196,6 +196,28 @@ impl Config {
             )));
         }
 
+        // One sequence alone holds this many tokens: its key/value blocks and two live state
+        // pages per group. The page kept at a boundary is reclaimed under pressure, so it
+        // never decides whether a sequence can run.
+        let single = pages
+            .checked_mul(2)
+            .and_then(|state| num_blocks.checked_sub(state))
+            .and_then(|blocks| blocks.checked_mul(block_size))
+            .ok_or_else(overflow)?;
+        let max_model_len = match self.max_model_len {
+            Some(len) if len as usize > single => {
+                return Err(Error::Config(format!(
+                    "max_model_len {len} is above the {single} tokens one sequence holds in this pool"
+                )));
+            }
+            _ => max_model_len.min(single as u32),
+        };
+        if max_model_len < 2 {
+            return Err(Error::Config(
+                "max_model_len must leave room for a generated token".into(),
+            ));
+        }
+
         let available = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -328,10 +350,56 @@ mod tests {
         assert!(config.scheduler.max_num_batched_tokens >= 16, "{config:?}");
         // Four sequences hold 1,300 blocks; the pool has a little room left.
         assert!(config.cache.num_blocks >= 1_300, "{config:?}");
-        assert_eq!(config.scheduler.max_model_len, 262_144);
+        // One sequence holds the pool minus two live pages per group (18 groups of
+        // 6 blocks); the page kept at a boundary is reclaimed under pressure.
+        assert_eq!(
+            config.scheduler.max_model_len as usize,
+            (config.cache.num_blocks - 2 * 18 * 6) * 16
+        );
         assert_eq!(config.scheduler.max_num_seqs, 4);
         assert_eq!(config.scheduler.long_prefill_token_threshold, 8);
         assert!(config.num_threads >= 1);
+    }
+
+    #[test]
+    fn one_sequence_capacity_derives_and_limits_max_model_len() {
+        // A model small enough that the 64 MiB runtime allowance decides the pool.
+        let tiny = Fake(
+            ModelInfo {
+                context_length: 8192,
+                eos_token_id: 3,
+                vocab_size: 16,
+                step_bytes_per_token: 16,
+                model_bytes: 0,
+            },
+            vec![CacheSpec::FullAttention {
+                layers: 1,
+                kv_heads: 1,
+                head_dim: 2,
+            }],
+        );
+        let memory = Config {
+            memory_limit_bytes: Some(74_600_000),
+            max_num_batched_tokens: Some(4),
+            ..Config::default()
+        };
+        // No state groups, so every block holds key/value rows.
+        let config = memory.resolve(&tiny).unwrap();
+        let capacity = config.cache.num_blocks * config.cache.block_size;
+        assert_eq!(config.scheduler.max_model_len as usize, capacity);
+        assert!((2..8192).contains(&capacity), "{config:?}");
+        let error = Config {
+            max_model_len: Some(4096),
+            ..memory
+        }
+        .resolve(&tiny)
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("4096") && error.contains(&capacity.to_string()),
+            "{error}"
+        );
     }
 
     #[test]
