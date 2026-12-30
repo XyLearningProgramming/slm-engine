@@ -308,3 +308,56 @@ fn four_selected_rows_equal_their_individual_logits() {
         );
     }
 }
+
+#[test]
+fn steps_with_zero_and_one_sampled_rows_match_one_token_at_a_time() {
+    let (prompt, _) = prompt_ids();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    // A prompt chunk that does not reach the sequence's last token samples no row: every step
+    // but the last of a chunked run, and every step but the last of a one-token run.
+    let mut logits = Vec::new();
+    for budget in [1, 2] {
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
+        let config = Config {
+            memory_limit_bytes: Some(1 << 30),
+            max_num_batched_tokens: Some(budget),
+            max_num_seqs: Some(1),
+            ..Config::default()
+        }
+        .resolve(model.as_ref())
+        .unwrap();
+        let mut runner = Runner::new(model, config).unwrap();
+        let mut sequence = sequence(prompt.clone());
+        let mut remaining = sequence.num_prompt_tokens();
+        let mut last = None;
+        while remaining > 0 {
+            let count = remaining.min(budget);
+            let done = step(
+                &mut runner,
+                std::slice::from_mut(&mut sequence),
+                &[(0, count)],
+            );
+            if remaining > count {
+                assert!(
+                    done.is_empty(),
+                    "a step that samples no row returned {done:?}"
+                );
+            } else {
+                assert_eq!(done.len(), 1);
+                last = Some(done[0].1);
+            }
+            remaining -= count;
+        }
+        let prompt_logits = runner
+            .logits(last.expect("the last chunk samples"))
+            .to_vec();
+        sequence.push(greedy(&prompt_logits));
+        let done = step(&mut runner, std::slice::from_mut(&mut sequence), &[(0, 1)]);
+        assert_eq!(done.len(), 1);
+        logits.push((prompt_logits, runner.logits(done[0].1).to_vec()));
+    }
+    assert_eq!(logits[0].0, logits[1].0, "the prompt's logits differ");
+    assert_eq!(logits[0].1, logits[1].1, "the next token's logits differ");
+}
