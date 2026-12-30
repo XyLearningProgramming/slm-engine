@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// What a request's outputs hold, as vLLM's `RequestOutputKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOutputKind {
@@ -26,6 +28,27 @@ pub struct SamplingParams {
     pub include_stop_str_in_output: bool,
 }
 
+/// Settings used by the scheduler and sampler. Token stops are shared across
+/// batches. Text stops and output formatting belong to the front end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingMetadata {
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub ignore_eos: bool,
+    pub stop_token_ids: Arc<[u32]>,
+}
+
+impl From<SamplingParams> for SamplingMetadata {
+    fn from(params: SamplingParams) -> Self {
+        Self {
+            temperature: params.temperature,
+            max_tokens: params.max_tokens,
+            ignore_eos: params.ignore_eos,
+            stop_token_ids: params.stop_token_ids.into(),
+        }
+    }
+}
+
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
@@ -38,6 +61,30 @@ impl Default for SamplingParams {
             stop_token_ids: Vec::new(),
             include_stop_str_in_output: false,
         }
+    }
+}
+
+impl SamplingParams {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        use crate::Error;
+
+        if !self.temperature.is_finite() {
+            return Err(Error::Sampling("temperature must be finite".into()));
+        }
+        if self.temperature < 0.0 {
+            return Err(Error::Sampling(
+                "temperature is below 0; use 0 for the most likely token".into(),
+            ));
+        }
+        if self.max_tokens == 0 {
+            return Err(Error::Sampling("max_tokens must be positive".into()));
+        }
+        if self.stop.iter().any(String::is_empty) {
+            return Err(Error::Sampling(
+                "stop cannot contain an empty string".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -56,13 +103,16 @@ impl Rng {
         self.0
     }
 
-    pub fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+    pub(crate) fn split(&mut self) -> Self {
+        let mut z = self.next_u64();
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
+        Self(z)
+    }
+
+    pub fn next_f64(&mut self) -> f64 {
+        (self.split().0 >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 

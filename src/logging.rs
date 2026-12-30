@@ -1,6 +1,7 @@
-//! The engine logs through the `log` facade, as vLLM's modules log through `vllm.logger`: a
-//! component logs with `debug!` and checks no setting. `Config::log_level` says how much an
-//! engine logs, and the program that runs it decides where the lines go.
+//! The engine logs through the `log` facade, as vLLM's modules log through `vllm.logger`:
+//! the only lines are the engine's own, gated on `Config::log_level`, so a default engine
+//! stays silent even under a host that logs debug. The program that runs it decides where
+//! the lines go.
 
 use log::LevelFilter;
 use log::Log;

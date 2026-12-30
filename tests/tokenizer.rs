@@ -44,6 +44,13 @@ fn tokenizer_matches_llama_cpp() {
 
         if !special_tokens.iter().any(|token| text.contains(token)) {
             assert_eq!(
+                encoded
+                    .iter()
+                    .map(|&id| tokenizer.token_bytes(id).unwrap())
+                    .sum::<usize>(),
+                text.len()
+            );
+            assert_eq!(
                 tokenizer.decode(&encoded).unwrap(),
                 text,
                 "decode: {text:?}"

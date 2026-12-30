@@ -2,6 +2,7 @@ use clap::Parser;
 use clap::Subcommand;
 use slm_engine::LevelFilter;
 use slm_engine::config::Config;
+use slm_engine::config::cgroup_memory_limit;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::error::Result;
 use slm_engine::gguf::Gguf;
@@ -86,7 +87,7 @@ fn generate(
     // The header holds the tokenizer strings (32 MiB) and nothing reads it past this point.
     drop(gguf);
     let config = Config {
-        memory_limit_bytes: Some(MEMORY_LIMIT_BYTES),
+        memory_limit_bytes: cgroup_memory_limit().or(Some(MEMORY_LIMIT_BYTES)),
         log_level: Some(log_level),
         ..Config::default()
     };

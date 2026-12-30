@@ -6,6 +6,8 @@ pub struct ForwardContext<'a> {
     pub positions: &'a [u32],
     /// `[B+1]`: where each of the `B` sequences' tokens start in `tokens`.
     pub queries: &'a [u32],
+    /// Physical KV row for each packed token, shared across attention layers.
+    pub slot_mapping: &'a [usize],
     /// `[B]`: each sequence's length after this step.
     pub seq_lens: &'a [u32],
     /// `[B][L]`: each sequence's key/value block table, padded to `L` entries.

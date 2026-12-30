@@ -6,13 +6,21 @@ use crate::sampling::SamplingParams;
 /// Picks the next token from one sequence's logits: the most likely at temperature 0, else a random one
 /// by the softmax at that temperature.
 pub fn sample(logits: &[f32], params: &SamplingParams, rng: &mut Rng) -> Result<u32> {
+    sample_with_temperature(logits, params.temperature, rng)
+}
+
+pub(crate) fn sample_with_temperature(
+    logits: &[f32],
+    temperature: f32,
+    rng: &mut Rng,
+) -> Result<u32> {
     assert!(!logits.is_empty());
-    if params.temperature < 0.0 {
+    if temperature < 0.0 {
         return Err(Error::Sampling(
             "temperature is below 0; use 0 for the most likely token".into(),
         ));
     }
-    if params.temperature == 0.0 {
+    if temperature == 0.0 {
         let mut best = 0;
         let mut best_logit = f32::NEG_INFINITY;
         for (i, &logit) in logits.iter().enumerate() {
@@ -26,7 +34,7 @@ pub fn sample(logits: &[f32], params: &SamplingParams, rng: &mut Rng) -> Result<
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let weights: Vec<f64> = logits
         .iter()
-        .map(|&logit| ((logit as f64 - max as f64) / params.temperature as f64).exp())
+        .map(|&logit| ((logit as f64 - max as f64) / temperature as f64).exp())
         .collect();
     let total: f64 = weights.iter().sum();
     let mut pick = rng.next_f64() * total;

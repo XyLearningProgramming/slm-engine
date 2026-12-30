@@ -1,13 +1,14 @@
+use crate::engine::context::ForwardContext;
 use crate::error::Error;
 use crate::error::Result;
 use crate::kernels::KvLayout;
+use crate::kernels::StepPages;
 use crate::kernels::as_f32;
 use std::mem::size_of;
 
 /// One recurrent state group. A pool block has two halves, key pages and value pages, and a group
 /// reads its state as equally sized pieces, some in each half; a layer's state runs through its pieces.
-#[derive(Clone)]
-pub(super) struct StateGroup {
+pub(crate) struct StateGroup {
     /// 32-bit floats of one sequence's state in one layer.
     floats: usize,
     piece_floats: usize,
@@ -15,7 +16,7 @@ pub(super) struct StateGroup {
     /// Pieces one layer's slot in a block counts.
     pieces_per_layer: usize,
     /// Pool blocks one state page spans.
-    pub(super) blocks_per_page: usize,
+    pub(crate) blocks_per_page: usize,
 }
 
 /// The layout of one recurrent state group in a pool block of `bytes_per_block` bytes.
@@ -24,10 +25,17 @@ pub(super) fn state_group(
     bytes_per_sequence: usize,
     bytes_per_block: usize,
 ) -> Result<StateGroup> {
+    if layers == 0
+        || bytes_per_sequence == 0
+        || !bytes_per_sequence.is_multiple_of(size_of::<f32>())
+        || bytes_per_block < 2
+    {
+        return Err(Error::Cache("empty recurrent state layout".into()));
+    }
     let slot = bytes_per_block / layers;
     let half = bytes_per_block / 2;
     let piece = slot.min(half);
-    if bytes_per_block == 0
+    if piece == 0
         || slot * layers != bytes_per_block
         || !half.is_multiple_of(piece)
         || !slot.is_multiple_of(piece)
@@ -55,6 +63,8 @@ pub struct KVBytes {
     bytes_per_block: usize,
     groups: Vec<StateGroup>,
     pool: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    order: Vec<usize>,
 }
 
 impl KVBytes {
@@ -69,6 +79,8 @@ impl KVBytes {
             bytes_per_block,
             groups,
             pool: vec![0u8; num_blocks * bytes_per_block],
+            ranges: Vec::new(),
+            order: Vec::new(),
         }
     }
 
@@ -78,6 +90,8 @@ impl KVBytes {
             bytes_per_block: self.bytes_per_block,
             groups: &self.groups,
             pool: &mut self.pool,
+            ranges: &mut self.ranges,
+            order: &mut self.order,
         }
     }
 
@@ -128,6 +142,8 @@ pub struct CacheStore<'a> {
     bytes_per_block: usize,
     groups: &'a [StateGroup],
     pool: &'a mut [u8],
+    ranges: &'a mut Vec<(usize, usize)>,
+    order: &'a mut Vec<usize>,
 }
 
 impl CacheStore<'_> {
@@ -154,7 +170,10 @@ impl CacheStore<'_> {
         piece: usize,
     ) -> Option<(usize, usize)> {
         let group = &self.groups[group];
-        let floats = (group.floats - group.piece_floats * piece).min(group.piece_floats);
+        let floats = group
+            .floats
+            .checked_sub(group.piece_floats * piece)?
+            .min(group.piece_floats);
         if floats == 0 {
             return None;
         }
@@ -168,62 +187,98 @@ impl CacheStore<'_> {
         Some((start, floats * size_of::<f32>()))
     }
 
-    /// The recurrent state of layer `layer` in two state pages of group `group`, the first returned for
-    /// the first page; a page's pieces come in the order of the layer's state.
-    pub fn state_pair(
-        &mut self,
-        group: usize,
-        layer: usize,
-        read: &[u32],
-        write: &[u32],
-    ) -> (Vec<&mut [f32]>, Vec<&mut [f32]>) {
-        assert_ne!(
-            read, write,
-            "a sequence reads and writes different state pages"
-        );
-        let pieces_per_page = self.groups[group].pieces_per_layer * read.len();
-        let mut ranges = Vec::with_capacity(2 * pieces_per_page);
-        for page in [read, write] {
-            for (block_index, &block) in page.iter().enumerate() {
-                let first = block_index * self.groups[group].pieces_per_layer;
-                for piece in first..first + self.groups[group].pieces_per_layer {
-                    if let Some(range) = self.piece_range(group, layer, block, piece) {
-                        ranges.push(range);
+    /// Every sequence's state pages of state group `group` for layer `layer`, as one step
+    /// holds them: the page each sequence reads before the step and the page it writes, lent
+    /// together so a page several sequences read is one shared set of pieces while each write
+    /// page stays one sequence's.
+    pub fn state_pages(&mut self, state: (usize, usize), ctx: &ForwardContext) -> StepPages<'_> {
+        let (group, layer) = state;
+        let pieces_per_layer = self.groups[group].pieces_per_layer;
+        let sequences = ctx.sequences();
+        // Per sequence, the read page's ranges then the write page's, in the layer's state order.
+        self.ranges.clear();
+        for seq in 0..sequences {
+            let (read, write) = ctx.state_blocks_of(seq, group);
+            assert_ne!(
+                read, write,
+                "a sequence reads and writes different state pages"
+            );
+            for page in [read, write] {
+                for (block_index, &block) in page.iter().enumerate() {
+                    let first = block_index * pieces_per_layer;
+                    for piece in first..first + pieces_per_layer {
+                        if let Some(range) = self.piece_range(group, layer, block, piece) {
+                            self.ranges.push(range);
+                        }
                     }
                 }
             }
         }
-        let pieces: Vec<&mut [f32]> = disjoint_mut(self.pool, &ranges)
-            .into_iter()
-            .map(as_f32)
-            .collect();
-        let write_at = ranges.len() / 2;
-        let mut pieces = pieces.into_iter();
-        let read = (0..write_at)
-            .map(|_| pieces.next().expect("a piece per range"))
-            .collect();
-        let write = pieces.collect();
-        (read, write)
+        assert!(
+            self.ranges.len().is_multiple_of(2 * sequences),
+            "every page holds the same pieces"
+        );
+        let pieces = self.ranges.len() / (2 * sequences);
+        let per_page = 2 * pieces;
+
+        // The distinct ranges in start order, and each occurrence's slot among them.
+        self.order.clear();
+        self.order.extend(0..self.ranges.len());
+        self.order.sort_unstable_by_key(|&i| self.ranges[i]);
+        let mut slots = vec![0; self.ranges.len()];
+        let mut lent: Vec<Slot<'_>> = Vec::new();
+        let mut rest = &mut *self.pool;
+        let mut cursor = 0;
+        let mut previous: Option<(usize, usize)> = None;
+        for &i in &*self.order {
+            let range = self.ranges[i];
+            if previous == Some(range) {
+                slots[i] = lent.len() - 1;
+                continue;
+            }
+            assert!(range.0 >= cursor, "the ranges overlap");
+            let (_, at) = rest.split_at_mut(range.0 - cursor);
+            let (piece, tail) = at.split_at_mut(range.1);
+            rest = tail;
+            cursor = range.0 + range.1;
+            let piece = as_f32(piece);
+            if i % per_page < pieces {
+                let shared: &[f32] = piece;
+                lent.push(Slot::Read(shared));
+            } else {
+                lent.push(Slot::Write(Some(piece)));
+            }
+            previous = Some(range);
+            slots[i] = lent.len() - 1;
+        }
+
+        // The pieces in the order the sequences hold them.
+        let mut reads = Vec::with_capacity(sequences * pieces);
+        let mut writes = Vec::with_capacity(sequences * pieces);
+        for (i, &slot) in slots.iter().enumerate() {
+            match &mut lent[slot] {
+                Slot::Read(piece) => {
+                    assert!(
+                        i % per_page < pieces,
+                        "a sequence reads a page another sequence writes"
+                    );
+                    reads.push(*piece);
+                }
+                Slot::Write(piece) => {
+                    assert!(
+                        i % per_page >= pieces,
+                        "a sequence writes a page another sequence reads"
+                    );
+                    writes.push(piece.take().expect("each write page is one sequence's"));
+                }
+            }
+        }
+        StepPages::new(reads, writes, pieces)
     }
 }
 
-/// Splits out byte ranges of a slice that do not overlap, in the order given.
-fn disjoint_mut<'a>(pool: &'a mut [u8], ranges: &[(usize, usize)]) -> Vec<&'a mut [u8]> {
-    let mut order: Vec<usize> = (0..ranges.len()).collect();
-    order.sort_unstable_by_key(|&i| ranges[i].0);
-    let mut out: Vec<Option<&mut [u8]>> = (0..ranges.len()).map(|_| None).collect();
-    let mut rest = pool;
-    let mut cursor = 0;
-    for i in order {
-        let (start, len) = ranges[i];
-        assert!(start >= cursor, "the ranges overlap");
-        let (_, at) = rest.split_at_mut(start - cursor);
-        let (piece, tail) = at.split_at_mut(len);
-        out[i] = Some(piece);
-        rest = tail;
-        cursor = start + len;
-    }
-    out.into_iter()
-        .map(|piece| piece.expect("every range gets its piece"))
-        .collect()
+/// One distinct piece as this step lends it: shared for reading, or one sequence's to write.
+enum Slot<'a> {
+    Read(&'a [f32]),
+    Write(Option<&'a mut [f32]>),
 }

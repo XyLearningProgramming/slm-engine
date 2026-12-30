@@ -1,6 +1,7 @@
-//! The KV connector without a model: a mock model whose forward writes each sequence's last
-//! token into the cache blocks its step touches, so a block the connector stored and loaded
-//! back can be told from one the model never ran. The engine core runs in process.
+//! Cached and cold execution must agree on both KV rows and every state fragment.
+
+#[path = "common/lookup.rs"]
+mod lookup;
 
 use log::LevelFilter;
 use log::Log;
@@ -20,9 +21,9 @@ use slm_engine::sampling::SamplingParams;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Two attention layers of one key/value head of size 256 (a 1,024-byte page per layer, so a
-/// block of 2,048 bytes holds four tokens) and one recurrent state layer of 2,048 bytes, whose
-/// state page spans one block.
+const VOCAB: usize = 32;
+const BLOCK_BYTES: usize = 64;
+
 struct MockModel;
 
 impl Model for MockModel {
@@ -30,7 +31,7 @@ impl Model for MockModel {
         ModelInfo {
             context_length: 1024,
             eos_token_id: u32::MAX,
-            vocab_size: 4,
+            vocab_size: VOCAB as u32,
             step_bytes_per_token: 8,
             model_bytes: 0,
         }
@@ -41,50 +42,72 @@ impl Model for MockModel {
             CacheSpec::FullAttention {
                 layers: 2,
                 kv_heads: 1,
-                head_dim: 256,
+                head_dim: 2,
             },
             CacheSpec::RecurrentState {
                 layers: 1,
-                bytes_per_sequence: 2048,
+                bytes_per_sequence: 100,
             },
         ]
     }
 
-    /// Writes the last token of each sequence into the first byte of every key page of its
-    /// blocks and into the state page it writes, and gives each row of logits a fixed answer.
     fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]) {
-        let page = caches.layout().block_bytes();
+        let layout = caches.layout();
+        // The key/value rows first and the state pages after: each borrow takes the whole store.
+        let mut sums = Vec::with_capacity(ctx.sequences());
         for b in 0..ctx.sequences() {
-            let token = ctx.tokens[ctx.queries[b + 1] as usize - 1] as u8;
-            let (k, v) = caches.kv(0);
-            for &block in ctx.block_table(b) {
-                let at = block as usize * page;
-                k[at] = token;
-                v[at] = token;
+            let start = ctx.queries[b] as usize;
+            let end = ctx.queries[b + 1] as usize;
+            let (k, v) = caches.kv(1);
+            let mut sum = 0;
+            for pos in 0..ctx.positions[start] as usize {
+                let at = layout.row_offset(ctx.block_table(b), pos);
+                assert_eq!(v[at], k[at] + 1);
+                sum += usize::from(k[at]);
             }
-            let (_, write) = caches.state_pair(
-                0,
-                0,
-                ctx.state_blocks_of(b, 0).0,
-                ctx.state_blocks_of(b, 0).1,
-            );
-            for piece in write {
-                for value in piece.iter_mut() {
-                    *value = f32::from(token);
-                }
+            for i in start..end {
+                let at = layout.slot_offset(ctx.slot_mapping[i]);
+                k[at] = ctx.tokens[i] as u8;
+                v[at] = k[at] + 1;
+            }
+            sums.push(sum);
+        }
+
+        let mut pages = caches.state_pages((0, 0), ctx);
+        let mut rows = logits.as_chunks_mut::<VOCAB>().0.iter_mut();
+        for (b, &sum) in sums.iter().enumerate() {
+            let start = ctx.queries[b] as usize;
+            let end = ctx.queries[b + 1] as usize;
+            let (previous, written) = pages.sequence(b);
+            let mut state = 0;
+            for (i, piece) in previous.iter().enumerate() {
+                let value = piece[0] as usize;
+                assert_eq!(value, sum * (i + 1), "state fragment {i}");
+                state += value;
+            }
+            let added = ctx.tokens[start..end]
+                .iter()
+                .map(|&t| t as usize)
+                .sum::<usize>();
+            for (i, piece) in written.iter_mut().enumerate() {
+                piece.fill(((sum + added) * (i + 1)) as f32);
+            }
+            if ctx.logits_indices.contains(&((end - 1) as u32)) {
+                let row = rows.next().unwrap();
+                row.fill(0.0);
+                row[(state + 10 * added) % VOCAB] = 1.0;
             }
         }
-        for row in logits.chunks_mut(4) {
-            row.copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
-        }
+        assert!(rows.next().is_none());
     }
 }
 
 fn config(blocks: usize, connector: Option<&str>, prefix_caching: bool) -> Config {
-    // Enough for the runtime allowance and a pool of at least `blocks` blocks.
-    let memory = (blocks * 2048 + (160 << 20)) as u64;
+    let memory = (64 << 20) + 2 * VOCAB * 4 + 4 * 8 + blocks * BLOCK_BYTES;
     Config {
-        memory_limit_bytes: Some(memory),
+        memory_limit_bytes: Some(memory as u64),
+        memory_utilization: Some(1.0),
+        num_threads: Some(1),
         max_num_batched_tokens: Some(4),
         max_num_seqs: Some(2),
         block_size: Some(4),
@@ -98,6 +121,7 @@ fn core(blocks: usize, connector: Option<&str>, prefix_caching: bool) -> EngineC
     let config = config(blocks, connector, prefix_caching)
         .resolve(&MockModel)
         .unwrap();
+    assert_eq!(config.cache.num_blocks, blocks);
     EngineCore::new(Box::new(MockModel), config).unwrap()
 }
 
@@ -111,6 +135,48 @@ fn request(id: u64, prompt: Vec<u32>) -> EngineCoreRequest {
             ..SamplingParams::default()
         },
     }
+}
+
+fn shared_config(blocks: usize, on: bool) -> Config {
+    let memory = (64 << 20) + VOCAB * 4 + 16 * 8 + blocks * BLOCK_BYTES;
+    Config {
+        memory_limit_bytes: Some(memory as u64),
+        memory_utilization: Some(1.0),
+        num_threads: Some(1),
+        max_num_batched_tokens: Some(16),
+        max_num_seqs: Some(1),
+        block_size: Some(4),
+        enable_prefix_caching: Some(true),
+        enable_mamba_shared_prefix_checkpoint: Some(on),
+        ..Config::default()
+    }
+}
+
+fn shared_core(blocks: usize, on: bool) -> EngineCore {
+    let config = shared_config(blocks, on).resolve(&MockModel).unwrap();
+    assert_eq!(config.cache.num_blocks, blocks);
+    EngineCore::new(Box::new(MockModel), config).unwrap()
+}
+
+/// Steps the core until the request finished, returning its tokens, the tokens a cache
+/// spared it and how many steps it took.
+fn to_the_end_counted(core: &mut EngineCore, id: u64) -> (Vec<u32>, usize, usize) {
+    let mut tokens = Vec::new();
+    let mut cached = None;
+    for steps in 1..=128 {
+        let mut finished = false;
+        for output in core.step().unwrap().outputs {
+            if output.request_id == id {
+                tokens.extend(&output.new_token_ids);
+                cached = cached.or(Some(output.num_cached_tokens));
+                finished |= output.finished();
+            }
+        }
+        if finished {
+            return (tokens, cached.unwrap_or(0), steps);
+        }
+    }
+    panic!("the request did not finish");
 }
 
 /// Steps the core until the request finished and returns its tokens and the tokens a cache
@@ -182,6 +248,206 @@ fn without_either_the_repeated_prompt_is_read_again() {
     assert_eq!(cached, 0);
 }
 
+/// A shared prefix and each request's own tail of four tokens.
+fn shared_tails(len: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let base = (1..=len as u32).collect::<Vec<u32>>();
+    let tail = |first: u32| (first..first + 4).collect::<Vec<u32>>();
+    (
+        base.iter().copied().chain(tail(17)).collect(),
+        base.iter().copied().chain(tail(21)).collect(),
+        base.iter().copied().chain(tail(25)).collect(),
+    )
+}
+
+#[test]
+fn without_the_checkpoint_the_third_request_resumes_from_nothing() {
+    let (a, b, c) = shared_tails(12);
+    let mut core = shared_core(32, false);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+    core.add_request(request(1, b)).unwrap();
+    let (_, cached, steps) = to_the_end_counted(&mut core, 1);
+    assert_eq!(cached, 0);
+    assert_eq!(steps, 2);
+    core.add_request(request(2, c)).unwrap();
+    let (_, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 0);
+}
+
+#[test]
+fn a_prompt_stops_at_the_junction_and_shares_its_state_there() {
+    let (a, b, c) = shared_tails(12);
+    let mut core = shared_core(32, true);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+
+    // The first request left the shared prefix's blocks but no state it can resume from,
+    // so the second stops at the junction and keeps the state there: one extra step.
+    core.add_request(request(1, b.clone())).unwrap();
+    let (tokens, cached, steps) = to_the_end_counted(&mut core, 1);
+    assert_eq!(cached, 0);
+    assert_eq!(steps, 3);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(1, b)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 1).0, tokens);
+
+    // The third resumes from the junction, where the second kept the shared state.
+    core.add_request(request(2, c.clone())).unwrap();
+    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 12);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(2, c)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
+}
+
+#[test]
+fn the_store_can_restore_a_shared_junction_after_local_eviction() {
+    let (first, mut second, mut third) = shared_tails(12);
+    // Neither suffix reaches another boundary, even after the first sample.
+    second.truncate(13);
+    third.truncate(13);
+    let mut cold = shared_core(16, true);
+    cold.add_request(request(0, third.clone())).unwrap();
+    let expected = to_the_end(&mut cold, 0).0;
+
+    for connector in [None, Some("memory_store")] {
+        let mut config = shared_config(16, true);
+        config.kv_connector = connector.map(str::to_owned);
+        let mut core =
+            EngineCore::new(Box::new(MockModel), config.resolve(&MockModel).unwrap()).unwrap();
+        core.add_request(request(0, first.clone())).unwrap();
+        to_the_end(&mut core, 0);
+        core.add_request(request(1, second.clone())).unwrap();
+        assert_eq!(to_the_end(&mut core, 1).1, 0);
+
+        // Eleven KV blocks and two two-block state pages force every checkpoint out.
+        core.add_request(request(2, vec![31; 44])).unwrap();
+        to_the_end(&mut core, 2);
+        core.add_request(request(3, third.clone())).unwrap();
+        let (tokens, cached) = to_the_end(&mut core, 3);
+        assert_eq!(tokens, expected);
+        assert_eq!(cached, if connector.is_some() { 12 } else { 0 });
+    }
+}
+
+#[test]
+fn a_shared_prefix_off_the_block_grid_resumes_at_the_last_boundary_inside_it() {
+    let (a, b, c) = shared_tails(13);
+    let mut core = shared_core(32, true);
+    core.add_request(request(0, a)).unwrap();
+    to_the_end(&mut core, 0);
+    core.add_request(request(1, b)).unwrap();
+    to_the_end_counted(&mut core, 1);
+    core.add_request(request(2, c.clone())).unwrap();
+    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
+    assert_eq!(cached, 12);
+    let mut alone = shared_core(32, true);
+    alone.add_request(request(2, c)).unwrap();
+    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
+}
+
+#[test]
+fn enabling_never_reduces_the_reuse_of_a_follow_up_turn() {
+    let turn = (1..=16).collect::<Vec<u32>>();
+    for on in [false, true] {
+        let mut core = shared_core(32, on);
+        core.add_request(request(0, turn.clone())).unwrap();
+        to_the_end(&mut core, 0);
+        let again = turn.iter().copied().chain(21..=24).collect::<Vec<u32>>();
+        core.add_request(request(1, again)).unwrap();
+        let (_, cached, _) = to_the_end_counted(&mut core, 1);
+        assert_eq!(cached, 16);
+    }
+}
+
+#[test]
+fn a_shared_checkpoint_survives_one_eviction_but_yields_to_pool_pressure() {
+    // With 16 blocks the first KV copy is evicted but the second is still usable.
+    // With 10, the second request needs the checkpoint's blocks for its own decode.
+    for (blocks, hit) in [(16, 12), (10, 0)] {
+        let (a, b, c) = shared_tails(12);
+        let mut core = shared_core(blocks, true);
+        for (id, prompt) in [a, b, c].into_iter().enumerate() {
+            let mut alone = shared_core(blocks, true);
+            alone.add_request(request(0, prompt.clone())).unwrap();
+            let expected = to_the_end(&mut alone, 0).0;
+            core.add_request(request(id as u64, prompt)).unwrap();
+            let (tokens, cached) = to_the_end(&mut core, id as u64);
+            assert_eq!(tokens, expected);
+            assert_eq!(cached, if id == 2 { hit } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn a_loaded_prefix_becomes_local_only_after_a_successful_step() {
+    use slm_engine::Rng;
+    use slm_engine::engine::kv_connector::Matched;
+    use slm_engine::engine::{Batch, Scheduler, Sequence};
+
+    for (prompt, dropped, expected) in [(5, false, 4), (8, false, 8), (8, true, 0)] {
+        let cfg = config(24, Some("memory_store"), true)
+            .resolve(&MockModel)
+            .unwrap();
+        let (mut cache, _) =
+            KVCacheManager::new(&MockModel.cache_specs(), &cfg.cache, true).unwrap();
+        let mut scheduler = Scheduler::new(cfg.scheduler);
+        let mut connector = lookup::FirstLookup(Matched::Tokens(4));
+        let mut sequences = [Sequence::new(
+            0,
+            vec![1; prompt],
+            SamplingParams::default(),
+            Rng::new(0),
+        )];
+        let mut next = Sequence::new(1, vec![1; 9], SamplingParams::default(), Rng::new(0));
+        next.set_block_size(4);
+        scheduler.add(0);
+        let scheduled = scheduler
+            .schedule(&mut sequences, &mut cache, true, &mut connector)
+            .unwrap();
+        let batch =
+            Batch::prepare(&cache, &sequences, &scheduled.num_scheduled_tokens, &cfg, 0).unwrap();
+        assert_eq!(cache.get_computed_blocks(&next).1, 0);
+        assert_eq!(cache.num_cached(), (0, 0));
+        let skipped: &[usize] = if dropped { &[0] } else { &[] };
+        Scheduler::update_after_schedule(&mut sequences, batch.entries());
+        assert!(
+            scheduler
+                .schedule(&mut sequences, &mut cache, false, &mut connector)
+                .unwrap()
+                .num_scheduled_tokens
+                .is_empty()
+        );
+        Scheduler::update_from_output(&mut sequences, batch.entries(), skipped, &mut cache);
+        cache.free_sequence(&mut sequences[0]);
+        assert_eq!(cache.get_computed_blocks(&next).1, expected);
+        if dropped {
+            assert_eq!(cache.num_cached(), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn a_pending_save_allows_an_unrelated_request_to_run() {
+    let mut core = core(32, Some("memory_store"), false);
+    let mut first = request(0, vec![1; 4]);
+    first.params.max_tokens = 1;
+    core.add_request(first).unwrap();
+    assert!(core.step().unwrap().outputs[0].finished());
+
+    core.add_request(request(1, vec![1; 5])).unwrap();
+    core.add_request(request(2, vec![2])).unwrap();
+    let ready = core.step().unwrap().outputs;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].request_id, 2);
+    let resumed = core.step().unwrap().outputs;
+    assert!(
+        resumed
+            .iter()
+            .any(|o| o.request_id == 1 && o.num_cached_tokens == 4)
+    );
+}
+
 #[test]
 fn an_unknown_connector_name_is_refused() {
     let config = config(32, Some("no_such_store"), true)
@@ -195,7 +461,7 @@ fn an_unknown_connector_name_is_refused() {
 
 #[test]
 fn a_block_round_trips_through_the_cache_bytes() {
-    let config = config(8, None, false).resolve(&MockModel).unwrap();
+    let config = config(16, None, false).resolve(&MockModel).unwrap();
     let (_cache, bytes) =
         KVCacheManager::new(&MockModel.cache_specs(), &config.cache, false).unwrap();
     let mut bytes = bytes;
@@ -271,10 +537,169 @@ fn a_step_is_logged_only_at_the_debug_level() {
         .filter(|line| line.starts_with("step: "))
         .count();
     assert!(steps >= 2, "{steps} step lines: {lines:?}");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("request 1 finished: ")),
-        "{lines:?}"
+    assert_eq!(steps, lines.len());
+}
+
+#[test]
+fn connector_replays_partial_and_aligned_suffixes_like_a_cold_run() {
+    for suffix in [0, 1, 4] {
+        let prompt: Vec<_> = (1..=12 + suffix).collect();
+        let mut cold = core(16, None, false);
+        cold.add_request(request(0, prompt.clone())).unwrap();
+        let expected = to_the_end(&mut cold, 0).0;
+        let mut stored = core(16, Some("memory_store"), false);
+        stored
+            .add_request(request(0, prompt[..12].to_vec()))
+            .unwrap();
+        to_the_end(&mut stored, 0);
+        assert!(stored.has_requests());
+        assert!(stored.step_with_batch_queue().unwrap().outputs.is_empty());
+        assert!(!stored.has_requests());
+        stored.add_request(request(1, prompt)).unwrap();
+        let (tokens, hit) = to_the_end(&mut stored, 1);
+        assert_eq!(tokens, expected);
+        assert_eq!(hit, if suffix == 0 { 0 } else { 12 });
+    }
+}
+
+#[test]
+fn repeated_boundary_publication_returns_capacity_under_pressure() {
+    let mut config = config(16, None, true).resolve(&MockModel).unwrap();
+    // The prompt and live state use seven blocks. One spare cannot hold a checkpoint.
+    config.cache.num_blocks = 8;
+    config.scheduler.max_model_len = 16;
+    // The junction checkpoint is a separate mechanism; this test is about the boundary a
+    // sequence publishes for itself.
+    config.cache.enable_mamba_shared_prefix_checkpoint = false;
+    let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
+    for id in 0..100 {
+        let mut req = request(id, (1..=12).collect());
+        req.params.max_tokens = 1;
+        core.add_request(req).unwrap();
+        let mut outputs = Vec::new();
+        for _ in 0..3 {
+            outputs.extend(core.step().unwrap().outputs);
+        }
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].num_cached_tokens, 0);
+        assert!(outputs[0].finished());
+        assert!(!core.has_requests());
+    }
+}
+
+#[test]
+fn a_pending_save_owns_its_fragments_until_one_acknowledgement() {
+    use slm_engine::engine::kv_connector::BlockKind;
+    use slm_engine::engine::kv_connector::BlockRef;
+    use slm_engine::engine::kv_connector::Matched;
+
+    let config = config(16, Some("memory_store"), true)
+        .resolve(&MockModel)
+        .unwrap();
+    let (mut scheduler, mut worker) = kv_connector::build(&config).unwrap();
+    let (_, mut bytes) =
+        KVCacheManager::new(&MockModel.cache_specs(), &config.cache, true).unwrap();
+    scheduler.bind_cache_layout(1, 2, 4);
+    let mut blocks = vec![
+        BlockRef {
+            block_id: 2,
+            hash: 11,
+            kind: BlockKind::KeyValue,
+        },
+        BlockRef {
+            block_id: 6,
+            hash: 11,
+            kind: BlockKind::State {
+                group: 0,
+                fragment: 0,
+            },
+        },
+        BlockRef {
+            block_id: 3,
+            hash: 11,
+            kind: BlockKind::State {
+                group: 0,
+                fragment: 1,
+            },
+        },
+    ];
+    for block in &blocks {
+        bytes.write_block(block.block_id, &[block.block_id as u8; BLOCK_BYTES]);
+    }
+    assert!(scheduler.request_finished(1, &blocks));
+    assert_eq!(
+        scheduler.get_num_new_matched_tokens(2, &[11], 0),
+        Matched::Pending
     );
+    assert!(scheduler.saves_done(&[1]).is_empty());
+    let meta = scheduler.build_connector_meta();
+    assert_eq!(meta.saves.len(), 1);
+    assert!(scheduler.build_connector_meta().is_empty());
+    for _ in 0..100 {
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(2, &[11], 0),
+            Matched::Pending
+        );
+    }
+    worker.bind_connector_meta(meta);
+    let saved = worker.wait_for_save(&bytes).unwrap();
+    assert_eq!(saved, [1]);
+    assert!(scheduler.has_pending_saves());
+    assert_eq!(scheduler.saves_done(&saved), [1]);
+    assert!(scheduler.saves_done(&saved).is_empty());
+    assert!(!scheduler.has_pending_saves());
+    assert_eq!(
+        scheduler.get_num_new_matched_tokens(2, &[11], 0),
+        Matched::Tokens(4)
+    );
+    for (block, id) in blocks.iter_mut().zip([5, 1, 9]) {
+        block.block_id = id;
+    }
+    scheduler.schedule_load(2, blocks);
+    worker.bind_connector_meta(scheduler.build_connector_meta());
+    worker.start_load_kv(&mut bytes).unwrap();
+    for (src, dest) in [(2, 5), (6, 1), (3, 9)] {
+        assert_eq!(bytes.read_block(src), bytes.read_block(dest));
+    }
+}
+
+#[test]
+fn a_request_id_is_held_until_the_store_acknowledges_or_declines() {
+    let mut core = core(16, Some("memory_store"), false);
+    core.add_request(request(7, vec![1; 8])).unwrap();
+    to_the_end(&mut core, 7);
+    assert!(core.add_request(request(7, vec![2])).is_err());
+    assert!(core.step().unwrap().outputs.is_empty());
+    assert!(!core.has_requests());
+
+    // No full block is offered for these requests, so the store declines immediately.
+    for _ in 0..2 {
+        core.add_request(request(7, vec![2])).unwrap();
+        to_the_end(&mut core, 7);
+        assert!(!core.has_requests());
+    }
+}
+
+#[test]
+fn replay_after_odd_and_even_steps_matches_running_alone() {
+    for prompt_len in [4, 8] {
+        for cache in [true, false] {
+            let prompt = (1..=prompt_len).collect::<Vec<u32>>();
+            let mut alone = core(16, None, cache);
+            alone.add_request(request(1, prompt.clone())).unwrap();
+            let expected = to_the_end(&mut alone, 1).0;
+
+            let mut config = config(16, None, cache).resolve(&MockModel).unwrap();
+            config.scheduler.max_num_batched_tokens = 8;
+            config.scheduler.long_prefill_token_threshold = 4;
+            config.cache.num_blocks = 9 + prompt_len as usize / 4;
+            config.scheduler.max_model_len = 20 + prompt_len;
+            let mut together = EngineCore::new(Box::new(MockModel), config).unwrap();
+            let mut first = request(0, vec![0; 5 - prompt_len as usize / 4]);
+            first.params.max_tokens = prompt_len / 4 + 1;
+            together.add_request(first).unwrap();
+            together.add_request(request(1, prompt)).unwrap();
+            assert_eq!(to_the_end(&mut together, 1).0, expected);
+        }
+    }
 }

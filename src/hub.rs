@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 pub const HUGGING_FACE_ENDPOINT: &str = "https://huggingface.co";
 pub const HUGGING_FACE_CACHE_DIR: &str = ".cache/huggingface/hub";
@@ -39,6 +40,12 @@ struct Remote<'a> {
     file: &'a str,
 }
 
+fn valid_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':', '?', '#', '%'])
+        && !name.chars().any(char::is_control)
+}
+
 fn parse_spec(model: &str) -> Result<Remote<'_>> {
     let bad = || {
         Error::Hub(format!(
@@ -48,12 +55,8 @@ fn parse_spec(model: &str) -> Result<Remote<'_>> {
     let (repo, file) = model.split_once(':').ok_or_else(bad)?;
     let (owner, rest) = repo.split_once('/').ok_or_else(bad)?;
     let (name, revision) = rest.split_once('@').unwrap_or((rest, "main"));
-    if owner.is_empty()
-        || name.is_empty()
-        || name.contains('/')
-        || revision.is_empty()
-        || file.is_empty()
-        || file.contains(':')
+    if ![owner, name, revision].into_iter().all(valid_component)
+        || !file.split('/').all(valid_component)
     {
         return Err(bad());
     }
@@ -84,7 +87,7 @@ fn cached_snapshot(repo_dir: &Path, remote: &Remote<'_>) -> Option<PathBuf> {
         remote.revision.to_string()
     };
     let commit = commit.trim();
-    if commit.is_empty() {
+    if !valid_component(commit) {
         return None;
     }
     let snapshot = repo_dir.join("snapshots").join(commit).join(remote.file);
@@ -111,10 +114,13 @@ fn fetch(repo_dir: &Path, endpoint: &str, remote: &Remote<'_>) -> Result<PathBuf
             .ok_or_else(|| Error::Hub(format!("{url}: no x-repo-commit header")))?,
         commit => commit,
     };
+    if !valid_component(commit) {
+        return Err(Error::Hub("invalid commit in Hub response".into()));
+    }
     let size = header("x-linked-size").and_then(|s| s.parse::<u64>().ok());
     let sha256 = header("x-linked-etag")
         .map(|etag| etag.trim_matches('"'))
-        .filter(|etag| etag.len() == 64);
+        .filter(|etag| etag.len() == 64 && etag.bytes().all(|b| b.is_ascii_hexdigit()));
 
     let snapshot = repo_dir.join("snapshots").join(commit).join(remote.file);
     if !snapshot.is_file() {
@@ -126,7 +132,7 @@ fn fetch(repo_dir: &Path, endpoint: &str, remote: &Remote<'_>) -> Result<PathBuf
                         size.ok_or_else(|| Error::Hub(format!("{url}: no x-linked-size header")))?;
                     download(&agent(10), &url, &blob, Some((size, Some(sha256))))?;
                 }
-                link(&blob, &snapshot)?;
+                link(repo_dir, &blob, &snapshot)?;
             }
             None => download(&agent(10), &url, &snapshot, size.map(|size| (size, None)))?,
         }
@@ -153,30 +159,11 @@ fn download(
     dest: &Path,
     verify: Option<(u64, Option<&str>)>,
 ) -> Result<()> {
-    let part = part_path(dest)?;
-    let result = stream_to(agent, url, &part, verify);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
-        return result;
-    }
-    std::fs::rename(&part, dest)?;
-    Ok(())
-}
-
-fn stream_to(
-    agent: &ureq::Agent,
-    url: &str,
-    dest: &Path,
-    verify: Option<(u64, Option<&str>)>,
-) -> Result<()> {
+    let mut out = temporary_file(dest)?;
     let response = agent
         .get(url)
         .call()
         .map_err(|e| Error::Hub(format!("GET {url}: {e}")))?;
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut out = std::fs::File::create(dest)?;
     let mut hasher = Sha256::new();
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; 64 * 1024];
@@ -209,37 +196,45 @@ fn stream_to(
             }
         }
     }
+    out.persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 
-fn part_path(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::Hub(format!("{} has no file name", path.display())))?;
-    Ok(path.with_file_name(format!("{name}.part")))
+fn temporary_file(dest: &Path) -> Result<NamedTempFile> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Hub("missing cache directory".into()))?;
+    std::fs::create_dir_all(parent)?;
+    Ok(NamedTempFile::new_in(parent)?)
 }
 
-fn link(blob: &Path, snapshot: &Path) -> Result<()> {
-    let name = blob
-        .file_name()
-        .ok_or_else(|| Error::Hub(format!("{} has no file name", blob.display())))?;
-    if let Some(dir) = snapshot.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _ = std::fs::remove_file(snapshot);
-    let target = PathBuf::from("../../blobs").join(name);
+fn link(repo_dir: &Path, blob: &Path, snapshot: &Path) -> Result<()> {
+    let parent = snapshot.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    if std::os::unix::fs::symlink(&target, snapshot).is_ok() {
-        return Ok(());
+    {
+        let mut target = PathBuf::new();
+        for _ in parent.strip_prefix(repo_dir).unwrap().components() {
+            target.push("..");
+        }
+        target.push(blob.strip_prefix(repo_dir).unwrap());
+        match std::os::unix::fs::symlink(target, snapshot) {
+            Ok(()) => return Ok(()),
+            Err(_) if snapshot.is_file() => return Ok(()),
+            Err(_) => {}
+        }
     }
-    std::fs::copy(blob, snapshot)?;
+    let copy = temporary_file(snapshot)?;
+    std::fs::copy(blob, copy.path())?;
+    copy.persist(snapshot).map_err(|e| e.error)?;
     Ok(())
 }
 
 fn write_ref(repo_dir: &Path, commit: &str) -> Result<()> {
-    std::fs::create_dir_all(repo_dir.join("refs"))?;
-    std::fs::write(repo_dir.join("refs").join("main"), commit)?;
+    let dest = repo_dir.join("refs").join("main");
+    let mut file = temporary_file(&dest)?;
+    file.write_all(commit.as_bytes())?;
+    file.persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -297,6 +292,10 @@ mod tests {
             "owner/repo:",
             "owner/repo:f:extra",
             "owner/repo@:f",
+            "owner/repo:/absolute",
+            "owner/repo@..:f",
+            "owner/repo:dir/../f",
+            "owner/repo:dir\\f",
         ] {
             assert!(parse_spec(bad).is_err(), "{bad}");
         }
@@ -364,5 +363,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Hub(_)));
+    }
+
+    #[test]
+    fn concurrent_nested_snapshots_resolve_to_a_complete_blob() {
+        let dir = TempDir::new();
+        let repo = dir.0.join("models--o--r");
+        let blob = repo.join("blobs").join("hash");
+        let snapshot = repo.join("snapshots").join("version").join("q4/model.gguf");
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"gguf").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    link(&repo, &blob, &snapshot).unwrap();
+                    write_ref(&repo, "version").unwrap();
+                    let path =
+                        resolve("o/r:q4/model.gguf", dir.0.clone(), "unused".into()).unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), b"gguf");
+                });
+            }
+        });
     }
 }

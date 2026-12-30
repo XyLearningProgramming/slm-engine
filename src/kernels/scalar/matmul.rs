@@ -60,34 +60,38 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
-    let threads = count();
+    let threads = if out_dim < 32 { 1 } else { count() };
     if tokens == 0 || out_dim == 0 {
         return;
     }
-    // Each piece computes whole output rows for every token into its own span of a row-major
-    // buffer, which is then copied into the token-major output one token at a time.
-    let mut rows_done = vec![0.0f32; out_dim * tokens];
-    for_pieces(
-        threads,
-        out_dim,
-        tokens,
-        &mut rows_done,
-        |_, start, end, span| {
-            for (o, outputs) in (start..end).zip(span.chunks_mut(tokens)) {
-                let row = weight.row(o);
-                for (t, activations) in activations.iter().enumerate() {
-                    outputs[t] = Q::dot(row, activations);
+    if tokens == 1 {
+        for_pieces(threads, out_dim, 1, out, |_, start, _, span| {
+            for (i, value) in span.iter_mut().enumerate() {
+                *value = Q::dot(weight.row(start + i), &activations[0]);
+            }
+        });
+        return;
+    }
+
+    // Tile wide projections so batched vocabulary logits never require a second full buffer.
+    let tile = (65536 / tokens).clamp(1, out_dim);
+    let mut rows = vec![0.0f32; tile * tokens];
+    for base in (0..out_dim).step_by(tile) {
+        let n = tile.min(out_dim - base);
+        for_pieces(threads, n, tokens, &mut rows, |_, start, _, span| {
+            for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
+                let row = weight.row(base + start + i);
+                for (output, activation) in outputs.iter_mut().zip(&activations) {
+                    *output = Q::dot(row, activation);
                 }
             }
-        },
-    );
-    for_pieces(threads, tokens, out_dim, out, |_, start, end, span| {
-        for (t, output) in (start..end).zip(span.chunks_mut(out_dim)) {
-            for (o, value) in output.iter_mut().enumerate() {
-                *value = rows_done[o * tokens + t];
+        });
+        for (t, output) in out.chunks_exact_mut(out_dim).enumerate() {
+            for (i, value) in output[base..][..n].iter_mut().enumerate() {
+                *value = rows[i * tokens + t];
             }
         }
-    });
+    }
 }
 
 pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {

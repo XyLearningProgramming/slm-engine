@@ -171,11 +171,43 @@ pub struct Qwen35 {
 
 impl Qwen35 {
     pub fn new(config: Qwen35Config, weights: &Weights) -> Result<Self> {
+        if config.full_attention_interval == 0
+            || config.full_attention_interval > config.block_count
+            || config.context_length < 2
+            || config.embedding_length == 0
+            || config.feed_forward_length == 0
+            || config.attention_head_count == 0
+            || config.attention_head_count_kv == 0
+            || !config
+                .attention_head_count
+                .is_multiple_of(config.attention_head_count_kv)
+            || config.attention_key_length != config.attention_value_length
+            || config.rope_dimension_count == 0
+            || config.rope_dimension_count > config.attention_key_length
+            || !config.rope_dimension_count.is_multiple_of(2)
+            || config.ssm_conv_kernel < 2
+            || config.ssm_time_step_rank == 0
+            || config.ssm_group_count != config.ssm_time_step_rank
+            || config.ssm_state_size == 0
+            || config.ssm_time_step_rank.checked_mul(config.ssm_state_size)
+                != Some(config.ssm_inner_size)
+        {
+            return Err(Error::ModelConfig(
+                "unsupported Qwen3.5 layer geometry".into(),
+            ));
+        }
         let embd = config.embedding_length as usize;
         let ffn = config.feed_forward_length as usize;
         let eps = config.attention_layer_norm_rms_epsilon;
 
         let embed = EmbedHead::new(weights.get("token_embd.weight")?);
+        if config.eos_token_id as usize >= embed.vocab_size()
+            || embed.vocab_size() > u32::MAX as usize
+        {
+            return Err(Error::ModelConfig(
+                "invalid vocabulary size or EOS token".into(),
+            ));
+        }
         if embed.in_dim() != embd {
             return Err(Error::ModelConfig(format!(
                 "`token_embd.weight` has {} input dimensions, expected {embd}",
@@ -183,7 +215,7 @@ impl Qwen35 {
             )));
         }
 
-        let mut blocks = Vec::with_capacity(config.block_count as usize);
+        let mut blocks = Vec::new();
         for i in 0..config.block_count {
             let name = |suffix: &str| format!("blk.{i}.{suffix}");
             let mixer = if config.uses_full_attention(i) {
@@ -317,8 +349,7 @@ impl Model for Qwen35 {
                 head_dim: self.config.attention_key_length as usize,
             });
         }
-        // One state group per delta layer: a group's page sets the pool block, so per-layer
-        // groups give the smallest block and the finest key/value block (see `unify_pages`).
+        // Each delta layer has its own state page spanning one or more KV blocks.
         if self.n_delta > 0 {
             let bytes_per_sequence = 4 * DeltaNetState::floats(
                 self.config.delta_heads(),
@@ -354,16 +385,19 @@ impl Model for Qwen35 {
             ..
         } = self;
         scratch.fit(tokens);
-        for (i, &token) in ctx.tokens.iter().enumerate() {
-            embed.embed(&mut scratch.x[i * hidden..][..hidden], token);
-        }
+        embed.embed(&mut scratch.x, ctx.tokens);
+        // The first layer's norm reads the embeddings; every later norm is fused with the add
+        // of the layer before it, as vLLM's fused_add_rms_norm, so the residual stream never
+        // meets a plain add and the normalized values are placed in `x`.
+        scratch.normed.copy_from_slice(&scratch.x);
+        blocks[0].attn_norm.forward(&mut scratch.normed, hidden);
         let mut kv_i = 0;
         let mut delta_i = 0;
-        for block in blocks.iter() {
-            for i in 0..tokens {
-                let normed = &mut scratch.normed[i * hidden..][..hidden];
-                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
-                block.attn_norm.forward(normed);
+        for (i, block) in blocks.iter().enumerate() {
+            if i > 0 {
+                block
+                    .attn_norm
+                    .forward_fused(&mut scratch.normed, &mut scratch.x);
             }
             match &block.mixer {
                 Mixer::Attention(a) => {
@@ -389,53 +423,33 @@ impl Model for Qwen35 {
                     delta_i += 1;
                 }
             }
-            for i in 0..tokens {
-                add(
-                    &mut scratch.x[i * hidden..][..hidden],
-                    &scratch.block_out[i * hidden..][..hidden],
-                );
-            }
-
-            for i in 0..tokens {
-                let normed = &mut scratch.normed[i * hidden..][..hidden];
-                normed.copy_from_slice(&scratch.x[i * hidden..][..hidden]);
-                block.post_norm.forward(normed);
-            }
+            block
+                .post_norm
+                .forward_fused(&mut scratch.block_out, &mut scratch.x);
             block
                 .ffn_up
-                .forward(&mut scratch.ffn_up, &scratch.normed, tokens);
+                .forward(&mut scratch.ffn_up, &scratch.block_out, tokens);
             block
                 .ffn_gate
-                .forward(&mut scratch.ffn_gate, &scratch.normed, tokens);
+                .forward(&mut scratch.ffn_gate, &scratch.block_out, tokens);
             for (g, &u) in scratch.ffn_gate.iter_mut().zip(&scratch.ffn_up) {
                 *g = kernels::silu(*g) * u;
             }
             block
                 .ffn_down
-                .forward(&mut scratch.block_out, &scratch.ffn_gate, tokens);
-            for i in 0..tokens {
-                add(
-                    &mut scratch.x[i * hidden..][..hidden],
-                    &scratch.block_out[i * hidden..][..hidden],
-                );
+                .forward(&mut scratch.normed, &scratch.ffn_gate, tokens);
+        }
+        // The final norm fuses the last layer's add, and the rows that get logits are gathered
+        // from what it normalized.
+        output_norm.forward_fused(&mut scratch.normed, &mut scratch.x);
+        let rows = ctx.logits_indices.len();
+        if rows > 0 {
+            let selected = &mut scratch.block_out[..rows * hidden];
+            for (row, &index) in selected.chunks_exact_mut(hidden).zip(ctx.logits_indices) {
+                row.copy_from_slice(&scratch.normed[index as usize * hidden..][..hidden]);
             }
+            embed.logits(logits, selected, rows);
         }
-        for i in 0..tokens {
-            output_norm.forward(&mut scratch.x[i * hidden..][..hidden]);
-        }
-        for (row, &index) in ctx.logits_indices.iter().enumerate() {
-            embed.logits(
-                &mut logits[row * vocab..][..vocab],
-                &scratch.x[index as usize * hidden..][..hidden],
-                1,
-            );
-        }
-    }
-}
-
-fn add(x: &mut [f32], o: &[f32]) {
-    for (v, o) in x.iter_mut().zip(o) {
-        *v += o;
     }
 }
 

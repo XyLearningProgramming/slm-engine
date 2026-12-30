@@ -1,19 +1,44 @@
 use crate::config::SchedulerConfig;
-use crate::engine::BlockTable;
 use crate::engine::KVCacheManager;
-use crate::engine::StateBlocks;
-use crate::engine::StatePage;
-use crate::engine::kv_connector::BlockKind;
-use crate::engine::kv_connector::BlockRef;
 use crate::engine::kv_connector::Matched;
 use crate::engine::kv_connector::SchedulerConnector;
 use crate::engine::sequence::Sequence;
 use crate::engine::sequence::SequenceStatus;
+use crate::error::Error;
 use crate::error::Result;
 use std::collections::VecDeque;
 
+/// One scheduled sequence in a batch. A position at or past `known` reads the token the step
+/// before samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchEntry {
+    pub index: usize,
+    /// The runner knows the sequence by this id across batches, since slots are reused.
+    pub request_id: u64,
+    pub count: usize,
+    pub step: usize,
+    pub(super) known: usize,
+}
+
+impl BatchEntry {
+    pub fn new(index: usize, count: usize, sequence: &Sequence) -> Self {
+        Self {
+            index,
+            request_id: sequence.request_id,
+            count,
+            step: sequence.steps,
+            known: sequence.tokens() - sequence.num_computed_tokens - sequence.tokens_ahead,
+        }
+    }
+
+    /// Whether the step reads through the sequence's last token and so samples one.
+    pub fn samples(&self) -> bool {
+        self.count >= self.known
+    }
+}
+
 /// Steps of one sequence that may be prepared at once: one running and one waiting for it.
-const MAX_STEPS_IN_FLIGHT: usize = 2;
+pub(super) const MAX_CONCURRENT_BATCHES: usize = 2;
 
 /// What one step reads: each scheduled sequence's index and how many tokens it reads.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,8 +46,8 @@ pub struct SchedulerOutput {
     pub num_scheduled_tokens: Vec<(usize, usize)>,
     /// The sequences put back to waiting in this step because blocks ran out.
     pub preempted: Vec<usize>,
-    /// State pages handed out in this step, which start at zero.
-    pub fresh_pages: Vec<StatePage>,
+    /// A connector lookup needs another poll, even if no batch can run yet.
+    pub waiting_for_connector: bool,
 }
 
 /// Orders sequences over steps, as the vLLM v1 scheduler does: running sequences come first in
@@ -69,189 +94,187 @@ impl Scheduler {
     ) -> Result<SchedulerOutput> {
         let mut output = SchedulerOutput::default();
         let mut budget = self.config.max_num_batched_tokens;
-        let threshold = self.config.long_prefill_token_threshold;
         let max_model_len = self.config.max_model_len as usize;
-
         let mut i = 0;
         while i < self.running.len() && budget > 0 {
             let index = self.running[i];
-            let sequence = &sequences[index];
-            let computed = sequence.num_computed_tokens;
-            let start = computed + sequence.tokens_ahead;
-            let unscheduled = sequence.tokens() - start;
-            let mut count = unscheduled.min(budget);
-            if count == 0
-                && sequence.in_flight < MAX_STEPS_IN_FLIGHT
-                && sequence.output_len() + sequence.sampling_in_flight
-                    < sequence.params.max_tokens as usize
-                && start < max_model_len
+            let seq = &mut sequences[index];
+            let start = seq.num_computed_tokens + seq.tokens_ahead;
+            let known = seq.tokens();
+            let limit = known + seq.sampling_in_flight;
+            // The next step could overwrite the imported state before its load is confirmed.
+            if seq.loading_from.is_some()
+                || seq.in_flight >= MAX_CONCURRENT_BATCHES
+                || start >= limit
+                || seq.output_len() + seq.sampling_in_flight >= seq.params.max_tokens as usize
+                || limit >= max_model_len && start >= known
             {
-                count = 1;
-            }
-            let prefilling = start < sequence.num_prompt_tokens();
-            if prefilling && self.running.len() > 1 {
-                count = count.min(threshold);
-            }
-            let block_size = cache.block_size();
-            if prefilling && cache.keeps_boundary_state() {
-                // A chunk ends at a block boundary, so the state there is kept whole.
-                let boundary = (start / block_size + 1) * block_size;
-                count = count.min(boundary - start);
-            }
-            let sequence = &mut sequences[index];
-            if !cache.allocate_slots(&mut sequence.blocks, start, count) {
-                if !may_preempt {
-                    break;
-                }
-                // The newest running sequence gives up its blocks; this may be the one that
-                // needed them. Start over, since the freed blocks serve earlier sequences first.
-                let victim = self.running[self.running.len() - 1];
-                self.preempt(victim, sequences, cache);
-                output.preempted.push(victim);
-                i = 0;
+                i += 1;
                 continue;
             }
-            if count > 0 {
+            let count = self.chunk_size(seq, cache, start, limit, budget, self.running.len() > 1);
+            if cache.prepare_step(seq, count) {
                 output.num_scheduled_tokens.push((index, count));
                 budget -= count;
+                i += 1;
+            } else if may_preempt {
+                // Retry just the blocked row if it survived. Earlier rows own their budget.
+                let victim = *self.running.last().unwrap();
+                self.preempt_request(victim, sequences, cache);
+                output.preempted.push(victim);
+            } else {
+                break;
             }
-            i += 1;
         }
 
+        // Leave deferred requests in arrival order and probe each at most once per pass.
+        let mut deferred = 0;
         while budget > 0 && self.running.len() < self.config.max_num_seqs {
-            let Some(&index) = self.waiting.front() else {
+            let Some(&index) = self.waiting.get(deferred) else {
                 break;
             };
-            let mut remaining = sequences[index].tokens() - sequences[index].num_computed_tokens;
-            if remaining == 0 {
-                remaining = 1;
+            let seq = &mut sequences[index];
+            if seq.block_size == 0 {
+                seq.set_block_size(cache.block_size());
             }
-            let mut count = remaining.min(budget);
-            if !self.running.is_empty() {
-                count = count.min(threshold);
-            }
-            let block_size = cache.block_size();
-            if cache.keeps_boundary_state() && remaining > 1 {
-                let boundary = (sequences[index].num_computed_tokens / block_size + 1) * block_size;
-                count = count.min(boundary.max(1) - sequences[index].num_computed_tokens);
-            }
-            let local_hit = cache.caches_prefixes();
-            if local_hit {
-                output
-                    .fresh_pages
-                    .extend(cache.get_computed_blocks(&mut sequences[index]));
-            }
-            // The connector's store may hold more of the prefix than the local cache does.
-            let sequence = &mut sequences[index];
-            let matched =
-                connector.get_num_new_matched_tokens(sequence.request_id, sequence.block_hashes());
-            // A request whose tokens are being stored waits for the batch that stores them, and
-            // with it the requests behind, since the queue is in arrival order.
-            if matched == Matched::Pending {
-                break;
-            }
-            if let Matched::Tokens(external) = matched
-                && external > sequence.num_computed_tokens
+            let (hits, local, junction) = cache.get_computed_blocks(seq);
+            let usable = (seq.tokens() - 1) / cache.block_size();
+            let hashes = &seq.block_hashes()[..usable];
+            let external = match connector.get_num_new_matched_tokens(seq.request_id, hashes, local)
             {
-                output
-                    .fresh_pages
-                    .extend(admit_from_connector(cache, sequence, external));
-                connector.schedule_load(sequence.request_id, external_blocks(sequence));
+                Matched::Pending => {
+                    output.waiting_for_connector = true;
+                    deferred += 1;
+                    continue;
+                }
+                Matched::None => 0,
+                Matched::Tokens(n) => n,
+            };
+            if !external.is_multiple_of(cache.block_size())
+                || external > usable * cache.block_size() - local
+            {
+                return Err(Error::Cache("invalid connector prefix length".into()));
             }
-            if local_hit || sequences[index].num_cached_tokens > 0 {
-                remaining = sequences[index].tokens() - sequences[index].num_computed_tokens;
-                count = count.min(remaining.max(1));
-            }
-            // A waiting sequence is admitted only if the pool can hold its whole prompt, which
-            // it then reserves, so it is not stopped halfway for lack of blocks.
-            let state_groups = cache.state_groups();
-            let sequence = &mut sequences[index];
-            sequence.state.resize(state_groups, StateBlocks::default());
-            let pages = cache
-                .allocate_states(&mut sequence.state)
-                .map(|fresh| output.fresh_pages.extend(fresh))
-                .is_some();
-            let admitted = pages
-                && cache.has_slots_for(
-                    sequence.blocks.len(),
-                    sequence.num_computed_tokens,
-                    remaining,
-                )
-                && cache.allocate_slots(
-                    &mut sequence.blocks,
-                    sequence.num_computed_tokens,
-                    remaining,
-                );
-            if !admitted {
-                cache.free_state(&mut sequence.state);
+            if !cache.admit(seq, hits, external) {
                 break;
             }
-            self.waiting.pop_front();
+            seq.shared_prefix_boundary = junction;
+            if external > 0 {
+                connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
+            }
+            let count = self.chunk_size(
+                seq,
+                cache,
+                seq.num_computed_tokens,
+                seq.tokens(),
+                budget,
+                !self.running.is_empty(),
+            );
+            self.waiting.remove(deferred);
             self.running.push(index);
-            sequences[index].status = SequenceStatus::Running;
+            seq.status = SequenceStatus::Running;
             output.num_scheduled_tokens.push((index, count));
             budget -= count;
         }
+        debug_assert!(
+            output
+                .num_scheduled_tokens
+                .iter()
+                .enumerate()
+                .all(|(i, &(id, n))| {
+                    n > 0
+                        && !output.num_scheduled_tokens[..i]
+                            .iter()
+                            .any(|&(other, _)| id == other)
+                })
+        );
         Ok(output)
     }
 
-    fn preempt(&mut self, index: usize, sequences: &mut [Sequence], cache: &mut KVCacheManager) {
+    /// Record lookahead only after the batch has been submitted successfully.
+    pub fn update_after_schedule(sequences: &mut [Sequence], entries: &[BatchEntry]) {
+        for entry in entries {
+            let seq = &mut sequences[entry.index];
+            debug_assert_eq!(seq.request_id, entry.request_id);
+            debug_assert_eq!(seq.steps, entry.step);
+            seq.in_flight += 1;
+            seq.tokens_ahead += entry.count;
+            seq.sampling_in_flight += usize::from(entry.samples());
+            seq.steps += 1;
+        }
+    }
+
+    /// Retire every submitted row, publishing only work that actually ran.
+    /// The core can release previously finished requests once their last row drains.
+    pub fn update_from_output(
+        sequences: &mut [Sequence],
+        entries: &[BatchEntry],
+        dropped: &[usize],
+        cache: &mut KVCacheManager,
+    ) -> Vec<usize> {
+        let mut drained = Vec::new();
+        for entry in entries {
+            let seq = &mut sequences[entry.index];
+            debug_assert_eq!(seq.request_id, entry.request_id);
+            debug_assert_eq!(seq.steps - seq.in_flight, entry.step);
+            seq.in_flight -= 1;
+            seq.tokens_ahead -= entry.count;
+            seq.sampling_in_flight -= usize::from(entry.samples());
+            if seq.is_finished() {
+                if seq.in_flight == 0 {
+                    drained.push(entry.index);
+                }
+            } else if !dropped.contains(&entry.index) {
+                let start = seq.num_computed_tokens;
+                seq.num_computed_tokens += entry.count;
+                cache.cache_blocks(seq, start..seq.num_computed_tokens, entry.step + 1);
+            }
+        }
+        drained
+    }
+
+    fn chunk_size(
+        &self,
+        seq: &Sequence,
+        cache: &KVCacheManager,
+        start: usize,
+        limit: usize,
+        budget: usize,
+        shared: bool,
+    ) -> usize {
+        let mut count = (limit - start).min(budget);
+        let threshold = self.config.long_prefill_token_threshold;
+        let prefill_end = seq.num_prompt_tokens().max(seq.tokens() - 1);
+        if start < prefill_end {
+            if shared && threshold > 0 {
+                count = count.min(threshold);
+            }
+            // A prompt chunk that would cross its sequence's junction ends there, so the
+            // state that step writes is kept under the boundary's hash.
+            if cache.shared_prefix_checkpoint() && seq.shared_prefix_boundary > start {
+                count = count.min(seq.shared_prefix_boundary - start);
+            }
+            // Materialize the last reachable checkpoint, allowing multiple blocks per forward.
+            if cache.keeps_boundary_state() {
+                let end = (start + count).min(prefill_end);
+                let boundary = end - end % cache.block_size();
+                if boundary > start {
+                    count = boundary - start;
+                }
+            }
+        }
+        count
+    }
+
+    fn preempt_request(
+        &mut self,
+        index: usize,
+        sequences: &mut [Sequence],
+        cache: &mut KVCacheManager,
+    ) {
         sequences[index].status = SequenceStatus::Preempted;
         cache.free_sequence(&mut sequences[index]);
         self.running.retain(|&i| i != index);
         self.waiting.push_front(index);
     }
-}
-
-/// Starts a sequence from the connector's store with the first `external` tokens counted as read:
-/// it takes local blocks for their key/value rows and fresh state pages, which the executor
-/// fills from the store. Returns the fresh state pages, which the runner zeroes first.
-fn admit_from_connector(
-    cache: &mut KVCacheManager,
-    sequence: &mut Sequence,
-    external: usize,
-) -> Vec<StatePage> {
-    let block_size = cache.block_size();
-    let blocks = external / block_size;
-    sequence
-        .state
-        .resize(cache.state_groups(), StateBlocks::default());
-    let Some(fresh) = cache.allocate_states(&mut sequence.state) else {
-        cache.free_state(&mut sequence.state);
-        return Vec::new();
-    };
-    let mut table: BlockTable = Vec::with_capacity(blocks);
-    if !cache.allocate_slots(&mut table, 0, external) {
-        cache.free_state(&mut sequence.state);
-        cache.free(&table);
-        return Vec::new();
-    }
-    sequence.blocks = table;
-    sequence.num_computed_tokens = external;
-    sequence.num_cached_tokens = external;
-    fresh
-}
-
-/// The blocks the executor fills from the store for a sequence admitted from it: the
-/// key/value blocks of the tokens the store holds and, at their last boundary, the state page
-/// each recurrent group reads next.
-fn external_blocks(sequence: &Sequence) -> Vec<BlockRef> {
-    let blocks = sequence.num_cached_tokens / sequence.block_size;
-    let boundary = sequence.block_hashes()[blocks - 1];
-    let mut refs: Vec<BlockRef> = (0..blocks)
-        .map(|i| BlockRef {
-            block_id: sequence.blocks[i],
-            hash: sequence.block_hashes()[i],
-            kind: BlockKind::KeyValue,
-        })
-        .collect();
-    for (group, state) in sequence.state.iter().enumerate() {
-        let read = state.pair(0).expect("the sequence holds state pages").0;
-        refs.extend(read.iter().map(|&block_id| BlockRef {
-            block_id,
-            hash: boundary,
-            kind: BlockKind::State { group },
-        }));
-    }
-    refs
 }

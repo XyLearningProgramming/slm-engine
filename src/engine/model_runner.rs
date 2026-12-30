@@ -1,56 +1,31 @@
 use crate::config::EngineConfig;
+use crate::engine::FinishReason;
 use crate::engine::KVBytes;
 use crate::engine::KVCacheManager;
-use crate::engine::StateBlocks;
 use crate::engine::StatePage;
+use crate::kernels::ThreadPool;
 
 use crate::engine::context::ForwardContext;
 use crate::engine::kv_connector::ConnectorMeta;
 use crate::engine::kv_connector::WorkerConnector;
+use crate::engine::scheduler::BatchEntry;
 use crate::engine::sequence::Sequence;
 use crate::error::Error;
 use crate::error::Result;
-use crate::layers::sampler::sample;
+use crate::layers::sampler::sample_with_temperature;
 use crate::models::Model;
 use crate::models::ModelInfo;
 use crate::sampling::Rng;
-use crate::sampling::SamplingParams;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::sampling::SamplingMetadata;
 
 /// The token a step reads before the step before it has sampled it, as vLLM v1's placeholder
 /// token: the model runner fills it from that step's sample.
 pub const PLACEHOLDER: u32 = u32::MAX;
 
-/// One scheduled sequence in a batch. A position at or past `known` reads the token the step
-/// before samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchEntry {
-    pub index: usize,
-    /// The runner knows the sequence by this id across batches, since slots are reused.
-    pub request_id: u64,
-    pub count: usize,
-    pub step: usize,
-    known: usize,
-}
-
-impl BatchEntry {
-    /// Whether the step reads through the sequence's last token and so samples one.
-    pub fn samples(&self) -> bool {
-        self.count >= self.known
-    }
-}
-
-/// How one row of a batch is sampled: the sequence's parameters, its generator, the last token
-/// of its prompt, which a stop token id must not merely repeat, and how many tokens the
-/// sequence may hold.
 struct SampleRule {
-    params: SamplingParams,
+    params: SamplingMetadata,
     rng: Rng,
-    prompt_last: Option<u32>,
-    max_tokens: usize,
-    max_model_len: usize,
-    prompt_len: usize,
+    last: bool,
 }
 
 /// One model call: the tokens of several sequences grouped by sequence, the blocks they read
@@ -78,20 +53,40 @@ impl Batch {
     /// tokens need and the state pages of its step, which follow from how many steps it has run,
     /// and each sequence whose tokens are then all read gets a row of logits.
     pub fn prepare(
-        cache: &mut KVCacheManager,
-        sequences: &mut [Sequence],
+        cache: &KVCacheManager,
+        sequences: &[Sequence],
         scheduled: &[(usize, usize)],
         config: &EngineConfig,
         id: u64,
     ) -> Result<Self> {
-        let total: usize = scheduled.iter().map(|&(_, count)| count).sum();
-        assert!(
-            total <= config.scheduler.max_num_batched_tokens,
-            "a step reads {total} tokens, more than the {} allowed",
-            config.scheduler.max_num_batched_tokens
-        );
         let max_model_len = config.scheduler.max_model_len as usize;
-        let state_groups = cache.state_groups();
+        let state_groups = cache.num_state_groups();
+        let mut total = 0;
+        for (i, &(index, count)) in scheduled.iter().enumerate() {
+            let sequence = sequences
+                .get(index)
+                .ok_or_else(|| Error::Engine("unknown sequence".into()))?;
+            let start = sequence.num_computed_tokens + sequence.tokens_ahead;
+            if count == 0
+                || count > config.scheduler.max_num_batched_tokens - total
+                || scheduled[..i].iter().any(|&(other, _)| index == other)
+                || start > sequence.tokens()
+                || start + count > sequence.tokens() + sequence.sampling_in_flight
+                || start + count > max_model_len
+            {
+                return Err(Error::Engine("invalid scheduled tokens".into()));
+            }
+            if sequence.state.len() != state_groups
+                || sequence
+                    .state
+                    .iter()
+                    .any(|s| s.pair(sequence.steps).is_none())
+                || sequence.blocks.len() < (start + count).div_ceil(cache.block_size())
+            {
+                return Err(Error::Engine("missing step reservation".into()));
+            }
+            total += count;
+        }
         let mut batch = Self {
             id,
             entries: Vec::with_capacity(scheduled.len()),
@@ -103,50 +98,17 @@ impl Batch {
             block_tables: Vec::new(),
             table_len: 1,
             state_groups,
-            state_page: cache.blocks_per_page_of(state_groups),
+            state_page: cache.blocks_per_page(),
             state_blocks: Vec::new(),
             rules: Vec::new(),
             connector_meta: ConnectorMeta::default(),
         };
         for &(index, count) in scheduled {
-            let sequence = &mut sequences[index];
+            let sequence = &sequences[index];
             let known = sequence.tokens();
             let start = sequence.num_computed_tokens + sequence.tokens_ahead;
             let step = sequence.steps;
-            assert!(
-                start <= known && start + count <= known + 1,
-                "a step reads {count} tokens from position {start} of a sequence of {known} tokens"
-            );
-            assert!(
-                start + count <= max_model_len,
-                "a step reads past max_model_len {max_model_len}"
-            );
-            if sequence.block_size == 0 {
-                sequence.set_block_size(cache.block_size());
-            }
-            sequence.state.resize(state_groups, StateBlocks::default());
-            let short =
-                || Error::Engine("the pool ran short for a step the scheduler admitted".into());
-            batch.zero.extend(
-                cache
-                    .allocate_states(&mut sequence.state)
-                    .ok_or_else(short)?,
-            );
-            batch.zero.extend(
-                cache
-                    .ensure_writable(&mut sequence.state, step)
-                    .ok_or_else(short)?,
-            );
-            if !cache.allocate_slots(&mut sequence.blocks, start, count) {
-                return Err(short());
-            }
-            let entry = BatchEntry {
-                index,
-                request_id: sequence.request_id,
-                count,
-                step,
-                known: known - start,
-            };
+            let entry = BatchEntry::new(index, count, sequence);
             batch.queries.push(batch.tokens.len() as u32);
             for position in start..start + count {
                 batch.tokens.push(if position < known {
@@ -164,12 +126,10 @@ impl Batch {
                 batch.state_blocks.extend_from_slice(read);
                 batch.state_blocks.extend_from_slice(write);
             }
-            batch.table_len = batch.table_len.max(sequence.blocks.len());
+            batch.table_len = batch
+                .table_len
+                .max((start + count).div_ceil(cache.block_size()));
             batch.entries.push(entry);
-            sequence.in_flight += 1;
-            sequence.tokens_ahead += count;
-            sequence.sampling_in_flight += entry.samples() as usize;
-            sequence.steps += 1;
         }
         batch.queries.push(batch.tokens.len() as u32);
         batch
@@ -178,15 +138,15 @@ impl Batch {
         for (b, entry) in batch.entries.iter().enumerate() {
             let sequence = &sequences[entry.index];
             let row = &mut batch.block_tables[b * batch.table_len..][..batch.table_len];
-            row[..sequence.blocks.len()].copy_from_slice(&sequence.blocks);
+            let visible = (batch.seq_lens[b] as usize).div_ceil(cache.block_size());
+            row[..visible].copy_from_slice(&sequence.blocks[..visible]);
             if entry.samples() {
+                let produced = sequence.output_len() + sequence.sampling_in_flight + 1;
                 batch.rules.push(SampleRule {
                     params: sequence.params.clone(),
                     rng: sequence.rng,
-                    prompt_last: sequence.prompt_token_ids().last().copied(),
-                    max_tokens: sequence.params.max_tokens as usize,
-                    max_model_len: config.scheduler.max_model_len as usize,
-                    prompt_len: sequence.num_prompt_tokens(),
+                    last: produced >= sequence.params.max_tokens as usize
+                        || sequence.num_prompt_tokens() + produced >= max_model_len,
                 });
             }
         }
@@ -219,6 +179,7 @@ pub struct Sample {
     pub token: u32,
     /// The token is the end-of-text token, which ends the request and is not kept.
     pub eos: bool,
+    pub finish_reason: Option<FinishReason>,
     /// The token is one of the request's stop token ids, which ends the request.
     pub stop_token: Option<u32>,
     pub rng: Rng,
@@ -244,10 +205,9 @@ pub struct ModelRunner {
     bytes: KVBytes,
     logits: Vec<f32>,
     step: Step,
-    /// The last token each request sampled and how many it has sampled, by request id, which
-    /// stays the request's own when a sequence's slot is taken over by another request.
-    samples: HashMap<u64, (u32, usize)>,
-    finished: HashSet<u64>,
+    // At depth two a placeholder can only depend on the immediately preceding batch.
+    previous: Vec<Sample>,
+    pool: ThreadPool,
     worker: Option<Box<dyn WorkerConnector>>,
 }
 
@@ -261,6 +221,7 @@ struct Step {
     block_tables: Vec<u32>,
     state_blocks: Vec<u32>,
     logits_indices: Vec<u32>,
+    slot_mapping: Vec<usize>,
 }
 
 impl Step {
@@ -273,6 +234,7 @@ impl Step {
             block_tables,
             state_blocks,
             logits_indices,
+            slot_mapping,
         } = self;
         tokens.clear();
         positions.clear();
@@ -281,6 +243,7 @@ impl Step {
         block_tables.clear();
         state_blocks.clear();
         logits_indices.clear();
+        slot_mapping.clear();
     }
 }
 
@@ -291,22 +254,40 @@ impl ModelRunner {
         worker: Option<Box<dyn WorkerConnector>>,
     ) -> Result<(KVCacheManager, Self)> {
         let info = model.info();
+        let scheduler = config.scheduler;
+        if scheduler.max_num_seqs == 0
+            || scheduler.max_num_batched_tokens < scheduler.max_num_seqs
+            || scheduler.max_num_batched_tokens > u32::MAX as usize
+            || !(2..=info.context_length).contains(&scheduler.max_model_len)
+            || info.vocab_size == 0
+            || config.num_threads == 0
+        {
+            return Err(Error::Config("invalid runner dimensions".into()));
+        }
         let (cache, bytes) = KVCacheManager::new(
             &model.cache_specs(),
             &config.cache,
             config.kv_connector.is_some(),
         )?;
+        // Direct callers can construct or edit EngineConfig after resolution.
+        let blocks_per_state = cache
+            .num_state_groups()
+            .checked_mul(cache.blocks_per_page())
+            .ok_or_else(|| Error::Config("invalid cache capacity".into()))?;
+        config
+            .cache
+            .resolve_model_len(blocks_per_state, Some(scheduler.max_model_len))?;
         Ok((
             cache,
             Self {
                 model,
                 info,
+                pool: ThreadPool::new(config.num_threads)?,
                 config,
                 bytes,
                 logits: Vec::new(),
                 step: Step::default(),
-                samples: HashMap::new(),
-                finished: HashSet::new(),
+                previous: Vec::new(),
                 worker,
             },
         ))
@@ -346,42 +327,54 @@ impl ModelRunner {
             stored: Vec::new(),
         };
         let mut rules = batch.rules.iter();
-        let mut rows: Vec<(usize, u64, usize)> = Vec::with_capacity(batch.rules.len());
-        let mut kept = 0;
+        let mut rows = Vec::with_capacity(batch.rules.len());
         for (b, entry) in batch.entries.iter().enumerate() {
-            if self.finished.contains(&entry.request_id) {
-                output.dropped.push(entry.index);
-                continue;
-            }
+            let rule = entry
+                .samples()
+                .then(|| rules.next().expect("a rule per row"));
+            let previous = if entry.known == 0 {
+                let prev = self
+                    .previous
+                    .iter()
+                    .find(|sample| {
+                        sample.index == entry.index && sample.request_id == entry.request_id
+                    })
+                    .ok_or_else(|| Error::Engine("missing previous sample".into()))?;
+                if prev.finish_reason.is_some() {
+                    output.dropped.push(entry.index);
+                    continue;
+                }
+                Some(prev)
+            } else {
+                None
+            };
             let first = batch.queries[b] as usize;
             let last = batch.queries[b + 1] as usize;
-            let start = batch.positions[first] as usize;
             step.queries.push(step.tokens.len() as u32);
-            for &position in &batch.positions[first..last] {
-                step.positions.push(position);
+            let table = &batch.block_tables[b * batch.table_len..][..batch.table_len];
+            let size = self.config.cache.block_size;
+            for i in first..last {
+                let pos = batch.positions[i] as usize;
+                step.positions.push(batch.positions[i]);
+                step.slot_mapping
+                    .push(table[pos / size] as usize * size + pos % size);
                 step.tokens
-                    .push(if (position as usize) < start + entry.known {
-                        batch.tokens[first + (position as usize - start)]
-                    } else {
-                        self.samples[&entry.request_id].0
-                    });
+                    .push(previous.map_or(batch.tokens[i], |sample| sample.token));
             }
             step.seq_lens.push(batch.seq_lens[b]);
             let page = batch.state_page;
             let state = &batch.state_blocks[b * batch.state_groups * 2 * page..];
             step.state_blocks
                 .extend_from_slice(&state[..batch.state_groups * 2 * page]);
-            step.block_tables
-                .extend_from_slice(&batch.block_tables[b * batch.table_len..][..batch.table_len]);
-            if entry.samples() {
+            step.block_tables.extend_from_slice(table);
+            if let Some(rule) = rule {
                 step.logits_indices.push((step.tokens.len() - 1) as u32);
-                rules.next().expect("a rule per row");
-                rows.push((entry.index, entry.request_id, step.logits_indices.len() - 1));
+                rows.push((entry, rule, previous.map_or(rule.rng, |sample| sample.rng)));
             }
-            kept += 1;
         }
         step.queries.push(step.tokens.len() as u32);
-        if kept == 0 {
+        self.previous.clear();
+        if step.tokens.is_empty() {
             if let Some(worker) = &mut self.worker {
                 output.stored = worker.wait_for_save(&self.bytes)?;
             }
@@ -390,69 +383,50 @@ impl ModelRunner {
         let vocab = self.info.vocab_size as usize;
         self.logits.clear();
         self.logits.resize(step.logits_indices.len() * vocab, 0.0);
-        self.model.forward(
-            &ForwardContext {
-                tokens: &step.tokens,
-                positions: &step.positions,
-                queries: &step.queries,
-                seq_lens: &step.seq_lens,
-                block_tables: &step.block_tables,
-                state_groups: batch.state_groups,
-                state_page: batch.state_page,
-                state_blocks: &step.state_blocks,
-                logits_indices: &step.logits_indices,
-            },
-            &mut self.bytes.store(),
-            &mut self.logits,
-        );
+        self.pool.install(|| {
+            self.model.forward(
+                &ForwardContext {
+                    tokens: &step.tokens,
+                    positions: &step.positions,
+                    queries: &step.queries,
+                    slot_mapping: &step.slot_mapping,
+                    seq_lens: &step.seq_lens,
+                    block_tables: &step.block_tables,
+                    state_groups: batch.state_groups,
+                    state_page: batch.state_page,
+                    state_blocks: &step.state_blocks,
+                    logits_indices: &step.logits_indices,
+                },
+                &mut self.bytes.store(),
+                &mut self.logits,
+            )
+        });
         if let Some(worker) = &mut self.worker {
             output.stored = worker.wait_for_save(&self.bytes)?;
         }
-        for (row, rule) in rows.iter().zip(&batch.rules) {
-            output.samples.push(self.sample(row.2, row.0, row.1, rule)?);
+        for (row, (entry, rule, mut rng)) in rows.into_iter().enumerate() {
+            let token =
+                sample_with_temperature(self.logits(row), rule.params.temperature, &mut rng)?;
+            let eos = !rule.params.ignore_eos && token == self.info.eos_token_id;
+            let stop_token = rule.params.stop_token_ids.contains(&token).then_some(token);
+            let finish_reason = if eos || stop_token.is_some() {
+                Some(FinishReason::Stop)
+            } else if rule.last {
+                Some(FinishReason::Length)
+            } else {
+                None
+            };
+            output.samples.push(Sample {
+                index: entry.index,
+                request_id: entry.request_id,
+                token,
+                eos,
+                stop_token,
+                finish_reason,
+                rng,
+            });
         }
-        // A dropped entry was the request's last step, so the runner forgets the request.
-        for entry in batch
-            .entries
-            .iter()
-            .filter(|e| output.dropped.contains(&e.index))
-        {
-            self.samples.remove(&entry.request_id);
-            self.finished.remove(&entry.request_id);
-        }
+        self.previous.clone_from(&output.samples);
         Ok(output)
-    }
-
-    fn sample(
-        &mut self,
-        row: usize,
-        index: usize,
-        request_id: u64,
-        rule: &SampleRule,
-    ) -> Result<Sample> {
-        let vocab = self.info.vocab_size as usize;
-        let row = &self.logits[row * vocab..][..vocab];
-        let mut rng = rule.rng;
-        let token = sample(row, &rule.params, &mut rng)?;
-        let produced_before = self.samples.get(&request_id).map_or(0, |(_, n)| *n);
-        let eos = !rule.params.ignore_eos && token == self.info.eos_token_id;
-        let stop_token = (rule.params.stop_token_ids.contains(&token)
-            && !(produced_before == 0 && rule.prompt_last == Some(token)))
-        .then_some(token);
-        let produced = produced_before + 1;
-        self.samples.insert(request_id, (token, produced));
-        let length =
-            produced >= rule.max_tokens || rule.prompt_len + produced >= rule.max_model_len;
-        if eos || stop_token.is_some() || length {
-            self.finished.insert(request_id);
-        }
-        Ok(Sample {
-            index,
-            request_id,
-            token,
-            eos,
-            stop_token,
-            rng,
-        })
     }
 }

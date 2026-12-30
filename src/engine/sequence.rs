@@ -1,9 +1,9 @@
 use crate::engine::BlockHash;
 use crate::engine::BlockTable;
 use crate::engine::StateBlocks;
-use crate::engine::StatePage;
 use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
+use crate::sampling::SamplingMetadata;
 use crate::sampling::SamplingParams;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,17 +40,16 @@ impl SequenceStatus {
 /// One request's tokens, its place in the caches, and how far the model has read.
 pub struct Sequence {
     pub request_id: u64,
-    pub params: SamplingParams,
+    pub params: SamplingMetadata,
     pub num_computed_tokens: usize,
+    /// First external KV block awaiting local publication on successful completion.
+    pub(super) loading_from: Option<usize>,
     /// Steps prepared but not finished, as one scheduled ahead of the other; their blocks stay allocated.
     pub(super) in_flight: usize,
     /// Tokens those steps read beyond the ones computed, which is where the next step starts.
     pub(super) tokens_ahead: usize,
     /// Steps in flight that sample a token, which count toward the request's length.
     pub(super) sampling_in_flight: usize,
-    /// The state pages a connector's store is still waiting for, which hold a finished
-    /// sequence's blocks until the store has them.
-    pub(super) held_for_save: Option<Vec<StatePage>>,
     /// How many steps the sequence has run and prepared, which picks its state pages.
     pub(super) steps: usize,
     pub status: SequenceStatus,
@@ -62,10 +61,16 @@ pub struct Sequence {
     pub(super) block_size: usize,
     /// The hash of every full block of tokens so far, each built on the one before it.
     pub(super) block_hashes: Vec<BlockHash>,
-    /// The hash of the block boundary whose state page this sequence keeps for reuse.
-    pub(super) checkpoint: Option<BlockHash>,
+    /// The boundary this request may retire on its next publication. Shared junctions
+    /// remain in the cache independently.
+    pub(super) replaceable_checkpoint: Option<BlockHash>,
+    /// Whole tokens of a shared prefix whose blocks this sequence found but cannot resume
+    /// from, where an earlier request with the same tokens stopped; as vLLM's
+    /// `Request.shared_prefix_boundary`, zero when there is none.
+    pub shared_prefix_boundary: usize,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
+    pub(super) prefill_reported: bool,
     /// The request's generator: seeded by the request, or drawn from the engine's.
     pub(super) rng: Rng,
 }
@@ -74,12 +79,12 @@ impl Sequence {
     pub fn new(request_id: u64, prompt: Vec<u32>, params: SamplingParams, rng: Rng) -> Self {
         Self {
             request_id,
-            params,
+            params: params.into(),
             num_computed_tokens: 0,
+            loading_from: None,
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
-            held_for_save: None,
             steps: 0,
             status: SequenceStatus::Waiting,
             prompt,
@@ -88,10 +93,27 @@ impl Sequence {
             state: Vec::new(),
             block_size: 0,
             block_hashes: Vec::new(),
-            checkpoint: None,
+            replaceable_checkpoint: None,
+            shared_prefix_boundary: 0,
             num_cached_tokens: 0,
+            prefill_reported: false,
             rng,
         }
+    }
+
+    /// Keep a finished slot addressable until reuse without retaining request buffers.
+    pub(super) fn retire(&mut self) {
+        debug_assert!(self.is_finished() && self.in_flight == 0);
+        debug_assert!(self.blocks.is_empty());
+        *self = Self {
+            status: self.status,
+            ..Self::new(
+                self.request_id,
+                Vec::new(),
+                SamplingParams::default(),
+                self.rng,
+            )
+        };
     }
 
     pub fn prompt_token_ids(&self) -> &[u32] {
@@ -160,6 +182,26 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_slot_drops_its_request_buffers() {
+        for reason in [FinishReason::Aborted, FinishReason::Length] {
+            let params = SamplingParams {
+                stop_token_ids: vec![9; 1024],
+                ..Default::default()
+            };
+            let mut seq = Sequence::new(7, vec![1; 64], params, Rng::new(0));
+            seq.set_block_size(4);
+            seq.push(2);
+            seq.status = SequenceStatus::Finished(reason);
+            seq.retire();
+            assert!(seq.is_finished());
+            assert_eq!(seq.prompt.capacity(), 0);
+            assert_eq!(seq.output.capacity(), 0);
+            assert!(seq.params.stop_token_ids.is_empty());
+            assert_eq!(seq.block_hashes.capacity(), 0);
+        }
+    }
 
     #[test]
     fn reads_prompt_and_output_tokens_in_order() {

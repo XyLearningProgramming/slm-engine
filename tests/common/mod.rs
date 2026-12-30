@@ -1,6 +1,7 @@
 use slm_engine::engine::Batch;
 use slm_engine::engine::KVCacheManager;
 use slm_engine::engine::ModelRunner;
+use slm_engine::engine::Scheduler;
 use slm_engine::engine::Sequence;
 use slm_engine::sampling::Rng;
 use slm_engine::sampling::SamplingParams;
@@ -10,8 +11,9 @@ use std::sync::atomic::Ordering;
 
 /// A greedy sequence for these prompt token ids.
 pub fn sequence(prompt: Vec<u32>) -> Sequence {
+    static IDS: AtomicU64 = AtomicU64::new(0);
     Sequence::new(
-        0,
+        IDS.fetch_add(1, Ordering::Relaxed),
         prompt,
         SamplingParams {
             temperature: 0.0,
@@ -28,8 +30,6 @@ pub fn sequence(prompt: Vec<u32>) -> Sequence {
 pub struct Runner {
     pub cache: KVCacheManager,
     runner: ModelRunner,
-    /// State pages the scheduler handed out, zeroed by the next step.
-    pub fresh: Vec<slm_engine::engine::StatePage>,
 }
 
 impl Runner {
@@ -38,11 +38,7 @@ impl Runner {
         config: slm_engine::config::EngineConfig,
     ) -> slm_engine::error::Result<Self> {
         let (cache, runner) = ModelRunner::new(model, config, None)?;
-        Ok(Self {
-            cache,
-            runner,
-            fresh: Vec::new(),
-        })
+        Ok(Self { cache, runner })
     }
 
     pub fn free(&mut self, sequence: &mut Sequence) {
@@ -67,20 +63,35 @@ pub fn step(
     sequences: &mut [Sequence],
     scheduled: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
+    for &(index, count) in scheduled {
+        assert!(runner.cache.prepare_step(&mut sequences[index], count));
+    }
+    execute(runner, sequences, scheduled)
+}
+
+pub fn execute(
+    runner: &mut Runner,
+    sequences: &mut [Sequence],
+    scheduled: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
     let id = BATCH_IDS.fetch_add(1, Ordering::Relaxed);
     let mut batch = Batch::prepare(
-        &mut runner.cache,
+        &runner.cache,
         sequences,
         scheduled,
         runner.runner.config(),
         id,
     )
     .unwrap();
-    batch.add_zero_pages(std::mem::take(&mut runner.fresh));
+    batch.add_zero_pages(runner.cache.take_zero_pages());
     let output = runner.runner.execute(&batch).unwrap();
-    runner
-        .cache
-        .complete(sequences, batch.entries(), &output.dropped);
+    Scheduler::update_after_schedule(sequences, batch.entries());
+    Scheduler::update_from_output(
+        sequences,
+        batch.entries(),
+        &output.dropped,
+        &mut runner.cache,
+    );
     output
         .samples
         .iter()

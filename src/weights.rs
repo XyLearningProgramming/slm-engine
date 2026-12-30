@@ -130,9 +130,8 @@ pub struct Weights {
 impl Weights {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let path = gguf.path();
-        let file = std::fs::File::open(path).map_err(|error| file_error(path, error))?;
         // The file is never modified while it is mapped.
-        let map = unsafe { Mmap::map(&file) }.map_err(|error| file_error(path, error))?;
+        let map = unsafe { Mmap::map(&gguf.file) }.map_err(|error| file_error(path, error))?;
         let data = Bytes(std::sync::Arc::new(map));
         let data_start = usize::try_from(gguf.data_offset())
             .map_err(|_| Error::Gguf("the data offset overflows usize".into()))?;
@@ -165,6 +164,9 @@ impl Weights {
                     )));
                 }
             };
+            if in_dim == 0 || out_dim == 0 {
+                return Err(Error::Gguf(format!("`{}` has an empty dimension", t.name)));
+            }
             if in_dim % format.block_values() != 0 {
                 return Err(Error::Gguf(format!(
                     "`{}` has {in_dim} values per row, not a multiple of {}",
@@ -172,9 +174,9 @@ impl Weights {
                     format.block_values()
                 )));
             }
-            let row_len = in_dim / format.block_values() * format.block_bytes();
-            let len = row_len
-                .checked_mul(out_dim)
+            let len = (in_dim / format.block_values())
+                .checked_mul(format.block_bytes())
+                .and_then(|row| row.checked_mul(out_dim))
                 .ok_or_else(|| Error::Gguf(format!("`{}` overflows in size", t.name)))?;
             let start = data_start
                 .checked_add(

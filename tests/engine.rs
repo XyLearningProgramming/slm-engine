@@ -291,11 +291,13 @@ fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run(
     let sender = std::thread::spawn(move || {
         for (id, prompt) in [(0u64, first), (1, second)] {
             let tokens = tokenizer.encode(&prompt).unwrap();
-            client.add_request(EngineCoreRequest {
-                request_id: id,
-                prompt_token_ids: tokens,
-                params: greedy(3),
-            });
+            client
+                .add_request(EngineCoreRequest {
+                    request_id: id,
+                    prompt_token_ids: tokens,
+                    params: greedy(3),
+                })
+                .unwrap();
         }
         client
     });
@@ -371,7 +373,8 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
         &config(Some(8)),
     )
     .unwrap();
-    // Greedy output for this prompt: "The capital of France is located in the south of the".
+    // The kernels pick different continuations at close calls, so the stop string is the
+    // second word of this build's own greedy output, cut wherever it first occurs.
     let full = engine
         .generate_all(
             &prompt,
@@ -384,9 +387,12 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
         )
         .unwrap();
     let text = full.outputs[0].text.clone();
-    let stop_at = text
-        .find(" south")
-        .expect("the output contains the stop string");
+    let stop = text
+        .split(' ')
+        .nth(1)
+        .expect("an answer of at least two words")
+        .to_string();
+    let stop_at = text.find(&stop).expect("the stop string occurs");
     let stopped = engine
         .generate_all(
             &prompt,
@@ -394,7 +400,7 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
                 temperature: 0.0,
                 max_tokens: 8,
                 ignore_eos: true,
-                stop: vec![" south".to_string()],
+                stop: vec![stop.clone()],
                 ..SamplingParams::default()
             },
         )
@@ -403,7 +409,7 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
     assert_eq!(output.finish_reason, Some(FinishReason::Stop));
     assert_eq!(
         output.stop_reason,
-        Some(slm_engine::engine::StopReason::String(" south".to_string()))
+        Some(slm_engine::engine::StopReason::String(stop.clone()))
     );
     assert_eq!(output.text, &text[..stop_at]);
     assert!(output.token_ids.len() < tokens(&full).len());
@@ -416,13 +422,13 @@ fn a_stop_string_ends_the_request_and_cuts_the_text_there() {
                 temperature: 0.0,
                 max_tokens: 8,
                 ignore_eos: true,
-                stop: vec![" south".to_string()],
+                stop: vec![stop.clone()],
                 include_stop_str_in_output: true,
                 ..SamplingParams::default()
             },
         )
         .unwrap();
-    assert_eq!(kept.outputs[0].text, &text[..stop_at + " south".len()]);
+    assert_eq!(kept.outputs[0].text, &text[..stop_at + stop.len()]);
 }
 
 #[test]
@@ -438,14 +444,21 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     .unwrap();
     let full = engine.generate_all(&prompt, greedy(6)).unwrap();
     assert_eq!(tokens(&full).len(), 6);
-    let fourth = tokens(&full)[3];
+    // The kernels pick different continuations at close calls, so the stop id is one of
+    // this build's own tokens: the last whose first occurrence is at itself.
+    let ids = tokens(&full).to_vec();
+    let stop_at = (0..ids.len())
+        .rev()
+        .find(|&i| !ids[..i].contains(&ids[i]))
+        .unwrap_or(0);
+    let stop = ids[stop_at];
     let stopped = engine
         .generate_all(
             &prompt,
             SamplingParams {
                 temperature: 0.0,
                 max_tokens: 6,
-                stop_token_ids: vec![fourth],
+                stop_token_ids: vec![stop],
                 ..SamplingParams::default()
             },
         )
@@ -454,10 +467,10 @@ fn a_stop_token_id_ends_the_request_when_sampled() {
     assert_eq!(output.finish_reason, Some(FinishReason::Stop));
     assert_eq!(
         output.stop_reason,
-        Some(slm_engine::engine::StopReason::TokenId(fourth))
+        Some(slm_engine::engine::StopReason::TokenId(stop))
     );
     // The stop token is part of the output.
-    assert_eq!(tokens(&stopped), &tokens(&full)[..4]);
+    assert_eq!(tokens(&stopped), &ids[..stop_at + 1]);
 }
 
 #[test]
@@ -533,11 +546,13 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
     let engine_config = config(Some(8)).resolve(model.as_ref()).unwrap();
     let (client, outputs, thread) = EngineCore::start(model, engine_config).unwrap();
     for (id, prompt) in [(0u64, &first_ids), (1, &second_ids)] {
-        client.add_request(EngineCoreRequest {
-            request_id: id,
-            prompt_token_ids: prompt.clone(),
-            params: greedy(5),
-        });
+        client
+            .add_request(EngineCoreRequest {
+                request_id: id,
+                prompt_token_ids: prompt.clone(),
+                params: greedy(5),
+            })
+            .unwrap();
     }
     let mut ahead: Vec<(u64, Vec<u32>)> = Vec::new();
     let mut tokens: HashMap<u64, Vec<u32>> = HashMap::new();

@@ -1213,8 +1213,10 @@ dependencies = [
  "half",
  "log",
  "memmap2",
+ "rayon",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokenizers",
  "ureq",
 ]
