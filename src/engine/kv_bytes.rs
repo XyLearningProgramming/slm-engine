@@ -1,6 +1,8 @@
+use crate::engine::context::ForwardContext;
 use crate::error::Error;
 use crate::error::Result;
 use crate::kernels::KvLayout;
+use crate::kernels::StepPages;
 use crate::kernels::as_f32;
 use std::mem::size_of;
 
@@ -216,6 +218,101 @@ impl CacheStore<'_> {
         let write = read.split_off(read.len() / 2);
         (read, write)
     }
+
+    /// Every sequence's state pages of state group `group` for layer `layer`, as one step
+    /// holds them: the page each sequence reads before the step and the page it writes, lent
+    /// together so a page several sequences read is one shared set of pieces while each write
+    /// page stays one sequence's.
+    pub fn state_pages(&mut self, state: (usize, usize), ctx: &ForwardContext) -> StepPages<'_> {
+        let (group, layer) = state;
+        let pieces_per_layer = self.groups[group].pieces_per_layer;
+        let sequences = ctx.sequences();
+        // Per sequence, the read page's ranges then the write page's, in the layer's state order.
+        self.ranges.clear();
+        for seq in 0..sequences {
+            let (read, write) = ctx.state_blocks_of(seq, group);
+            assert_ne!(
+                read, write,
+                "a sequence reads and writes different state pages"
+            );
+            for page in [read, write] {
+                for (block_index, &block) in page.iter().enumerate() {
+                    let first = block_index * pieces_per_layer;
+                    for piece in first..first + pieces_per_layer {
+                        if let Some(range) = self.piece_range(group, layer, block, piece) {
+                            self.ranges.push(range);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            self.ranges.len().is_multiple_of(2 * sequences),
+            "every page holds the same pieces"
+        );
+        let pieces = self.ranges.len() / (2 * sequences);
+        let per_page = 2 * pieces;
+
+        // The distinct ranges in start order, and each occurrence's slot among them.
+        self.order.clear();
+        self.order.extend(0..self.ranges.len());
+        self.order.sort_unstable_by_key(|&i| self.ranges[i]);
+        let mut slots = vec![0; self.ranges.len()];
+        let mut lent: Vec<Slot<'_>> = Vec::new();
+        let mut rest = &mut *self.pool;
+        let mut cursor = 0;
+        let mut previous: Option<(usize, usize)> = None;
+        for &i in &*self.order {
+            let range = self.ranges[i];
+            if previous == Some(range) {
+                slots[i] = lent.len() - 1;
+                continue;
+            }
+            assert!(range.0 >= cursor, "the ranges overlap");
+            let (_, at) = rest.split_at_mut(range.0 - cursor);
+            let (piece, tail) = at.split_at_mut(range.1);
+            rest = tail;
+            cursor = range.0 + range.1;
+            let piece = as_f32(piece);
+            if i % per_page < pieces {
+                let shared: &[f32] = piece;
+                lent.push(Slot::Read(shared));
+            } else {
+                lent.push(Slot::Write(Some(piece)));
+            }
+            previous = Some(range);
+            slots[i] = lent.len() - 1;
+        }
+
+        // The pieces in the order the sequences hold them.
+        let mut reads = Vec::with_capacity(sequences * pieces);
+        let mut writes = Vec::with_capacity(sequences * pieces);
+        for (i, &slot) in slots.iter().enumerate() {
+            match &mut lent[slot] {
+                Slot::Read(piece) => {
+                    assert!(
+                        i % per_page < pieces,
+                        "a sequence reads a page another sequence writes"
+                    );
+                    reads.push(*piece);
+                }
+                Slot::Write(piece) => {
+                    assert!(
+                        i % per_page >= pieces,
+                        "a sequence writes a page another sequence reads"
+                    );
+                    writes.push(piece.take().expect("each write page is one sequence's"));
+                }
+            }
+        }
+        StepPages::new(reads, writes, pieces)
+    }
+}
+
+/// One distinct piece as this step lends it: shared for reading, or one sequence's to write.
+enum Slot<'a> {
+    Read(&'a [f32]),
+    Write(Option<&'a mut [f32]>),
 }
 
 fn disjoint_mut<'a>(

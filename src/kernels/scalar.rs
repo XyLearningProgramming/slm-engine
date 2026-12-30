@@ -11,8 +11,8 @@ mod fixtures;
 
 pub use activation::{sigmoid, silu, softplus};
 pub use attention::{attention, kv_store};
-pub use delta_net::DeltaNetState;
 pub(crate) use delta_net::{DeltaNetLayer, delta_net};
+pub use delta_net::{DeltaNetState, StepPages};
 pub use dequantize::dequantize;
 pub use matmul::{dot_f32, matmul};
 pub use norm::{l2_norm, rms_norm};

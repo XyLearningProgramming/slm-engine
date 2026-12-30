@@ -99,10 +99,9 @@ impl GatedDeltaNet {
                 conv_kernel: self.conv_kernel,
                 conv: &mut s.conv,
                 eps: self.eps,
-                state,
             },
-            ctx,
-            caches,
+            ctx.queries,
+            caches.state_pages(state, ctx),
         );
         for (head, gate) in
             s.o.chunks_exact_mut(self.head_dim)
