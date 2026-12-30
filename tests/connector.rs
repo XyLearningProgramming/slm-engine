@@ -465,6 +465,9 @@ fn connector_replays_partial_and_aligned_suffixes_like_a_cold_run() {
 fn repeated_boundary_publication_returns_capacity_under_pressure() {
     let mut config = config(16, None, true).resolve(&MockModel).unwrap();
     config.cache.num_blocks = 7;
+    // The junction checkpoint is a separate mechanism; this test is about the boundary a
+    // sequence publishes for itself.
+    config.cache.enable_mamba_shared_prefix_checkpoint = false;
     let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
     for id in 0..100 {
         let mut req = request(id, (1..=12).collect());

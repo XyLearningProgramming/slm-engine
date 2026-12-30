@@ -33,8 +33,9 @@ pub struct Config {
     /// start with the same tokens. Default: on.
     pub enable_prefix_caching: Option<bool>,
     /// Also keeps the state at a shared-prefix junction, where an earlier request with the
-    /// same tokens stopped beyond what this one can resume from. Default: off; needs
-    /// `enable_prefix_caching`.
+    /// same tokens stopped beyond what this one can resume from. The checkpoint occupies pool
+    /// blocks like a cached key/value block and leaves them under pressure, least recently
+    /// used first. Default: on; needs `enable_prefix_caching`.
     pub enable_mamba_shared_prefix_checkpoint: Option<bool>,
     /// The memory the process may use. Default: the cgroup limit; an error where none is set.
     pub memory_limit_bytes: Option<u64>,
@@ -135,8 +136,11 @@ impl Config {
         }
         let kv_cache_dtype = self.kv_cache_dtype.unwrap_or(CacheFormat::F16);
         let enable_prefix_caching = self.enable_prefix_caching.unwrap_or(true);
-        let enable_mamba_shared_prefix_checkpoint =
-            self.enable_mamba_shared_prefix_checkpoint.unwrap_or(false);
+        // The junction checkpoint is part of the local prefix cache, so it follows it unless
+        // the client says otherwise.
+        let enable_mamba_shared_prefix_checkpoint = self
+            .enable_mamba_shared_prefix_checkpoint
+            .unwrap_or(enable_prefix_caching);
         if enable_mamba_shared_prefix_checkpoint && !enable_prefix_caching {
             return Err(Error::Config(
                 "enable_mamba_shared_prefix_checkpoint needs enable_prefix_caching".into(),
@@ -489,7 +493,16 @@ mod tests {
                 .enable_mamba_shared_prefix_checkpoint
         );
         assert!(
-            !resolve(&one_gibibyte())
+            !resolve(&Config {
+                enable_mamba_shared_prefix_checkpoint: Some(false),
+                ..one_gibibyte()
+            })
+            .unwrap()
+            .cache
+            .enable_mamba_shared_prefix_checkpoint
+        );
+        assert!(
+            resolve(&one_gibibyte())
                 .unwrap()
                 .cache
                 .enable_mamba_shared_prefix_checkpoint
