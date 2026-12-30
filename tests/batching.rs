@@ -157,7 +157,6 @@ fn read_prompt(
             )
             .unwrap();
         assert!(!output.num_scheduled_tokens.is_empty());
-        runner.fresh.extend(output.fresh_pages);
         let done = common::execute(
             runner,
             std::slice::from_mut(sequence),

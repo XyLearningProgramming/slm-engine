@@ -22,66 +22,61 @@ pub struct MemoryStore;
 
 impl MemoryStore {
     pub fn build(_: &EngineConfig) -> Result<ConnectorPair> {
-        let store = Arc::new(Mutex::new(HashMap::new()));
-        Ok((
-            Box::new(Scheduler {
-                store: store.clone(),
-                state_groups: 0,
-                fragments: 0,
-                submitted: HashMap::new(),
-                block_size: 0,
-                loads: HashMap::new(),
-                saves: HashMap::new(),
-            }),
-            Box::new(Worker {
-                store,
-                meta: ConnectorMeta::default(),
-            }),
-        ))
+        let scheduler = Scheduler::default();
+        let worker = Worker {
+            store: scheduler.store.clone(),
+            meta: ConnectorMeta::default(),
+        };
+        Ok((Box::new(scheduler), Box::new(worker)))
     }
 }
 
 type Store = Arc<Mutex<HashMap<(BlockHash, BlockKind), Vec<u8>>>>;
 
+#[derive(Default)]
 struct Scheduler {
     store: Store,
-    state_groups: usize,
-    fragments: usize,
-    submitted: HashMap<u64, Vec<BlockRef>>,
+    state_keys: Vec<BlockKind>,
     block_size: usize,
-    /// The blocks each running request loads, until its first batch is prepared.
-    loads: HashMap<u64, Vec<BlockRef>>,
-    /// The blocks of finished requests, until the executor stored them.
-    saves: HashMap<u64, Vec<BlockRef>>,
+    meta: ConnectorMeta,
+    /// After handoff only the KV hashes are needed to tell matching requests to wait.
+    submitted: HashMap<u64, Vec<BlockHash>>,
 }
 
 impl Scheduler {
     /// How many whole blocks of a prefix the store holds, the key/value blocks and the state at a
     /// block boundary together, for the longest such prefix.
-    fn matched_blocks(&self, hashes: &[BlockHash], local: usize) -> usize {
+    fn matched_blocks(&self, hashes: &[BlockHash]) -> usize {
         let store = self.store.lock().expect("the store");
-        let available = hashes[local..]
+        let available = hashes
             .iter()
             .take_while(|&&hash| store.contains_key(&(hash, BlockKind::KeyValue)))
             .count();
-        for extra in (1..=available).rev() {
-            let boundary = hashes[local + extra - 1];
-            if (0..self.state_groups).all(|group| {
-                (0..self.fragments).all(|fragment| {
-                    store.contains_key(&(boundary, BlockKind::State { group, fragment }))
-                })
-            }) {
-                return extra;
-            }
-        }
-        0
+        hashes[..available]
+            .iter()
+            .rposition(|&hash| {
+                self.state_keys
+                    .iter()
+                    .all(|&kind| store.contains_key(&(hash, kind)))
+            })
+            .map_or(0, |i| i + 1)
     }
+}
+
+fn kv_hashes(blocks: &[BlockRef]) -> impl Iterator<Item = &BlockHash> {
+    blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::KeyValue)
+        .map(|block| &block.hash)
 }
 
 impl SchedulerConnector for Scheduler {
     fn bind_cache_layout(&mut self, groups: usize, fragments: usize, block_size: usize) {
-        self.state_groups = groups;
-        self.fragments = fragments;
+        self.state_keys = (0..groups)
+            .flat_map(|group| {
+                (0..fragments).map(move |fragment| BlockKind::State { group, fragment })
+            })
+            .collect();
         self.block_size = block_size;
     }
 
@@ -91,38 +86,44 @@ impl SchedulerConnector for Scheduler {
         hashes: &[BlockHash],
         num_computed_tokens: usize,
     ) -> Matched {
-        let local = num_computed_tokens / self.block_size;
-        let pending = self.saves.values().chain(self.submitted.values());
-        if pending
-            .flatten()
-            .any(|block| block.kind == BlockKind::KeyValue && hashes[local..].contains(&block.hash))
+        let hashes = &hashes[num_computed_tokens / self.block_size..];
+        let queued = self
+            .meta
+            .saves
+            .iter()
+            .flat_map(|(_, blocks)| kv_hashes(blocks));
+        if queued
+            .chain(self.submitted.values().flatten())
+            .any(|hash| hashes.contains(hash))
         {
             return Matched::Pending;
         }
-        let matched = self.matched_blocks(hashes, local);
+        let matched = self.matched_blocks(hashes);
         match matched {
             0 => Matched::None,
             blocks => Matched::Tokens(blocks * self.block_size),
         }
     }
 
-    fn schedule_load(&mut self, request_id: u64, blocks: Vec<BlockRef>) {
-        self.loads.insert(request_id, blocks);
+    fn schedule_load(&mut self, _request_id: u64, blocks: Vec<BlockRef>) {
+        self.meta.loads.extend(blocks);
     }
 
     fn request_finished(&mut self, request_id: u64, blocks: &[BlockRef]) -> bool {
         if blocks.is_empty() {
             return false;
         }
-        self.saves.insert(request_id, blocks.to_vec());
+        self.meta.saves.push((request_id, blocks.to_vec()));
         true
     }
 
     fn build_connector_meta(&mut self) -> ConnectorMeta {
-        let loads = self.loads.drain().flat_map(|(_, blocks)| blocks).collect();
-        let saves: Vec<_> = self.saves.drain().collect();
-        self.submitted.extend(saves.iter().cloned());
-        ConnectorMeta { loads, saves }
+        let meta = std::mem::take(&mut self.meta);
+        for (id, blocks) in &meta.saves {
+            self.submitted
+                .insert(*id, kv_hashes(blocks).copied().collect());
+        }
+        meta
     }
 
     fn saves_done(&mut self, request_ids: &[u64]) -> Vec<u64> {
@@ -134,7 +135,7 @@ impl SchedulerConnector for Scheduler {
     }
 
     fn has_pending_saves(&self) -> bool {
-        !self.saves.is_empty() || !self.submitted.is_empty()
+        !self.meta.saves.is_empty() || !self.submitted.is_empty()
     }
 }
 
@@ -169,5 +170,52 @@ impl WorkerConnector for Worker {
             stored.push(*request_id);
         }
         Ok(stored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_fragment_falls_back_to_the_last_complete_boundary() {
+        let mut scheduler = Scheduler::default();
+        scheduler.bind_cache_layout(2, 2, 4);
+        let hashes = [11, 22, 33];
+        let missing = (
+            33,
+            BlockKind::State {
+                group: 1,
+                fragment: 1,
+            },
+        );
+        {
+            let mut store = scheduler.store.lock().unwrap();
+            for hash in [22, 33] {
+                let pages = [&[7, 3][..], &[8, 5][..]];
+                for block in BlockRef::from_groups(&[1], &[hash], pages.into_iter()) {
+                    store.insert((block.hash, block.kind), vec![block.block_id as u8]);
+                }
+            }
+            assert_eq!(store.remove(&missing), Some(vec![5]));
+        }
+        // The first block is local. Only the second and third need to be in the store.
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(1, &hashes, 4),
+            Matched::Tokens(4)
+        );
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(1, &hashes, 8),
+            Matched::None
+        );
+        scheduler.store.lock().unwrap().insert(missing, vec![5]);
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(1, &hashes, 4),
+            Matched::Tokens(8)
+        );
+        assert_eq!(
+            scheduler.get_num_new_matched_tokens(1, &hashes, 0),
+            Matched::None
+        );
     }
 }

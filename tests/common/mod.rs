@@ -29,8 +29,6 @@ pub fn sequence(prompt: Vec<u32>) -> Sequence {
 pub struct Runner {
     pub cache: KVCacheManager,
     runner: ModelRunner,
-    /// State pages the scheduler handed out, zeroed by the next step.
-    pub fresh: Vec<slm_engine::engine::StatePage>,
 }
 
 impl Runner {
@@ -39,11 +37,7 @@ impl Runner {
         config: slm_engine::config::EngineConfig,
     ) -> slm_engine::error::Result<Self> {
         let (cache, runner) = ModelRunner::new(model, config, None)?;
-        Ok(Self {
-            cache,
-            runner,
-            fresh: Vec::new(),
-        })
+        Ok(Self { cache, runner })
     }
 
     pub fn free(&mut self, sequence: &mut Sequence) {
@@ -69,10 +63,7 @@ pub fn step(
     scheduled: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
     for &(index, count) in scheduled {
-        let sequence = &mut sequences[index];
-        runner
-            .fresh
-            .extend(runner.cache.prepare_step(sequence, count).unwrap());
+        assert!(runner.cache.prepare_step(&mut sequences[index], count));
     }
     execute(runner, sequences, scheduled)
 }
@@ -91,7 +82,7 @@ pub fn execute(
         id,
     )
     .unwrap();
-    batch.add_zero_pages(std::mem::take(&mut runner.fresh));
+    batch.add_zero_pages(runner.cache.take_zero_pages());
     let output = runner.runner.execute(&batch).unwrap();
     runner
         .cache

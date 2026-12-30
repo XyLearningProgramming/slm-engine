@@ -1,7 +1,6 @@
 use crate::engine::BlockHash;
 use crate::engine::BlockTable;
 use crate::engine::StateBlocks;
-use crate::engine::StatePage;
 use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
@@ -48,9 +47,6 @@ pub struct Sequence {
     pub(super) tokens_ahead: usize,
     /// Steps in flight that sample a token, which count toward the request's length.
     pub(super) sampling_in_flight: usize,
-    /// The state pages a connector's store is still waiting for, which hold a finished
-    /// sequence's blocks until the store has them.
-    pub(super) held_for_save: Option<Vec<StatePage>>,
     /// How many steps the sequence has run and prepared, which picks its state pages.
     pub(super) steps: usize,
     pub status: SequenceStatus,
@@ -62,8 +58,9 @@ pub struct Sequence {
     pub(super) block_size: usize,
     /// The hash of every full block of tokens so far, each built on the one before it.
     pub(super) block_hashes: Vec<BlockHash>,
-    /// The hash of the block boundary whose state page this sequence keeps for reuse.
-    pub(super) checkpoint: Option<BlockHash>,
+    /// The boundary this request may retire on its next publication. Shared junctions
+    /// remain in the cache independently.
+    pub(super) replaceable_checkpoint: Option<BlockHash>,
     /// Whole tokens of a shared prefix whose blocks this sequence found but cannot resume
     /// from, where an earlier request with the same tokens stopped; as vLLM's
     /// `Request.shared_prefix_boundary`, zero when there is none.
@@ -84,7 +81,6 @@ impl Sequence {
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
-            held_for_save: None,
             steps: 0,
             status: SequenceStatus::Waiting,
             prompt,
@@ -93,7 +89,7 @@ impl Sequence {
             state: Vec::new(),
             block_size: 0,
             block_hashes: Vec::new(),
-            checkpoint: None,
+            replaceable_checkpoint: None,
             shared_prefix_boundary: 0,
             num_cached_tokens: 0,
             prefill_reported: false,

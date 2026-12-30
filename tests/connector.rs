@@ -298,6 +298,36 @@ fn a_prompt_stops_at_the_junction_and_shares_its_state_there() {
 }
 
 #[test]
+fn the_store_can_restore_a_shared_junction_after_local_eviction() {
+    let (first, mut second, mut third) = shared_tails(12);
+    // Neither suffix reaches another boundary, even after the first sample.
+    second.truncate(13);
+    third.truncate(13);
+    let mut cold = shared_core(16, true);
+    cold.add_request(request(0, third.clone())).unwrap();
+    let expected = to_the_end(&mut cold, 0).0;
+
+    for connector in [None, Some("memory_store")] {
+        let mut config = shared_config(16, true);
+        config.kv_connector = connector.map(str::to_owned);
+        let mut core =
+            EngineCore::new(Box::new(MockModel), config.resolve(&MockModel).unwrap()).unwrap();
+        core.add_request(request(0, first.clone())).unwrap();
+        to_the_end(&mut core, 0);
+        core.add_request(request(1, second.clone())).unwrap();
+        assert_eq!(to_the_end(&mut core, 1).1, 0);
+
+        // Eleven KV blocks and two two-block state pages force every checkpoint out.
+        core.add_request(request(2, vec![31; 44])).unwrap();
+        to_the_end(&mut core, 2);
+        core.add_request(request(3, third.clone())).unwrap();
+        let (tokens, cached) = to_the_end(&mut core, 3);
+        assert_eq!(tokens, expected);
+        assert_eq!(cached, if connector.is_some() { 12 } else { 0 });
+    }
+}
+
+#[test]
 fn a_shared_prefix_off_the_block_grid_resumes_at_the_last_boundary_inside_it() {
     let (a, b, c) = shared_tails(13);
     let mut core = shared_core(32, true);
@@ -531,6 +561,11 @@ fn a_pending_save_owns_its_fragments_until_one_acknowledgement() {
         bytes.write_block(block.block_id, &[block.block_id as u8; BLOCK_BYTES]);
     }
     assert!(scheduler.request_finished(1, &blocks));
+    assert_eq!(
+        scheduler.get_num_new_matched_tokens(2, &[11], 0),
+        Matched::Pending
+    );
+    assert!(scheduler.saves_done(&[1]).is_empty());
     let meta = scheduler.build_connector_meta();
     assert_eq!(meta.saves.len(), 1);
     assert!(scheduler.build_connector_meta().is_empty());
@@ -559,6 +594,23 @@ fn a_pending_save_owns_its_fragments_until_one_acknowledgement() {
     worker.start_load_kv(&mut bytes).unwrap();
     for (src, dest) in [(2, 5), (6, 1), (3, 9)] {
         assert_eq!(bytes.read_block(src), bytes.read_block(dest));
+    }
+}
+
+#[test]
+fn a_request_id_is_held_until_the_store_acknowledges_or_declines() {
+    let mut core = core(16, Some("memory_store"), false);
+    core.add_request(request(7, vec![1; 8])).unwrap();
+    to_the_end(&mut core, 7);
+    assert!(core.add_request(request(7, vec![2])).is_err());
+    assert!(core.step().unwrap().outputs.is_empty());
+    assert!(!core.has_requests());
+
+    // No full block is offered for these requests, so the store declines immediately.
+    for _ in 0..2 {
+        core.add_request(request(7, vec![2])).unwrap();
+        to_the_end(&mut core, 7);
+        assert!(!core.has_requests());
     }
 }
 

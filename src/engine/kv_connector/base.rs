@@ -8,7 +8,12 @@ use crate::error::Result;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     KeyValue,
-    State { group: usize, fragment: usize },
+    /// The fragment is the block's index in the group's state page, independent of
+    /// its physical location in the pool.
+    State {
+        group: usize,
+        fragment: usize,
+    },
 }
 
 /// One pool block a connector stores or loads, with the hash of the tokens it belongs to.
@@ -17,6 +22,39 @@ pub struct BlockRef {
     pub block_id: u32,
     pub hash: BlockHash,
     pub kind: BlockKind,
+}
+
+impl BlockRef {
+    /// Both transfer directions use the same keys. KV blocks have one hash each,
+    /// and all fragments of the state at the final boundary share its hash.
+    pub(crate) fn from_groups<'a>(
+        kv: &[u32],
+        hashes: &[BlockHash],
+        pages: impl Iterator<Item = &'a [u32]>,
+    ) -> Vec<Self> {
+        debug_assert_eq!(kv.len(), hashes.len());
+        let mut blocks: Vec<_> = kv
+            .iter()
+            .zip(hashes)
+            .map(|(&block_id, &hash)| Self {
+                block_id,
+                hash,
+                kind: BlockKind::KeyValue,
+            })
+            .collect();
+        if let Some(&hash) = hashes.last() {
+            for (group, page) in pages.enumerate() {
+                for (fragment, &block_id) in page.iter().enumerate() {
+                    blocks.push(Self {
+                        block_id,
+                        hash,
+                        kind: BlockKind::State { group, fragment },
+                    });
+                }
+            }
+        }
+        blocks
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +83,8 @@ impl ConnectorMeta {
 /// The scheduler's half of a connector, as vLLM v1's connector in the scheduler role; it runs on
 /// the engine core's thread and decides what comes from and goes to the store.
 pub trait SchedulerConnector: Send {
+    /// A stored boundary can resume only with all fragments of every recurrent
+    /// group, as well as the KV prefix.
     fn bind_cache_layout(&mut self, _groups: usize, _fragments: usize, _block_size: usize) {}
 
     /// The caller excludes the final token from hashes. Return additional tokens beyond

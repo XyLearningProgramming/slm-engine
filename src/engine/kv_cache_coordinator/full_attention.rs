@@ -17,27 +17,27 @@ impl FullAttentionManager {
         self.block_size
     }
 
-    /// What the table still needs to hold `num_computed_tokens + num_new_tokens` tokens.
-    pub(super) fn blocks_needed(
+    pub(super) fn find_longest_cache_hit(
         &self,
-        table_len: usize,
-        num_computed_tokens: usize,
-        num_new_tokens: usize,
-    ) -> usize {
-        (num_computed_tokens + num_new_tokens)
-            .div_ceil(self.block_size)
-            .saturating_sub(table_len)
+        pool: &BlockPool,
+        hashes: &[BlockHash],
+        max_tokens: usize,
+    ) -> BlockTable {
+        hashes
+            .iter()
+            .take(max_tokens / self.block_size)
+            .map_while(|&hash| pool.cached_block(hash).map(|id| id as u32))
+            .collect()
     }
 
-    /// Grows the table by `blocks_needed` blocks; the pool has them reserved.
-    pub(super) fn allocate(
-        &self,
-        pool: &mut BlockPool,
-        table: &mut BlockTable,
-        num_computed_tokens: usize,
-        num_new_tokens: usize,
-    ) {
-        for _ in 0..self.blocks_needed(table.len(), num_computed_tokens, num_new_tokens) {
+    /// What the table still needs to hold `tokens` tokens.
+    pub(super) fn blocks_needed(&self, table_len: usize, tokens: usize) -> usize {
+        tokens.div_ceil(self.block_size).saturating_sub(table_len)
+    }
+
+    /// Grows the table by the number of blocks reserved in the pool.
+    pub(super) fn allocate(&self, pool: &mut BlockPool, table: &mut BlockTable, needed: usize) {
+        for _ in 0..needed {
             table.push(pool.take().expect("reserved key/value block") as u32);
         }
     }

@@ -25,6 +25,8 @@ pub fn hash_block_tokens(parent: BlockHash, tokens: &[u32]) -> BlockHash {
 /// The pool blocks a sequence's key/value rows lie in, one per `block_size` tokens.
 pub type BlockTable = Vec<u32>;
 
+/// Pool blocks of one recurrent group's state, in state layout order. The blocks need
+/// not be adjacent, so the key/value block size can stay small.
 pub type StatePage = Vec<u32>;
 
 struct Block {

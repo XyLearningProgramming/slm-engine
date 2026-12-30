@@ -1,8 +1,5 @@
 use crate::config::SchedulerConfig;
 use crate::engine::KVCacheManager;
-use crate::engine::StatePage;
-use crate::engine::kv_connector::BlockKind;
-use crate::engine::kv_connector::BlockRef;
 use crate::engine::kv_connector::Matched;
 use crate::engine::kv_connector::SchedulerConnector;
 use crate::engine::sequence::Sequence;
@@ -20,8 +17,6 @@ pub struct SchedulerOutput {
     pub num_scheduled_tokens: Vec<(usize, usize)>,
     /// The sequences put back to waiting in this step because blocks ran out.
     pub preempted: Vec<usize>,
-    /// State pages handed out in this step, which start at zero.
-    pub fresh_pages: Vec<StatePage>,
 }
 
 /// Orders sequences over steps, as the vLLM v1 scheduler does: running sequences come first in
@@ -85,8 +80,7 @@ impl Scheduler {
                 continue;
             }
             let count = self.chunk_size(seq, cache, start, limit, budget, self.running.len() > 1);
-            if let Some(fresh) = cache.prepare_step(seq, count) {
-                output.fresh_pages.extend(fresh);
+            if cache.prepare_step(seq, count) {
                 output.num_scheduled_tokens.push((index, count));
                 budget -= count;
                 i += 1;
@@ -123,12 +117,11 @@ impl Scheduler {
             {
                 return Err(Error::Cache("invalid connector prefix length".into()));
             }
-            let Some(fresh) = cache.admit(seq, hits, external) else {
+            if !cache.admit(seq, hits, external) {
                 break;
-            };
-            output.fresh_pages.extend(fresh);
+            }
             if external > 0 {
-                connector.schedule_load(seq.request_id, external_blocks(seq, local));
+                connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
             }
             let count = self.chunk_size(
                 seq,
@@ -203,32 +196,4 @@ impl Scheduler {
         self.running.retain(|&i| i != index);
         self.waiting.push_front(index);
     }
-}
-
-/// The blocks the executor fills from the store for a sequence admitted from it: the
-/// key/value blocks of the tokens the store holds and, at their last boundary, the state page
-/// each recurrent group reads next.
-fn external_blocks(sequence: &Sequence, local: usize) -> Vec<BlockRef> {
-    let blocks = sequence.num_cached_tokens / sequence.block_size;
-    let boundary = sequence.block_hashes()[blocks - 1];
-    let mut refs: Vec<BlockRef> = (local / sequence.block_size..blocks)
-        .map(|i| BlockRef {
-            block_id: sequence.blocks[i],
-            hash: sequence.block_hashes()[i],
-            kind: BlockKind::KeyValue,
-        })
-        .collect();
-    for (group, state) in sequence.state.iter().enumerate() {
-        let read = state.pair(0).expect("the sequence holds state pages").0;
-        refs.extend(
-            read.iter()
-                .enumerate()
-                .map(|(fragment, &block_id)| BlockRef {
-                    block_id,
-                    hash: boundary,
-                    kind: BlockKind::State { group, fragment },
-                }),
-        );
-    }
-    refs
 }

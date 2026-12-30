@@ -18,9 +18,6 @@ use crate::sampling::SamplingParams;
 use log::debug;
 
 use super::KVCacheManager;
-use super::StatePage;
-use super::kv_connector::BlockKind;
-use super::kv_connector::BlockRef;
 use super::kv_connector::SchedulerConnector;
 use super::kv_connector::build;
 use super::model_runner::Batch;
@@ -28,7 +25,6 @@ use super::model_runner::BatchEntry;
 use super::model_runner::ExecutorOutput;
 use super::model_runner::ModelRunner;
 use super::scheduler::Scheduler;
-use super::scheduler::SchedulerOutput;
 use super::sequence::FinishReason;
 use super::sequence::Sequence;
 use super::sequence::SequenceStatus;
@@ -241,8 +237,6 @@ pub struct EngineCore {
     next_batch_id: u64,
     /// The entries of each batch in flight, oldest first, matched by batch id.
     in_flight: VecDeque<(u64, Vec<BatchEntry>)>,
-    /// Fresh state pages the scheduler handed out, zeroed by the next batch.
-    pending_zero_pages: Vec<StatePage>,
     connector: Box<dyn SchedulerConnector>,
 }
 
@@ -293,7 +287,6 @@ impl EngineCore {
             admission,
             next_batch_id: 0,
             in_flight: VecDeque::new(),
-            pending_zero_pages: Vec::new(),
             connector,
         })
     }
@@ -354,7 +347,6 @@ impl EngineCore {
             admission: admission.clone(),
             next_batch_id: 0,
             in_flight: VecDeque::new(),
-            pending_zero_pages: Vec::new(),
             connector,
         };
         let thread = std::thread::Builder::new()
@@ -442,7 +434,9 @@ impl EngineCore {
 
     fn release_if_idle(&mut self, index: usize) {
         let sequence = &mut self.sequences[index];
-        if sequence.in_flight > 0 || !sequence.status.finished() || sequence.held_for_save.is_some()
+        if sequence.in_flight > 0
+            || !sequence.status.finished()
+            || self.cache.held_for_save(sequence.request_id)
         {
             return;
         }
@@ -453,18 +447,13 @@ impl EngineCore {
     }
 
     fn schedule(&mut self, may_preempt: bool) -> Result<Vec<(usize, usize)>> {
-        let SchedulerOutput {
-            num_scheduled_tokens,
-            fresh_pages,
-            ..
-        } = self.scheduler.schedule(
+        let output = self.scheduler.schedule(
             &mut self.sequences,
             &mut self.cache,
             may_preempt,
             self.connector.as_mut(),
         )?;
-        self.pending_zero_pages.extend(fresh_pages);
-        Ok(num_scheduled_tokens)
+        Ok(output.num_scheduled_tokens)
     }
 
     fn submit_batch(&mut self, scheduled: &[(usize, usize)]) -> Result<()> {
@@ -477,7 +466,7 @@ impl EngineCore {
             &self.config,
             id,
         )?;
-        batch.add_zero_pages(std::mem::take(&mut self.pending_zero_pages));
+        batch.add_zero_pages(self.cache.take_zero_pages());
         batch.set_connector_meta(self.connector.build_connector_meta());
         let entries = batch.entries().to_vec();
         self.execute.submit(batch)?;
@@ -562,15 +551,7 @@ impl EngineCore {
             .cache
             .complete(&mut self.sequences, &entries, &output.dropped);
         for request_id in self.connector.saves_done(&output.stored) {
-            if let Some(index) = self
-                .sequences
-                .iter()
-                .position(|s| s.request_id == request_id && s.held_for_save.is_some())
-            {
-                let held = self.sequences[index].held_for_save.take();
-                for page in held.iter().flatten() {
-                    self.cache.free(page);
-                }
+            if let Some(index) = self.cache.release_save(request_id) {
                 self.release_if_idle(index);
             }
         }
@@ -613,40 +594,18 @@ impl EngineCore {
         Ok(outputs)
     }
 
-    /// Hands a finished sequence's blocks to the connector: every key/value block that is
-    /// full, and the state it kept at its last block boundary. The cache holds that state even
-    /// after a later step swapped the page out of the sequence. When the connector takes the
-    /// blocks, they stay held until the store has them.
+    /// A connector that accepts the blocks defers their release until `saves_done`.
     fn offer_to_store(&mut self, index: usize) {
         if self.config.kv_connector.is_none() {
             return;
         }
-        let sequence = &mut self.sequences[index];
-        let boundary = sequence.checkpoint;
-        let kept = boundary
-            .and_then(|hash| self.cache.find_checkpoint(hash))
-            .unwrap_or_default();
-        let mut blocks = finished_blocks(sequence);
-        if let Some(hash) = boundary {
-            blocks.extend(kept.iter().enumerate().flat_map(|(group, page)| {
-                page.iter()
-                    .enumerate()
-                    .map(move |(fragment, &block_id)| BlockRef {
-                        block_id,
-                        hash,
-                        kind: BlockKind::State { group, fragment },
-                    })
-            }));
-        }
-        let taken = self
+        let sequence = &self.sequences[index];
+        let blocks = self.cache.reserve_save(index, sequence);
+        if !self
             .connector
-            .request_finished(sequence.request_id, &blocks);
-        if taken {
-            sequence.held_for_save = Some(kept);
-        } else {
-            for page in &kept {
-                self.cache.free(page);
-            }
+            .request_finished(sequence.request_id, &blocks)
+        {
+            self.cache.release_save(sequence.request_id);
         }
     }
 
@@ -682,17 +641,4 @@ impl EngineCore {
             }
         }
     }
-}
-
-/// The full key/value blocks of a finished request, which a connector may store.
-fn finished_blocks(sequence: &Sequence) -> Vec<BlockRef> {
-    let block_size = sequence.block_size;
-    let full_blocks = sequence.num_computed_tokens / block_size;
-    (0..full_blocks)
-        .map(|i| BlockRef {
-            block_id: sequence.blocks[i],
-            hash: sequence.block_hashes[i],
-            kind: BlockKind::KeyValue,
-        })
-        .collect()
 }
