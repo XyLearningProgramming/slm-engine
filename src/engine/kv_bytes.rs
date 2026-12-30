@@ -187,37 +187,6 @@ impl CacheStore<'_> {
         Some((start, floats * size_of::<f32>()))
     }
 
-    /// The recurrent state of layer `layer` in two state pages of group `group`, the first returned for
-    /// the first page; a page's pieces come in the order of the layer's state.
-    pub fn state_pair(
-        &mut self,
-        group: usize,
-        layer: usize,
-        read: &[u32],
-        write: &[u32],
-    ) -> (Vec<&mut [f32]>, Vec<&mut [f32]>) {
-        assert_ne!(
-            read, write,
-            "a sequence reads and writes different state pages"
-        );
-        assert_eq!(read.len(), self.groups[group].blocks_per_page);
-        assert_eq!(write.len(), read.len());
-        self.ranges.clear();
-        for page in [read, write] {
-            for (block_index, &block) in page.iter().enumerate() {
-                let first = block_index * self.groups[group].pieces_per_layer;
-                for piece in first..first + self.groups[group].pieces_per_layer {
-                    if let Some(range) = self.piece_range(group, layer, block, piece) {
-                        self.ranges.push(range);
-                    }
-                }
-            }
-        }
-        let mut read = disjoint_mut(self.pool, self.ranges, self.order);
-        let write = read.split_off(read.len() / 2);
-        (read, write)
-    }
-
     /// Every sequence's state pages of state group `group` for layer `layer`, as one step
     /// holds them: the page each sequence reads before the step and the page it writes, lent
     /// together so a page several sequences read is one shared set of pieces while each write
@@ -312,28 +281,4 @@ impl CacheStore<'_> {
 enum Slot<'a> {
     Read(&'a [f32]),
     Write(Option<&'a mut [f32]>),
-}
-
-fn disjoint_mut<'a>(
-    pool: &'a mut [u8],
-    ranges: &[(usize, usize)],
-    order: &mut Vec<usize>,
-) -> Vec<&'a mut [f32]> {
-    order.clear();
-    order.extend(0..ranges.len());
-    order.sort_unstable_by_key(|&i| ranges[i].0);
-    let mut out: Vec<&mut [f32]> = Vec::with_capacity(ranges.len());
-    out.resize_with(ranges.len(), || &mut []);
-    let mut rest = pool;
-    let mut cursor = 0;
-    for &i in order.iter() {
-        let (start, len) = ranges[i];
-        assert!(start >= cursor, "the ranges overlap");
-        let (_, at) = rest.split_at_mut(start - cursor);
-        let (piece, tail) = at.split_at_mut(len);
-        out[i] = as_f32(piece);
-        rest = tail;
-        cursor = start + len;
-    }
-    out
 }

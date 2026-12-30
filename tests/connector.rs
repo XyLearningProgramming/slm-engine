@@ -50,7 +50,8 @@ impl Model for MockModel {
 
     fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]) {
         let layout = caches.layout();
-        let mut rows = logits.as_chunks_mut::<VOCAB>().0.iter_mut();
+        // The key/value rows first and the state pages after: each borrow takes the whole store.
+        let mut sums = Vec::with_capacity(ctx.sequences());
         for b in 0..ctx.sequences() {
             let start = ctx.queries[b] as usize;
             let end = ctx.queries[b + 1] as usize;
@@ -66,9 +67,15 @@ impl Model for MockModel {
                 k[at] = ctx.tokens[i] as u8;
                 v[at] = k[at] + 1;
             }
+            sums.push(sum);
+        }
 
-            let (read, write) = ctx.state_blocks_of(b, 0);
-            let (previous, next) = caches.state_pair(0, 0, read, write);
+        let mut pages = caches.state_pages((0, 0), ctx);
+        let mut rows = logits.as_chunks_mut::<VOCAB>().0.iter_mut();
+        for (b, &sum) in sums.iter().enumerate() {
+            let start = ctx.queries[b] as usize;
+            let end = ctx.queries[b + 1] as usize;
+            let (previous, written) = pages.sequence(b);
             let mut state = 0;
             for (i, piece) in previous.iter().enumerate() {
                 let value = piece[0] as usize;
@@ -79,7 +86,7 @@ impl Model for MockModel {
                 .iter()
                 .map(|&t| t as usize)
                 .sum::<usize>();
-            for (i, piece) in next.into_iter().enumerate() {
+            for (i, piece) in written.iter_mut().enumerate() {
                 piece.fill(((sum + added) * (i + 1)) as f32);
             }
             if ctx.logits_indices.contains(&((end - 1) as u32)) {

@@ -356,6 +356,8 @@ impl KVCacheCoordinator {
 mod tests {
     use super::*;
     use crate::engine::block_pool::hash_block_tokens;
+    use crate::engine::context::ForwardContext;
+    use crate::engine::kv_bytes::CacheStore;
     use crate::kernels::CacheFormat;
     use crate::sampling::Rng;
     use crate::sampling::SamplingParams;
@@ -460,6 +462,33 @@ mod tests {
         assert_eq!(manager.free_order(), vec![2, 0]);
     }
 
+    /// Runs `f` on the pieces of layer 0's state that one sequence reads in page `read` and writes
+    /// in page `write`, lent as `CacheStore::state_pages` lends a step's pages; a page is two
+    /// blocks, as the `state` fixture lays it out.
+    fn with_state<R>(
+        store: &mut CacheStore<'_>,
+        read: &[u32],
+        write: &[u32],
+        f: impl FnOnce(&[&[f32]], &mut [&mut [f32]]) -> R,
+    ) -> R {
+        let blocks = [read, write].concat();
+        let ctx = ForwardContext {
+            tokens: &[],
+            positions: &[],
+            queries: &[0, 0],
+            slot_mapping: &[],
+            seq_lens: &[0],
+            block_tables: &[],
+            state_groups: 1,
+            state_page: 2,
+            state_blocks: &blocks,
+            logits_indices: &[],
+        };
+        let mut pages = store.state_pages((0, 0), &ctx);
+        let (previous, written) = pages.sequence(0);
+        f(previous, written)
+    }
+
     #[test]
     fn hands_out_zeroed_state_pages_in_pairs_and_swaps_them() {
         let (mut bytes, mut manager) =
@@ -475,20 +504,19 @@ mod tests {
         let (read, write) = (read.as_slice(), write.as_slice());
         {
             let mut store = bytes.store();
-            let (previous, block) = store.state_pair(0, 0, read, write);
-            assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
-            assert_eq!(
-                block.iter().map(|part| part.len()).collect::<Vec<_>>(),
-                [8, 8, 8, 1]
-            );
-        }
-        bytes.store().state_pair(0, 0, read, write).1[0].fill(1.0);
-        {
-            let mut store = bytes.store();
-            let (previous, block) = store.state_pair(0, 0, read, write);
-            assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
-            assert!(block[0].iter().all(|&v| v == 1.0));
-            assert!(block[1].iter().all(|&v| v == 0.0));
+            with_state(&mut store, read, write, |previous, written| {
+                assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
+                assert_eq!(
+                    written.iter().map(|part| part.len()).collect::<Vec<_>>(),
+                    [8, 8, 8, 1]
+                );
+            });
+            with_state(&mut store, read, write, |_, written| written[0].fill(1.0));
+            with_state(&mut store, read, write, |previous, written| {
+                assert!(previous.iter().all(|part| part.iter().all(|&v| v == 0.0)));
+                assert!(written[0].iter().all(|&v| v == 1.0));
+                assert!(written[1].iter().all(|&v| v == 0.0));
+            });
         }
         let (next_read, next_write) = states[0].pair(1).unwrap();
         assert_eq!((next_read, next_write), (write, read));
@@ -500,10 +528,11 @@ mod tests {
         let (read, write) = states[0].pair(0).unwrap();
         let mut store = bytes.store();
         for (a, b) in [(read, write), (write, read)] {
-            let (first, second) = store.state_pair(0, 0, a, b);
-            for part in first.iter().chain(second.iter()) {
-                assert!(part.iter().all(|&v| v == 0.0));
-            }
+            with_state(&mut store, a, b, |previous, written| {
+                let zeros = |part: &[f32]| part.iter().all(|&v| v == 0.0);
+                assert!(previous.iter().all(|part| zeros(part)));
+                assert!(written.iter().all(|part| zeros(part)));
+            });
         }
     }
 

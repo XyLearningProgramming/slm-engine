@@ -152,7 +152,7 @@ impl<'a> StepPages<'a> {
     }
 
     /// `sequence`'s pages for this step: the pieces it reads and the pieces it writes.
-    fn sequence(&mut self, sequence: usize) -> (&[&'a [f32]], &mut [&'a mut [f32]]) {
+    pub fn sequence(&mut self, sequence: usize) -> (&[&'a [f32]], &mut [&'a mut [f32]]) {
         let at = sequence * self.pieces;
         let end = at + self.pieces;
         (&self.reads[at..end], &mut self.writes[at..end])
