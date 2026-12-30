@@ -41,6 +41,8 @@ pub struct Sequence {
     pub request_id: u64,
     pub params: SamplingParams,
     pub num_computed_tokens: usize,
+    /// First external KV block awaiting local publication on successful completion.
+    pub(super) loading_from: Option<usize>,
     /// Steps prepared but not finished, as one scheduled ahead of the other; their blocks stay allocated.
     pub(super) in_flight: usize,
     /// Tokens those steps read beyond the ones computed, which is where the next step starts.
@@ -78,6 +80,7 @@ impl Sequence {
             request_id,
             params,
             num_computed_tokens: 0,
+            loading_from: None,
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
@@ -95,6 +98,21 @@ impl Sequence {
             prefill_reported: false,
             rng,
         }
+    }
+
+    /// Keep a finished slot addressable until reuse without retaining request buffers.
+    pub(super) fn retire(&mut self) {
+        debug_assert!(self.is_finished() && self.in_flight == 0);
+        debug_assert!(self.blocks.is_empty());
+        *self = Self {
+            status: self.status,
+            ..Self::new(
+                self.request_id,
+                Vec::new(),
+                SamplingParams::default(),
+                self.rng,
+            )
+        };
     }
 
     pub fn prompt_token_ids(&self) -> &[u32] {
@@ -163,6 +181,26 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_slot_drops_its_request_buffers() {
+        for reason in [FinishReason::Aborted, FinishReason::Length] {
+            let params = SamplingParams {
+                stop: vec!["x".repeat(1024)],
+                ..Default::default()
+            };
+            let mut seq = Sequence::new(7, vec![1; 64], params, Rng::new(0));
+            seq.set_block_size(4);
+            seq.push(2);
+            seq.status = SequenceStatus::Finished(reason);
+            seq.retire();
+            assert!(seq.is_finished());
+            assert_eq!(seq.prompt.capacity(), 0);
+            assert_eq!(seq.output.capacity(), 0);
+            assert_eq!(seq.params.stop.capacity(), 0);
+            assert_eq!(seq.block_hashes.capacity(), 0);
+        }
+    }
 
     #[test]
     fn reads_prompt_and_output_tokens_in_order() {

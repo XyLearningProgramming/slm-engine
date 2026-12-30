@@ -1,5 +1,8 @@
 //! Cached and cold execution must agree on both KV rows and every state fragment.
 
+#[path = "common/lookup.rs"]
+mod lookup;
+
 use log::LevelFilter;
 use log::Log;
 use log::Metadata;
@@ -135,13 +138,13 @@ fn request(id: u64, prompt: Vec<u32>) -> EngineCoreRequest {
 }
 
 fn shared_config(blocks: usize, on: bool) -> Config {
-    let memory = (64 << 20) + 2 * VOCAB * 4 + 16 * 8 + blocks * BLOCK_BYTES;
+    let memory = (64 << 20) + VOCAB * 4 + 16 * 8 + blocks * BLOCK_BYTES;
     Config {
         memory_limit_bytes: Some(memory as u64),
         memory_utilization: Some(1.0),
         num_threads: Some(1),
         max_num_batched_tokens: Some(16),
-        max_num_seqs: Some(2),
+        max_num_seqs: Some(1),
         block_size: Some(4),
         enable_prefix_caching: Some(true),
         enable_mamba_shared_prefix_checkpoint: Some(on),
@@ -358,30 +361,89 @@ fn enabling_never_reduces_the_reuse_of_a_follow_up_turn() {
 }
 
 #[test]
-fn a_pool_too_small_for_the_shared_checkpoint_still_answers_every_request() {
-    // The pool holds the second's run, but its own growth takes back the junction's
-    // least recently used blocks, so the third cannot resume from what is gone and still
-    // answers with the tokens it has alone.
-    let (a, b, c) = shared_tails(12);
-    let mut core = shared_core(16, true);
-    core.add_request(request(0, a.clone())).unwrap();
-    let expected = to_the_end_counted(&mut core, 0).0;
-    let mut alone = shared_core(16, true);
-    alone.add_request(request(0, a)).unwrap();
-    assert_eq!(to_the_end_counted(&mut alone, 0).0, expected);
+fn a_shared_checkpoint_survives_one_eviction_but_yields_to_pool_pressure() {
+    // With 16 blocks the first KV copy is evicted but the second is still usable.
+    // With 10, the second request needs the checkpoint's blocks for its own decode.
+    for (blocks, hit) in [(16, 12), (10, 0)] {
+        let (a, b, c) = shared_tails(12);
+        let mut core = shared_core(blocks, true);
+        for (id, prompt) in [a, b, c].into_iter().enumerate() {
+            let mut alone = shared_core(blocks, true);
+            alone.add_request(request(0, prompt.clone())).unwrap();
+            let expected = to_the_end(&mut alone, 0).0;
+            core.add_request(request(id as u64, prompt)).unwrap();
+            let (tokens, cached) = to_the_end(&mut core, id as u64);
+            assert_eq!(tokens, expected);
+            assert_eq!(cached, if id == 2 { hit } else { 0 });
+        }
+    }
+}
 
-    core.add_request(request(1, b.clone())).unwrap();
-    let (tokens, _, _) = to_the_end_counted(&mut core, 1);
-    let mut alone = shared_core(16, true);
-    alone.add_request(request(1, b)).unwrap();
-    assert_eq!(to_the_end_counted(&mut alone, 1).0, tokens);
+#[test]
+fn a_loaded_prefix_becomes_local_only_after_a_successful_step() {
+    use slm_engine::Rng;
+    use slm_engine::engine::kv_connector::Matched;
+    use slm_engine::engine::{Batch, Scheduler, Sequence};
 
-    core.add_request(request(2, c.clone())).unwrap();
-    let (tokens, cached, _) = to_the_end_counted(&mut core, 2);
-    assert_eq!(cached, 0);
-    let mut alone = shared_core(16, true);
-    alone.add_request(request(2, c)).unwrap();
-    assert_eq!(to_the_end_counted(&mut alone, 2).0, tokens);
+    for (prompt, dropped, expected) in [(5, false, 4), (8, false, 8), (8, true, 0)] {
+        let cfg = config(24, Some("memory_store"), true)
+            .resolve(&MockModel)
+            .unwrap();
+        let (mut cache, _) =
+            KVCacheManager::new(&MockModel.cache_specs(), &cfg.cache, true).unwrap();
+        let mut scheduler = Scheduler::new(cfg.scheduler);
+        let mut connector = lookup::FirstLookup(Matched::Tokens(4));
+        let mut sequences = [Sequence::new(
+            0,
+            vec![1; prompt],
+            SamplingParams::default(),
+            Rng::new(0),
+        )];
+        let mut next = Sequence::new(1, vec![1; 9], SamplingParams::default(), Rng::new(0));
+        next.set_block_size(4);
+        scheduler.add(0);
+        let scheduled = scheduler
+            .schedule(&mut sequences, &mut cache, true, &mut connector)
+            .unwrap();
+        let batch = Batch::prepare(
+            &cache,
+            &mut sequences,
+            &scheduled.num_scheduled_tokens,
+            &cfg,
+            0,
+        )
+        .unwrap();
+        assert_eq!(cache.get_computed_blocks(&next).1, 0);
+        assert_eq!(cache.num_cached(), (0, 0));
+        let skipped: &[usize] = if dropped { &[0] } else { &[] };
+        cache.complete(&mut sequences, batch.entries(), skipped);
+        cache.free_sequence(&mut sequences[0]);
+        assert_eq!(cache.get_computed_blocks(&next).1, expected);
+        if dropped {
+            assert_eq!(cache.num_cached(), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn a_pending_save_allows_an_unrelated_request_to_run() {
+    let mut core = core(32, Some("memory_store"), false);
+    let mut first = request(0, vec![1; 4]);
+    first.params.max_tokens = 1;
+    core.add_request(first).unwrap();
+    assert!(core.step().unwrap().outputs[0].finished());
+
+    core.add_request(request(1, vec![1; 5])).unwrap();
+    core.add_request(request(2, vec![2])).unwrap();
+    let ready = core.step().unwrap().outputs;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].request_id, 2);
+    let resumed = core.step().unwrap().outputs;
+    assert!(
+        resumed
+            .iter()
+            .any(|o| o.request_id == 1 && o.num_cached_tokens == 4)
+    );
 }
 
 #[test]
@@ -501,7 +563,9 @@ fn connector_replays_partial_and_aligned_suffixes_like_a_cold_run() {
 #[test]
 fn repeated_boundary_publication_returns_capacity_under_pressure() {
     let mut config = config(16, None, true).resolve(&MockModel).unwrap();
-    config.cache.num_blocks = 7;
+    // The prompt and live state use seven blocks. One spare cannot hold a checkpoint.
+    config.cache.num_blocks = 8;
+    config.scheduler.max_model_len = 16;
     // The junction checkpoint is a separate mechanism; this test is about the boundary a
     // sequence publishes for itself.
     config.cache.enable_mamba_shared_prefix_checkpoint = false;
@@ -627,6 +691,7 @@ fn replay_after_odd_and_even_steps_matches_running_alone() {
             config.scheduler.max_num_batched_tokens = 8;
             config.scheduler.long_prefill_token_threshold = 4;
             config.cache.num_blocks = 9 + prompt_len as usize / 4;
+            config.scheduler.max_model_len = 20 + prompt_len;
             let mut together = EngineCore::new(Box::new(MockModel), config).unwrap();
             let mut first = request(0, vec![0; 5 - prompt_len as usize / 4]);
             first.params.max_tokens = prompt_len / 4 + 1;

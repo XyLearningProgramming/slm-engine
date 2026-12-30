@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
 use std::thread::JoinHandle;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use crate::config::EngineConfig;
 use crate::error::Error;
@@ -48,20 +49,14 @@ struct Admission {
     live: Arc<Mutex<HashSet<u64>>>,
     vocab_size: u32,
     max_model_len: usize,
-    max_prompt_tokens: usize,
 }
 
 impl Admission {
-    fn new(runner: &ModelRunner, cache: &KVCacheManager) -> Self {
-        let config = runner.config();
-        let groups = cache.num_state_groups();
-        let state_blocks = 2 * groups * cache.blocks_per_page();
-        let kv_blocks = config.cache.num_blocks.saturating_sub(state_blocks);
+    fn new(runner: &ModelRunner) -> Self {
         Self {
             live: Arc::default(),
             vocab_size: runner.info().vocab_size,
-            max_prompt_tokens: kv_blocks.saturating_mul(cache.block_size()),
-            max_model_len: config.scheduler.max_model_len as usize,
+            max_model_len: runner.config().scheduler.max_model_len as usize,
         }
     }
 
@@ -76,13 +71,6 @@ impl Admission {
                 "the prompt has {} tokens; max_model_len is {} and room for at least one generated token is needed",
                 prompt.len(),
                 self.max_model_len
-            )));
-        }
-        if prompt.len() > self.max_prompt_tokens {
-            return Err(Error::Config(format!(
-                "the prompt has {} tokens, but the cache can hold at most {}",
-                prompt.len(),
-                self.max_prompt_tokens
             )));
         }
         if prompt
@@ -264,7 +252,7 @@ impl EngineCore {
         let (scheduler_side, worker) = build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
-        let admission = Admission::new(&runner, &cache);
+        let admission = Admission::new(&runner);
         let mut connector = scheduler_side;
         connector.bind_cache_layout(
             cache.num_state_groups(),
@@ -302,13 +290,25 @@ impl EngineCore {
         EngineCoreOutputQueue,
         JoinHandle<Result<()>>,
     )> {
+        let (output, outputs) = std::sync::mpsc::channel();
+        let (client, thread) =
+            Self::start_with_output(model, config, move |step| Self::send_output(&output, step))?;
+        Ok((client, outputs, thread))
+    }
+
+    /// The front end may consume completed steps directly and return requests
+    /// to abort before scheduling again. Other callers receive the raw queue.
+    pub(super) fn start_with_output(
+        model: Box<dyn Model>,
+        config: EngineConfig,
+        mut handle: impl FnMut(Result<EngineCoreOutputs>) -> Result<Vec<u64>> + Send + 'static,
+    ) -> Result<(EngineCoreClient, JoinHandle<Result<()>>)> {
         raise_level(config.log_level);
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
-        let (output, outputs) = std::sync::mpsc::channel();
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
-        let admission = Admission::new(&runner, &cache);
+        let admission = Admission::new(&runner);
         let bytes = runner.bytes();
         let (batches, batch_queue) = std::sync::mpsc::channel::<Batch>();
         let (executor_outputs, executor_queue) = std::sync::mpsc::channel();
@@ -352,9 +352,12 @@ impl EngineCore {
         let thread = std::thread::Builder::new()
             .name("slm-engine-core".into())
             .spawn(move || {
-                let result = core.run_busy_loop(&output);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    core.run_with_output(|step| handle(Ok(step)))
+                }))
+                .unwrap_or_else(|_| Err(Error::Engine("the engine core panicked".into())));
                 if let Err(e) = &result {
-                    let _ = output.send(Err(Error::Engine(e.to_string())));
+                    let _ = handle(Err(Error::Engine(e.to_string())));
                 }
                 result
             })?;
@@ -363,7 +366,7 @@ impl EngineCore {
             admission,
             thread: thread.thread().id(),
         };
-        Ok((client, outputs, thread))
+        Ok((client, thread))
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -442,18 +445,37 @@ impl EngineCore {
         }
         if self.admission.release(sequence.request_id) {
             self.cache.free_sequence(sequence);
+            sequence.retire();
             self.free_slots.push(index);
         }
     }
 
-    fn schedule(&mut self, may_preempt: bool) -> Result<Vec<(usize, usize)>> {
+    /// Submit one batch if there is work, including a final connector save.
+    fn schedule_batch(&mut self) -> Result<bool> {
         let output = self.scheduler.schedule(
             &mut self.sequences,
             &mut self.cache,
-            may_preempt,
+            self.in_flight.is_empty(),
             self.connector.as_mut(),
         )?;
-        Ok(output.num_scheduled_tokens)
+        if output.num_scheduled_tokens.is_empty() {
+            if !self.in_flight.is_empty() {
+                return Ok(false);
+            }
+            if !self.connector.has_pending_saves() {
+                if output.waiting_for_connector {
+                    // Connectors are polled. Avoid spinning when the lookup is the only work.
+                    std::thread::sleep(Duration::from_millis(1));
+                    return Ok(false);
+                }
+                if self.scheduler.is_idle() {
+                    return Ok(false);
+                }
+                return Err(Error::Engine(NO_REQUEST_FITS.into()));
+            }
+        }
+        self.submit_batch(&output.num_scheduled_tokens)?;
+        Ok(true)
     }
 
     fn submit_batch(&mut self, scheduled: &[(usize, usize)]) -> Result<()> {
@@ -475,14 +497,9 @@ impl EngineCore {
     }
 
     pub fn step(&mut self) -> Result<EngineCoreOutputs> {
-        let scheduled = self.schedule(true)?;
-        if scheduled.is_empty() && !self.connector.has_pending_saves() {
-            if self.scheduler.is_idle() {
-                return Ok(EngineCoreOutputs::default());
-            }
-            return Err(Error::Engine(NO_REQUEST_FITS.into()));
+        if !self.schedule_batch()? {
+            return Ok(EngineCoreOutputs::default());
         }
-        self.submit_batch(&scheduled)?;
         let output = self.execute.take()?;
         self.update_from_output(output)
     }
@@ -494,20 +511,12 @@ impl EngineCore {
         }
         self.process_input_queue(!self.has_requests());
         while self.in_flight.len() < MAX_CONCURRENT_BATCHES {
-            let scheduled = self.schedule(self.in_flight.is_empty())?;
-            if scheduled.is_empty() {
+            if !self.schedule_batch()? {
                 break;
             }
-            self.submit_batch(&scheduled)?;
         }
         if self.in_flight.is_empty() {
-            if self.connector.has_pending_saves() {
-                self.submit_batch(&[])?;
-            } else if self.scheduler.is_idle() {
-                return Ok(EngineCoreOutputs::default());
-            } else {
-                return Err(Error::Engine(NO_REQUEST_FITS.into()));
-            }
+            return Ok(EngineCoreOutputs::default());
         }
         let output = self.execute.take()?;
         // Observe aborts that arrived during the forward before committing any sample.
@@ -515,16 +524,34 @@ impl EngineCore {
         self.update_from_output(output)
     }
 
+    fn send_output(
+        outputs: &Sender<Result<EngineCoreOutputs>>,
+        step: Result<EngineCoreOutputs>,
+    ) -> Result<Vec<u64>> {
+        outputs
+            .send(step)
+            .map_err(|_| Error::Engine("the engine core's output queue closed".into()))?;
+        Ok(Vec::new())
+    }
+
     pub fn run_busy_loop(&mut self, outputs: &Sender<Result<EngineCoreOutputs>>) -> Result<()> {
+        self.run_with_output(|step| Self::send_output(outputs, Ok(step)))
+    }
+
+    fn run_with_output(
+        &mut self,
+        mut handle: impl FnMut(EngineCoreOutputs) -> Result<Vec<u64>>,
+    ) -> Result<()> {
         if matches!(self.execute, Execute::Inline { .. }) {
             self.input_closed = true;
         }
         while !self.input_closed || self.has_requests() {
             let produced = self.step_with_batch_queue()?;
             if !produced.outputs.is_empty() {
-                outputs
-                    .send(Ok(produced))
-                    .map_err(|_| Error::Engine("the engine core's output queue closed".into()))?;
+                let aborts = handle(produced)?;
+                if !aborts.is_empty() {
+                    self.abort_requests(&aborts);
+                }
             }
         }
         Ok(())

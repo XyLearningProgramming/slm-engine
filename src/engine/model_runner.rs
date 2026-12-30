@@ -297,6 +297,14 @@ impl ModelRunner {
             &config.cache,
             config.kv_connector.is_some(),
         )?;
+        // Direct callers can construct or edit EngineConfig after resolution.
+        let blocks_per_state = cache
+            .num_state_groups()
+            .checked_mul(cache.blocks_per_page())
+            .ok_or_else(|| Error::Config("invalid cache capacity".into()))?;
+        config
+            .cache
+            .resolve_model_len(blocks_per_state, Some(scheduler.max_model_len))?;
         Ok((
             cache,
             Self {

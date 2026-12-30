@@ -110,6 +110,9 @@ pub struct BlockPool {
     free: FreeQueue,
     /// The key/value block holding the tokens of each hashed block.
     hashes: HashMap<BlockHash, usize>,
+    /// Concurrent prefills can finish the same block before either sees a hit.
+    /// Only those hashes need storage for additional IDs.
+    duplicates: HashMap<BlockHash, Vec<usize>>,
 }
 
 impl BlockPool {
@@ -131,6 +134,7 @@ impl BlockPool {
             blocks,
             free,
             hashes: HashMap::new(),
+            duplicates: HashMap::new(),
         }
     }
 
@@ -139,7 +143,18 @@ impl BlockPool {
     pub(super) fn take(&mut self) -> Option<usize> {
         let id = self.free.pop_front(&mut self.blocks)?;
         if let Some(hash) = self.blocks[id].hash.take() {
-            self.hashes.remove(&hash);
+            if let Some(others) = self.duplicates.get_mut(&hash) {
+                if self.hashes[&hash] == id {
+                    self.hashes.insert(hash, others.pop().unwrap());
+                } else {
+                    others.retain(|&other| other != id);
+                }
+                if others.is_empty() {
+                    self.duplicates.remove(&hash);
+                }
+            } else {
+                self.hashes.remove(&hash);
+            }
         }
         self.blocks[id].refs = 1;
         Some(id)
@@ -171,11 +186,14 @@ impl BlockPool {
         self.hashes.get(&hash).copied()
     }
 
-    /// Keeps block `id` reusable under `hash` unless the block or the hash is already kept.
+    /// Keep each copy under its hash without rewriting live block tables.
     pub(super) fn set_cached(&mut self, hash: BlockHash, id: usize) {
-        if self.blocks[id].hash.is_none() && !self.hashes.contains_key(&hash) {
-            self.blocks[id].hash = Some(hash);
-            self.hashes.insert(hash, id);
+        if self.blocks[id].hash.is_some() {
+            return;
+        }
+        self.blocks[id].hash = Some(hash);
+        if *self.hashes.entry(hash).or_insert(id) != id {
+            self.duplicates.entry(hash).or_default().push(id);
         }
     }
 
@@ -196,5 +214,34 @@ impl BlockPool {
             .into_iter()
             .map(|id| id as u32)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_survives_until_its_last_physical_copy_is_evicted() {
+        for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let mut pool = BlockPool::new(3);
+            for id in 0..3 {
+                assert_eq!(pool.take(), Some(id));
+                pool.set_cached(42, id);
+            }
+            for id in order {
+                pool.release(id);
+            }
+            for (i, id) in order.into_iter().enumerate() {
+                assert_eq!(pool.take(), Some(id));
+                if i == 2 {
+                    assert_eq!(pool.cached_block(42), None);
+                } else {
+                    assert!(order[i + 1..].contains(&pool.cached_block(42).unwrap()));
+                }
+                pool.set_cached(80 + id as u128, id);
+            }
+            assert_eq!(pool.num_cached(), 3);
+        }
     }
 }

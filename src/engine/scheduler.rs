@@ -17,6 +17,8 @@ pub struct SchedulerOutput {
     pub num_scheduled_tokens: Vec<(usize, usize)>,
     /// The sequences put back to waiting in this step because blocks ran out.
     pub preempted: Vec<usize>,
+    /// A connector lookup needs another poll, even if no batch can run yet.
+    pub waiting_for_connector: bool,
 }
 
 /// Orders sequences over steps, as the vLLM v1 scheduler does: running sequences come first in
@@ -71,7 +73,9 @@ impl Scheduler {
             let start = seq.num_computed_tokens + seq.tokens_ahead;
             let known = seq.tokens();
             let limit = known + seq.sampling_in_flight;
-            if seq.in_flight >= MAX_STEPS_IN_FLIGHT
+            // The next step could overwrite the imported state before its load is confirmed.
+            if seq.loading_from.is_some()
+                || seq.in_flight >= MAX_STEPS_IN_FLIGHT
                 || start >= limit
                 || seq.output_len() + seq.sampling_in_flight >= seq.params.max_tokens as usize
                 || limit >= max_model_len && start >= known
@@ -94,8 +98,10 @@ impl Scheduler {
             }
         }
 
+        // Leave deferred requests in arrival order and probe each at most once per pass.
+        let mut deferred = 0;
         while budget > 0 && self.running.len() < self.config.max_num_seqs {
-            let Some(&index) = self.waiting.front() else {
+            let Some(&index) = self.waiting.get(deferred) else {
                 break;
             };
             let seq = &mut sequences[index];
@@ -103,12 +109,15 @@ impl Scheduler {
                 seq.set_block_size(cache.block_size());
             }
             let (hits, local, junction) = cache.get_computed_blocks(seq);
-            seq.shared_prefix_boundary = junction;
             let usable = (seq.tokens() - 1) / cache.block_size();
             let hashes = &seq.block_hashes()[..usable];
             let external = match connector.get_num_new_matched_tokens(seq.request_id, hashes, local)
             {
-                Matched::Pending => break,
+                Matched::Pending => {
+                    output.waiting_for_connector = true;
+                    deferred += 1;
+                    continue;
+                }
                 Matched::None => 0,
                 Matched::Tokens(n) => n,
             };
@@ -120,6 +129,7 @@ impl Scheduler {
             if !cache.admit(seq, hits, external) {
                 break;
             }
+            seq.shared_prefix_boundary = junction;
             if external > 0 {
                 connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
             }
@@ -131,7 +141,7 @@ impl Scheduler {
                 budget,
                 !self.running.is_empty(),
             );
-            self.waiting.pop_front();
+            self.waiting.remove(deferred);
             self.running.push(index);
             seq.status = SequenceStatus::Running;
             output.num_scheduled_tokens.push((index, count));

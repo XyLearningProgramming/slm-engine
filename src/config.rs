@@ -10,7 +10,7 @@ use log::LevelFilter;
 /// memory limit, as vLLM v1 derives its settings.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
-    /// The longest sequence, prompt and output together. Default: the model's context length.
+    /// Prompt and output together, bounded by the model's context and the cache capacity.
     pub max_model_len: Option<u32>,
     /// The most tokens one step reads over all sequences. Default: as many as the step buffers
     /// can hold in a share of the memory left after the model, and at least `max_num_seqs`.
@@ -72,6 +72,35 @@ pub struct CacheConfig {
     /// Whether the state at a shared-prefix junction is kept, which needs the local prefix
     /// cache. As vLLM's `CacheConfig.enable_mamba_shared_prefix_checkpoint`.
     pub enable_mamba_shared_prefix_checkpoint: bool,
+}
+
+impl CacheConfig {
+    /// Only the two live state pages per group reduce the length a sequence can
+    /// reach alone. A checkpoint can be reclaimed under pressure.
+    pub(crate) fn resolve_model_len(
+        &self,
+        blocks_per_state: usize,
+        requested: Option<u32>,
+    ) -> Result<u32> {
+        let capacity = blocks_per_state
+            .checked_mul(2)
+            .and_then(|state| self.num_blocks.checked_sub(state))
+            .and_then(|blocks| blocks.checked_mul(self.block_size))
+            .ok_or_else(|| Error::Config("invalid cache capacity".into()))?;
+        if let Some(len) = requested
+            && len as usize > capacity
+        {
+            return Err(Error::Config(format!(
+                "max_model_len {len} is above the {capacity} tokens one sequence holds in this pool"
+            )));
+        }
+        if capacity < 2 {
+            return Err(Error::Config(
+                "max_model_len must leave room for a generated token".into(),
+            ));
+        }
+        Ok(requested.unwrap_or_else(|| u32::try_from(capacity).unwrap_or(u32::MAX)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,27 +243,15 @@ impl Config {
             )));
         }
 
-        // One sequence alone holds this many tokens: its key/value blocks and two live state
-        // pages per group. The page kept at a boundary is reclaimed under pressure, so it
-        // never decides whether a sequence can run.
-        let single = pages
-            .checked_mul(2)
-            .and_then(|state| num_blocks.checked_sub(state))
-            .and_then(|blocks| blocks.checked_mul(block_size))
-            .ok_or_else(overflow)?;
-        let max_model_len = match self.max_model_len {
-            Some(len) if len as usize > single => {
-                return Err(Error::Config(format!(
-                    "max_model_len {len} is above the {single} tokens one sequence holds in this pool"
-                )));
-            }
-            _ => max_model_len.min(single as u32),
+        let cache = CacheConfig {
+            bytes_per_block,
+            block_size,
+            kv_cache_dtype,
+            num_blocks,
+            enable_prefix_caching,
+            enable_mamba_shared_prefix_checkpoint,
         };
-        if max_model_len < 2 {
-            return Err(Error::Config(
-                "max_model_len must leave room for a generated token".into(),
-            ));
-        }
+        let max_model_len = max_model_len.min(cache.resolve_model_len(pages, self.max_model_len)?);
 
         let available = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -247,14 +264,7 @@ impl Config {
             num_threads,
             kv_connector: self.kv_connector.clone(),
             log_level,
-            cache: CacheConfig {
-                bytes_per_block,
-                block_size,
-                kv_cache_dtype,
-                num_blocks,
-                enable_prefix_caching,
-                enable_mamba_shared_prefix_checkpoint,
-            },
+            cache,
             scheduler: SchedulerConfig {
                 max_model_len,
                 max_num_batched_tokens,

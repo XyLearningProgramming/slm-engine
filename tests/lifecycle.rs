@@ -1,3 +1,6 @@
+#[path = "common/lookup.rs"]
+mod lookup;
+
 use slm_engine::config::Config;
 use slm_engine::config::EngineConfig;
 use slm_engine::engine::CacheSpec;
@@ -10,6 +13,7 @@ use slm_engine::engine::EngineCoreRequest;
 use slm_engine::engine::FinishReason;
 use slm_engine::engine::ForwardContext;
 use slm_engine::engine::StopReason;
+use slm_engine::engine::kv_connector;
 use slm_engine::models::Model;
 use slm_engine::models::ModelInfo;
 use slm_engine::sampling::SamplingParams;
@@ -86,6 +90,7 @@ fn config() -> EngineConfig {
     .resolve(&Script::default())
     .unwrap();
     config.cache.num_blocks = 32;
+    config.scheduler.max_model_len = 128;
     config
 }
 
@@ -166,7 +171,7 @@ fn an_aborted_final_sample_cannot_release_a_slot_twice() {
     assert_eq!(actual, [(3, vec![1]), (4, vec![2])]);
     // Nothing the aborted request held leaked: a prompt needing the whole pool still runs.
     let mut whole = request(5, 0, 1);
-    whole.prompt_token_ids = vec![0; 128];
+    whole.prompt_token_ids = vec![0; 127];
     client.add_request(whole).unwrap();
     let row = &receive(&outputs)[0];
     assert_eq!(row.request_id, 5);
@@ -264,6 +269,7 @@ fn a_prompt_the_pool_cannot_serve_alone_is_refused_before_the_queue() {
     let mut config = config();
     // 20 blocks hold (20 − 2 live pages of one block) × 4 tokens for one sequence.
     config.cache.num_blocks = 20;
+    config.scheduler.max_model_len = 72;
     let (client, outputs, thread) = EngineCore::start(
         Box::new(Script {
             state: true,
@@ -342,4 +348,48 @@ fn validation_is_local_and_a_retired_id_can_be_reused() {
         assert!(core.step().unwrap().outputs[0].finished());
         assert!(!core.has_requests());
     }
+}
+
+#[test]
+fn a_pool_shrunk_below_the_configured_length_is_refused_by_both_cores() {
+    let mut config = config();
+    config.cache.num_blocks = 20;
+    config.scheduler.max_model_len = 73;
+    let model = || {
+        Box::new(Script {
+            state: true,
+            ..Script::default()
+        })
+    };
+    for error in [
+        EngineCore::new(model(), config.clone()).err().unwrap(),
+        EngineCore::start(model(), config).err().unwrap(),
+    ] {
+        assert!(matches!(error, slm_engine::Error::Config(_)));
+        assert!(error.to_string().contains("72"), "{error}");
+    }
+}
+
+#[test]
+fn pending_lookup_is_retried_even_without_a_pending_save() {
+    kv_connector::register("pending_once", |_| {
+        Ok((
+            Box::new(lookup::FirstLookup(kv_connector::Matched::Pending)),
+            Box::new(kv_connector::NoopConnector),
+        ))
+    });
+    let mut config = config();
+    config.kv_connector = Some("pending_once".into());
+    let mut core = EngineCore::new(Box::<Script>::default(), config.clone()).unwrap();
+    core.add_request(request(0, 1, 1)).unwrap();
+    assert!(core.step().unwrap().outputs.is_empty());
+    assert!(core.has_requests());
+    assert!(core.step().unwrap().outputs[0].finished());
+
+    let (client, outputs, thread) = EngineCore::start(Box::<Script>::default(), config).unwrap();
+    client.add_request(request(0, 1, 1)).unwrap();
+    assert!(receive(&outputs)[0].finished());
+    client.add_request(request(1, 2, 1)).unwrap();
+    assert_eq!(receive(&outputs)[0].request_id, 1);
+    shutdown(client, thread);
 }

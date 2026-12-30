@@ -198,7 +198,7 @@ impl RecurrentStateManager {
         pool: &mut BlockPool,
         sequence: &mut Sequence,
         hash: BlockHash,
-        step: usize,
+        completed_steps: usize,
         shared: bool,
     ) {
         // A request admitted before a junction was discovered can publish it again.
@@ -217,11 +217,13 @@ impl RecurrentStateManager {
         self.drop_checkpoint(pool, hash);
         let mut pages = Vec::with_capacity(sequence.state.len());
         for state in &sequence.state {
-            let page = state.written(step).expect("a sequence holds state pages");
+            let (page, _) = state
+                .pair(completed_steps)
+                .expect("a sequence holds state pages");
             for &block in page {
                 pool.touch(block as usize);
             }
-            pages.push(page.clone());
+            pages.push(page.to_vec());
         }
         self.checkpoints.insert(hash, Checkpoint { owner, pages });
         self.checkpoint_order.push_back(hash);
