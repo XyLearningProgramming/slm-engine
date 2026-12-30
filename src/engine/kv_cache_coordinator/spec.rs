@@ -23,6 +23,10 @@ pub enum CacheSpec {
     },
 }
 
+/// The pool's layout from the model's cache specs: the one attention cache's `KvLayout` and one
+/// state group per recurrent group, each sized against the attention block's bytes. A model
+/// without exactly one attention cache, or whose state pages span different numbers of blocks,
+/// is refused.
 pub(crate) fn cache_layout(
     specs: &[CacheSpec],
     block_tokens: usize,
