@@ -3,10 +3,15 @@ static NOOP: std::sync::Mutex<slm_engine::engine::kv_connector::NoopConnector> =
     std::sync::Mutex::new(slm_engine::engine::kv_connector::NoopConnector);
 use slm_engine::config::CacheConfig;
 use slm_engine::config::SchedulerConfig;
+use slm_engine::engine::BlockHash;
 use slm_engine::engine::KVCacheManager;
 use slm_engine::engine::Scheduler;
 use slm_engine::engine::Sequence;
 use slm_engine::engine::SequenceStatus;
+use slm_engine::engine::kv_connector::BlockRef;
+use slm_engine::engine::kv_connector::ConnectorMeta;
+use slm_engine::engine::kv_connector::Matched;
+use slm_engine::engine::kv_connector::SchedulerConnector;
 use slm_engine::kernels::CacheFormat;
 use slm_engine::sampling::SamplingParams;
 
@@ -268,4 +273,51 @@ fn zero_prefill_threshold_is_uncapped() {
         )
         .unwrap();
     assert_eq!(scheduled(&output), [(0, 1), (1, 3)]);
+}
+
+/// A connector whose store answers a fixed prefix length, however wrong.
+struct Fixed(Matched);
+
+impl SchedulerConnector for Fixed {
+    fn get_num_new_matched_tokens(&mut self, _: u64, _: &[BlockHash], _: usize) -> Matched {
+        self.0
+    }
+
+    fn schedule_load(&mut self, _: u64, _: Vec<BlockRef>) {}
+
+    fn request_finished(&mut self, _: u64, _: &[BlockRef]) -> bool {
+        false
+    }
+
+    fn build_connector_meta(&mut self) -> ConnectorMeta {
+        ConnectorMeta::default()
+    }
+
+    fn saves_done(&mut self, _: &[u64]) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn has_pending_saves(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_invalid_connector_prefix_length_is_refused() {
+    // Three tokens is not a whole block; twelve is beyond what a 12-token prompt can reuse.
+    for matched in [Matched::Tokens(3), Matched::Tokens(12)] {
+        let mut sequences = [sequence(0, 12)];
+        let mut scheduler = new_scheduler(64, 4);
+        let mut cache = new_cache(4);
+        scheduler.add(0);
+        let error = scheduler
+            .schedule(&mut sequences, &mut cache, true, &mut Fixed(matched))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid connector prefix length"),
+            "{error}"
+        );
+    }
 }

@@ -308,11 +308,17 @@ mod tests {
     use crate::engine::ForwardContext;
     use crate::engine::StopReason;
     use crate::models::ModelInfo;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::Receiver;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    struct Mock(Option<Receiver<()>>);
+    struct Mock {
+        fail: Option<Receiver<()>>,
+        forwards: Arc<AtomicUsize>,
+    }
 
     impl Model for Mock {
         fn info(&self) -> ModelInfo {
@@ -334,13 +340,28 @@ mod tests {
         }
 
         fn forward(&mut self, _: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
-            if let Some(fail) = self.0.take() {
+            self.forwards.fetch_add(1, Ordering::Relaxed);
+            if let Some(fail) = self.fail.take() {
                 fail.recv_timeout(Duration::from_secs(5)).unwrap();
                 panic!("simulated executor failure");
             }
             for row in logits.as_chunks_mut::<3>().0.iter_mut() {
                 row[0] = 1.0;
             }
+        }
+    }
+
+    fn mock() -> Mock {
+        Mock {
+            fail: None,
+            forwards: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn failing(wait: Receiver<()>) -> Mock {
+        Mock {
+            fail: Some(wait),
+            forwards: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -363,7 +384,7 @@ mod tests {
     #[test]
     fn every_collector_observes_executor_failure() {
         let (fail, wait) = channel();
-        let mut llm = engine(Mock(Some(wait)));
+        let mut llm = engine(failing(wait));
         let a = llm.add_request("a", SamplingParams::default()).unwrap();
         let b = llm.add_request("b", SamplingParams::default()).unwrap();
         fail.send(()).unwrap();
@@ -376,8 +397,56 @@ mod tests {
     }
 
     #[test]
+    fn an_overlong_prompt_is_rejected_and_the_engine_keeps_serving() {
+        let mut llm = AsyncLLM::new(
+            Box::new(mock()),
+            Tokenizer::test_vocab(),
+            &Config {
+                memory_limit_bytes: Some(80 << 20),
+                max_num_batched_tokens: Some(8),
+                num_threads: Some(1),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let params = SamplingParams {
+            max_tokens: 2,
+            ..SamplingParams::default()
+        };
+        assert!(llm.add_request(&"a".repeat(20), params.clone()).is_err());
+        assert_eq!(llm.get_num_unfinished_requests(), 0);
+        assert!(llm.generate_all("ab", params).unwrap().finished);
+        assert!(llm.errored().is_none());
+    }
+
+    #[test]
+    fn a_stopped_request_stops_the_core_from_scheduling_new_work() {
+        let model = mock();
+        let forwards = model.forwards.clone();
+        let mut llm = engine(model);
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 50,
+            stop: vec!["aa".into()],
+            ..SamplingParams::default()
+        };
+        let output = llm.generate_all("b", params).unwrap();
+        assert!(output.finished);
+        assert_eq!(
+            output.outputs[0].stop_reason,
+            Some(StopReason::String("aa".into()))
+        );
+        drop(llm);
+        let count = forwards.load(Ordering::SeqCst);
+        assert!(
+            (2..=6).contains(&count),
+            "{count} forwards after a stop string"
+        );
+    }
+
+    #[test]
     fn admission_stops_and_dropped_streams_release_their_requests() {
-        let mut llm = engine(Mock(None));
+        let mut llm = engine(mock());
         let params = SamplingParams {
             temperature: 0.0,
             stop: vec!["aa".into()],

@@ -155,6 +155,14 @@ fn an_aborted_final_sample_cannot_release_a_slot_twice() {
         );
     }
     assert_eq!(actual, [(3, vec![1]), (4, vec![2])]);
+    // Nothing the aborted request held leaked: a prompt needing the whole pool still runs.
+    let mut whole = request(5, 0, 1);
+    whole.prompt_token_ids = vec![0; 128];
+    client.add_request(whole).unwrap();
+    let row = &receive(&outputs)[0];
+    assert_eq!(row.request_id, 5);
+    assert_eq!(row.new_token_ids, vec![0]);
+    assert_eq!(row.finish_reason, Some(FinishReason::Length));
     shutdown(client, thread);
 }
 
