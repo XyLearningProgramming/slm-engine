@@ -41,8 +41,8 @@ slm-engine/
 │   │   ├── sequence.rs             # Sequence, SequenceStatus
 │   │   ├── context.rs              # ForwardContext
 │   │   ├── kv_cache_manager.rs     # KVCacheManager: what the scheduler calls
-│   │   ├── kv_cache_coordinator.rs # the cache policy over the pool; CacheSpec
-│   │   ├── kv_cache_coordinator/   # full_attention, recurrent_state: one manager per cache kind
+│   │   ├── kv_cache_coordinator.rs # module declarations and re-exports
+│   │   ├── kv_cache_coordinator/   # spec: CacheSpec; coordinator: the policy over the pool and its tests; full_attention, recurrent_state: one manager per cache kind
 │   │   ├── block_pool.rs           # the block pool: reference counts, the free queue, cached block hashes
 │   │   ├── kv_bytes.rs             # the cache bytes, owned by the model runner
 │   │   ├── kv_connector.rs         # SchedulerConnector, WorkerConnector, the registry, the no-op connector

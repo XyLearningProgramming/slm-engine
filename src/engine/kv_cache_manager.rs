@@ -10,8 +10,6 @@ use super::model_runner::BatchEntry;
 use super::sequence::Sequence;
 use crate::error::Result;
 
-pub use super::kv_cache_coordinator::recurrent_state::StateBlocks;
-
 /// The cache as the scheduler sees it, as vLLM v1's `KVCacheManager`: the scheduler never
 /// sees bytes, hashes or state pages beyond what it hands over.
 pub struct KVCacheManager {
