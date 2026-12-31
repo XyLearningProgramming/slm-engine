@@ -14,7 +14,7 @@ import httpx
 
 from . import prompts
 from .runner import DockerRunner, copy_into_volume, docker, drop_page_cache, sh
-from .run import Run, kv_sweep, matrix, sha256, ubatch_sweep
+from .run import CAPACITY_KS, Run, kv_sweep, matrix, sha256, ubatch_sweep
 from .scenario import Scenario, measure
 from .mlflow_log import index
 from .report import write_summary
@@ -185,6 +185,15 @@ def main():
     s.set_defaults(fn=fit)
 
 
+    s = sub.add_parser("capacity")
+    s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen35-free,llamacpp-qwen06,llamacpp-qwen06-free,vllm-qwen06")
+    s.set_defaults(fn=capacity)
+
+    s = sub.add_parser("merge")
+    s.add_argument("src")
+    s.add_argument("dst")
+    s.set_defaults(fn=merge)
+
     s = sub.add_parser("run")
     s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen06")
     s.add_argument("--reps", type=int, default=2)
@@ -228,6 +237,32 @@ def pilot(args):
     if args.eager:
         server = replace(server, eager=True)
     return run_scenarios(args, [Scenario(server, "main", args.length, args.conc, True, 1)], Run(RESULTS, args.cpus))
+
+
+def capacity(args):
+    chosen = [servers(args.vllm_tag)[k] for k in args.servers.split(",")]
+    plan = [Scenario(sv, "capacity", 1024, 1, True, 1, k=k) for sv in chosen for k in CAPACITY_KS]
+    return run_scenarios(args, plan, Run(RESULTS, args.cpus))
+
+
+def merge(args):
+    """Folds the scenarios of one results directory into another, replacing those with the same id."""
+    src, dst = Path(args.src), Path(args.dst)
+    keep = [json.loads(line) for line in (dst / "scenarios.jsonl").open()]
+    new = [json.loads(line) for line in (src / "scenarios.jsonl").open()]
+    ids = {r["id"] for r in new}
+    keep = [r for r in keep if r["id"] not in ids] + new
+    (dst / "scenarios.jsonl").write_text("".join(json.dumps(r) + "\n" for r in keep))
+    reqs = [json.loads(line) for line in (dst / "requests.jsonl").open()]
+    reqs = [r for r in reqs if r["scenario"] not in ids] + [json.loads(line) for line in (src / "requests.jsonl").open()]
+    (dst / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in reqs))
+    for f in src.iterdir():
+        if f.is_file() and f.name not in ("meta.json", "scenarios.jsonl", "requests.jsonl"):
+            (dst / f.name).write_bytes(f.read_bytes())
+    meta = json.loads((dst / "meta.json").read_text())
+    meta["merged_from"] = meta.get("merged_from", []) + [json.loads((src / "meta.json").read_text())["run_id"]]
+    (dst / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(f"{len(new)} scenarios merged into {dst}")
 
 
 def run_matrix(args):

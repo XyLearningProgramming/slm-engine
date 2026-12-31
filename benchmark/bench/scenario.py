@@ -66,9 +66,9 @@ class Scenario:
         """The waves of (tag, prompt); a wave's requests run concurrently up to the scenario's concurrency."""
         if self.kind == "capacity":
             found = [
-                (f"pass{p}-{i}", p + suffix(f"pass{p}-{i}"))
-                for i, p in enumerate(prefixes["capacity"][: self.k])
+                (f"pass{p}-{i}", prefix + suffix(f"pass{p}-{i}"))
                 for p in (1, 2)
+                for i, prefix in enumerate(prefixes["capacity"][: self.k])
             ]
             return [found[: self.k], found[self.k :]]
         base = prefixes["lengths"][str(self.length)]
