@@ -417,7 +417,7 @@ mod tests {
         row
     }
 
-    const TOKEN_COUNTS: [usize; 7] = [2, 3, 7, 8, 9, 33, 425];
+    const TOKEN_COUNTS: [usize; 14] = [2, 3, 4, 5, 7, 8, 9, 12, 13, 16, 31, 32, 33, 425];
     const BLOCK_COUNTS: [usize; 3] = [4, 6, 12];
 
     #[test]
