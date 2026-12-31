@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::hint::spin_loop;
@@ -5,6 +6,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -216,15 +218,19 @@ pub fn for_range<F: Fn(usize) + Sync>(len: usize, f: F) {
     });
 }
 
-/// One published job: the piece runner, the claiming counter and the count of workers inside
-/// its section. It lives on the publishing thread's stack for the whole `run`; a worker stops
-/// touching it before it decrements the count, so the publisher may drop it once the count
-/// reads zero.
+/// One published job: the piece runner, the claiming counter, the count of workers inside
+/// its section and the panic a piece left behind. It lives on the publishing thread's
+/// stack for the whole `run`; a worker stops touching it before it decrements the count,
+/// so the publisher may drop it once the count reads zero.
 struct Job {
     run: Box<dyn Fn(usize) + Send + Sync>,
     pieces: usize,
     next: AtomicUsize,
     holders: AtomicUsize,
+    /// A panicking piece's payload, stored once; the publisher resumes it after the drain.
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Set by a panicking piece: no thread claims another piece of this job.
+    abort: AtomicBool,
 }
 
 enum Entry<'a> {
@@ -273,6 +279,8 @@ impl Board {
             pieces,
             next: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
+            panic: Mutex::new(None),
+            abort: AtomicBool::new(false),
         };
         let address = ptr::from_ref(&job) as *mut Job;
         let published = {
@@ -329,11 +337,20 @@ impl Board {
             address,
         };
         loop {
+            if job.abort.load(Ordering::Acquire) {
+                break;
+            }
             let piece = job.next.fetch_add(1, Ordering::Relaxed);
             if piece >= pieces {
                 break;
             }
-            (job.run)(piece);
+            run_piece(&job, piece);
+        }
+        // The drain must finish before the panic is resumed: a worker may still be storing
+        // the payload while its section runs.
+        drop(_drain);
+        if let Some(payload) = job.panic.lock().unwrap().take() {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -397,8 +414,8 @@ fn work(board: Arc<Board>, threads: usize) {
     }
 }
 
-/// Runs pieces until none are left, then leaves the section, even on a panic. After the
-/// `holders` decrement the worker touches only the board, never the job.
+/// Runs pieces until none are left or a piece panics, then leaves the section, even on a
+/// panic. After the `holders` decrement the worker touches only the board, never the job.
 fn section(board: &Board, job: &Job) {
     struct Leave<'a> {
         board: &'a Board,
@@ -414,11 +431,25 @@ fn section(board: &Board, job: &Job) {
     }
     let _leave = Leave { board, job };
     loop {
+        if job.abort.load(Ordering::Acquire) {
+            return;
+        }
         let piece = job.next.fetch_add(1, Ordering::Relaxed);
         if piece >= job.pieces {
             return;
         }
-        (job.run)(piece);
+        run_piece(job, piece);
+    }
+}
+
+/// Runs one piece, catching a panic so this thread survives: the payload is stored once and
+/// the job is marked so no thread claims another piece. The publisher resumes the panic
+/// after the drain.
+fn run_piece(job: &Job, piece: usize) {
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)(piece)));
+    if let Err(payload) = run {
+        job.abort.store(true, Ordering::Release);
+        job.panic.lock().unwrap().get_or_insert(payload);
     }
 }
 
@@ -457,6 +488,34 @@ mod tests {
                 );
             }
         }
+        set_count(1);
+    }
+
+    #[test]
+    fn a_panicking_piece_fails_the_call_and_the_pool_survives() {
+        set_count(4);
+        let failed = std::panic::catch_unwind(|| {
+            for_range(8, |i| {
+                if i == 3 {
+                    panic!("a piece fails");
+                }
+            });
+        });
+        assert!(failed.is_err(), "the panic reached the caller");
+        let seen = Mutex::new(vec![0usize; 8]);
+        for_range(8, |i| {
+            seen.lock().unwrap()[i] += 1;
+        });
+        assert!(seen.into_inner().unwrap().iter().all(|&n| n == 1));
+        set_count(1);
+        let failed = std::panic::catch_unwind(|| {
+            for_range(8, |i| {
+                if i == 3 {
+                    panic!("a piece fails");
+                }
+            });
+        });
+        assert!(failed.is_err(), "the inline path propagates too");
         set_count(1);
     }
 
