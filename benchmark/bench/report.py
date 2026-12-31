@@ -17,7 +17,8 @@ LABELS = {
     "llamacpp-qwen06": "llama.cpp · Qwen3-0.6B Q4_K_M · 1 GiB",
     "llamacpp-qwen06-free": "llama.cpp · Qwen3-0.6B Q4_K_M · 3 GiB",
     "vllm-qwen06": "vLLM 0.36 CPU · Qwen3-0.6B FP16 · 6 GiB",
-    "slm-qwen35": "slm-engine · Qwen3.5-0.8B Q4_K_M · 1 GiB",
+    "slm-qwen35-scalar": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",
+    "slm-qwen35": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",  # the key before the kernel tag existed
     "llamacpp-qwen35-x86": "llama.cpp amd64 · Qwen3.5-0.8B Q4_K_M · 1 GiB",
     "slm-qwen35-x86": "slm-engine amd64 · Qwen3.5-0.8B Q4_K_M · 1 GiB",
     "slm-qwen35-x86-default": "slm-engine amd64 · defaults · no limit, 10 CPUs",
@@ -33,7 +34,7 @@ for _short in ("qwen35", "qwen06"):
     for _variant, _text in (("none", "`none`, repack (one copy)"), ("mmap", "`mmap`, repack (production-like)"), ("mmaplock", "`mmap+mlock`, no repack (smallest)")):
         LABELS[f"llamacpp-{_short}-{_variant}"] = f"llama.cpp {LABELS[f'llamacpp-{_short}'].split(' · ')[1]} · {_text}"
         COLORS[f"llamacpp-{_short}-{_variant}"] = "#999999"
-ORDER = list(LABELS)[:5]
+ORDER = [key for key in LABELS if not key.startswith("slm-")] + [key for key in LABELS if key.startswith("slm-")]
 
 
 def load(run_dir: Path) -> tuple[list[dict], list[dict]]:

@@ -23,6 +23,7 @@ use slm_engine::config::Config;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
+use slm_engine::kernels::{self, Isa};
 use slm_engine::models;
 use slm_engine::sampling::SamplingParams;
 use slm_engine::tokenizer::Tokenizer;
@@ -44,6 +45,9 @@ struct Args {
     max_num_seqs: usize,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     prefix_caching: bool,
+    /// Expected runtime kernels. Refuse to record a run under the wrong label.
+    #[arg(long)]
+    kernels: Option<String>,
 }
 
 #[derive(Default)]
@@ -58,6 +62,7 @@ struct App {
     engine: Mutex<AsyncLLM>,
     counters: Counters,
     memory: slm_engine::engine::MemoryUsage,
+    kernels: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +108,15 @@ fn chat_prompt(messages: &[Message]) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let kernels = match kernels::isa() {
+        Isa::Scalar => "scalar",
+        Isa::Avx2 => "avx2",
+    };
+    if let Some(expected) = &args.kernels
+        && expected != kernels
+    {
+        return Err(format!("expected {expected} kernels, detected {kernels}").into());
+    }
     let path = hub::model_path(&args.model)?;
     let gguf = Gguf::open(&path)?;
     let weights = Weights::from_gguf(&gguf)?;
@@ -121,6 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = AsyncLLM::new(model, tokenizer, &config)?;
     let resolved = engine.config();
     let memory = engine.memory();
+    eprintln!("slm-bench-server: kernels {kernels}");
     eprintln!(
         "slm-bench-server: weights {:.0} MiB, cache pool {:.0} MiB ({} blocks of {} B), step buffers {:.0} MiB; max_model_len {}, max_num_seqs {}, step budget {} tokens, {} threads",
         memory.model_bytes as f64 / 1048576.0,
@@ -133,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved.scheduler.max_num_batched_tokens,
         resolved.num_threads
     );
-    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory });
+    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory, kernels });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/health", get(health))
@@ -157,7 +172,7 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     let c = &app.counters;
     let m = &app.memory;
     format!(
-        "# HELP slm_bench_requests_total Requests the adapter admitted.\n# TYPE slm_bench_requests_total counter\nslm_bench_requests_total {}\n# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.\n# TYPE slm_bench_prompt_tokens_total counter\nslm_bench_prompt_tokens_total {}\n# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.\n# TYPE slm_bench_cached_tokens_total counter\nslm_bench_cached_tokens_total {}\n# HELP slm_bench_output_tokens_total Tokens generated.\n# TYPE slm_bench_output_tokens_total counter\nslm_bench_output_tokens_total {}\n# HELP slm_bench_model_bytes Model weights as the engine accounts them.\n# TYPE slm_bench_model_bytes gauge\nslm_bench_model_bytes {}\n# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.\n# TYPE slm_bench_cache_bytes gauge\nslm_bench_cache_bytes {}\n# HELP slm_bench_step_bytes Step buffers as the engine accounts them.\n# TYPE slm_bench_step_bytes gauge\nslm_bench_step_bytes {}\n",
+        "# HELP slm_bench_requests_total Requests the adapter admitted.\n# TYPE slm_bench_requests_total counter\nslm_bench_requests_total {}\n# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.\n# TYPE slm_bench_prompt_tokens_total counter\nslm_bench_prompt_tokens_total {}\n# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.\n# TYPE slm_bench_cached_tokens_total counter\nslm_bench_cached_tokens_total {}\n# HELP slm_bench_output_tokens_total Tokens generated.\n# TYPE slm_bench_output_tokens_total counter\nslm_bench_output_tokens_total {}\n# HELP slm_bench_model_bytes Model weights as the engine accounts them.\n# TYPE slm_bench_model_bytes gauge\nslm_bench_model_bytes {}\n# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.\n# TYPE slm_bench_cache_bytes gauge\nslm_bench_cache_bytes {}\n# HELP slm_bench_step_bytes Step buffers as the engine accounts them.\n# TYPE slm_bench_step_bytes gauge\nslm_bench_step_bytes {}\n# HELP slm_bench_kernels_info The kernel implementation selected at runtime.\n# TYPE slm_bench_kernels_info gauge\nslm_bench_kernels_info{{name=\"{}\"}} 1\n",
         c.requests.load(Ordering::Relaxed),
         c.prompt_tokens.load(Ordering::Relaxed),
         c.cached_tokens.load(Ordering::Relaxed),
@@ -165,6 +180,7 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
         m.model_bytes,
         m.cache_bytes,
         m.step_bytes,
+        app.kernels
     )
 }
 
@@ -189,7 +205,6 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut sent_text = 0usize;
-            let mut sent_tokens = 0usize;
             let mut prompt_tokens = None;
             let mut cached = 0usize;
             loop {
@@ -203,10 +218,10 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
                         if completion.text.len() > sent_text {
                             let piece = &completion.text[sent_text..];
                             sent_text = completion.text.len();
-                            let _ = tx.send(Ok(Event::default().data(chunk_json(&piece, false))));
+                            let _ = tx.send(Ok(Event::default().data(chunk_json(piece, false))));
                         }
-                        sent_tokens = completion.token_ids.len();
                         if output.finished {
+                            let sent_tokens = completion.token_ids.len();
                             if let Some(p) = prompt_tokens {
                                 app.counters.prompt_tokens.fetch_add(p as u64, Ordering::Relaxed);
                                 app.counters.cached_tokens.fetch_add(cached as u64, Ordering::Relaxed);
@@ -232,23 +247,14 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
         .keep_alive(KeepAlive::default())
         .into_response()
     } else {
-        let mut sent_text = 0usize;
-        let mut last = None;
-        loop {
+        let output = loop {
             match collector.try_get_nowait() {
-                Ok(Some(output)) => {
-                    sent_text = output.outputs[0].text.len();
-                    if output.finished {
-                        last = Some(output);
-                        break;
-                    }
-                }
-                Ok(None) => {}
+                Ok(Some(output)) if output.finished => break output,
+                Ok(_) => {}
                 Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let output = last.expect("a finished output");
+        };
         let completion = &output.outputs[0];
         let n_out = completion.token_ids.len();
         app.counters.prompt_tokens.fetch_add(output.prompt_token_ids.len() as u64, Ordering::Relaxed);

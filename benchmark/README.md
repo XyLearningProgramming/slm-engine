@@ -12,7 +12,7 @@ uv run slm-bench prepare --safetensors   # Qwen3-0.6B safetensors, for vLLM
 uv run slm-bench corpus && uv run slm-bench prompts   # once: corpus and prompts cut to exact token counts
 uv run slm-bench run --servers llamacpp-qwen35,llamacpp-qwen35-free,llamacpp-qwen06,llamacpp-qwen06-free,vllm-qwen06 --reps 2 --sweeps
 uv run slm-bench build               # the slm-engine adapter image, from this worktree's engine source
-uv run slm-bench run --servers slm-qwen35 --quick   # the engine under the pod's limits (256 and 1,024 tokens, 1 and 2 slots)
+uv run slm-bench run --servers slm-qwen35-scalar --quick   # the engine under the pod's limits (256 and 1,024 tokens, 1 and 2 slots)
 uv run slm-bench report results/<run id>
 uv run slm-bench mlflow results/<run id>     # browsable index (SQLite store), then:
 uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
@@ -31,7 +31,9 @@ uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
 | `llamacpp-qwen06` | same | Qwen3-0.6B Q4_K_M (484 MB, the production file) | as the pod series, capacity pool 4,096 tokens | 2 CPUs, 1 GiB |
 | `llamacpp-qwen06-free` | same | same | as the free series | 2 CPUs, 3 GiB |
 | `vllm-qwen06` | vLLM 0.36.0 CPU (`vllm/vllm-openai-cpu:v0.36.0-arm64`) | Qwen3-0.6B FP16 safetensors | `VLLM_CPU_KVCACHE_SPACE=1 VLLM_CPU_OMP_THREADS_BIND=0-1`, `--dtype float16 --max-model-len (prompt + 128) --max-num-seqs N --enable-prefix-caching` | 2 CPUs, 6 GiB |
-| `slm-qwen35` | this engine through `benchmark/server` (an adapter that gives `AsyncLLM` the same streaming chat API, `/health` and `/metrics`; the library stays serverless) | Qwen3.5-0.8B Q4_K_M (532 MB) | `--threads 2 --max-model-len (prompt + 128) --max-num-seqs N --prefix-caching true`; the engine reads the cgroup's memory limit and sizes its pool from it | 2 CPUs, 1 GiB (the pod) |
+| `slm-qwen35-scalar` | this engine, scalar kernels, through `benchmark/server` (an adapter that gives `AsyncLLM` the same streaming chat API, `/health` and `/metrics`; the library stays serverless) | Qwen3.5-0.8B Q4_K_M (532 MB) | `--threads 2 --max-model-len (prompt + 128) --max-num-seqs N --prefix-caching true --kernels scalar`; the engine reads the cgroup's memory limit and sizes its pool from it | 2 CPUs, 1 GiB (the pod) |
+
+On the Mac, the native scalar image and the `linux/amd64` image have separate tags. Use `slm-qwen35-x86` and `llamacpp-qwen35-x86` for the two-CPU comparison. The `slm-qwen35-x86-default` control runs with ten CPUs and no container memory cap. The adapter checks `--kernels` against the implementation selected at runtime. On a native AVX2 host use the x86 key. Plots still recognize the historical `slm-qwen35` key.
 
 The pod series is what the pod gets; the free series lifts the memory cap so llama.cpp's compute speed can be read without it. vLLM cannot fit the pod (about 5 GiB anonymous for this model), so it has its own limit. Production's settings (2 threads, context 2,048, batch 512, concurrency 1, mmap with mlock) are mirrored by the thread count, batch size and mapped-and-locked weights.
 
@@ -97,17 +99,21 @@ Run `20261231T120228` (Mac M4, Docker VM, 2 CPUs): 113 server starts, 726 reques
 - vLLM reuses whole 16-token blocks, so a warm request reads about 140 tokens where llama.cpp's hybrid model re-reads 512; on this attention-only model llama.cpp is token-exact (0.55 s).
 - Total generation over four slots: llama.cpp 35–65 tokens/s, vLLM 29–36; a slot's own speed falls about four times on both, so batching buys throughput, not speed per request (requirement 5).
 
-### slm-engine under the pod's limits (2026-12-31, Phase 3 state of the engine, 2 threads)
+### slm-engine, scalar kernels, under the pod's limits (2026-12-31, Phase 3 state, 2 threads)
 
-| Measure | Value |
-|---|---|
-| Engine accounting under the 1 GiB limit | weights 497 MiB, cache pool 314 MiB (1,676 blocks of 192 KiB), step buffers 46 MiB (425-token step budget) |
-| Process memory, cgroup peak | 935 MiB on one 286-token request; 934 MiB peak RSS natively with four concurrent ~2,000-token distinct prompts. About 90 MiB below the limit, independent of load, because the pool is touched up front |
-| Prompt reading | 286 tokens in 33 s (8.6 tokens/s); the same request with its prefix already read and its junction state kept: 4.4 s |
-| Generation | 253–287 ms a token (3.5–4 tokens/s) with one slot |
-| Prefix reuse | As designed: the first request reads the prompt, the second reads it again to the boundary where it keeps the shared state (40 s here), the third resumes from that state (4.4 s) |
+| Prompt | Slots | TTFT cold (s) | TTFT warm (s) | Reused (warm) | TPOT (ms) | E2E cold (s) | Peak cgroup memory |
+|---|---|---|---|---|---|---|---|
+| 286 | 1 | 32.2 | 17.4 | 45% | 215–225 | 45.7 | 935 MiB |
+| 286 | 2 | 52.6 | 5.9 | 90% | 516–584 | 89.4 | 937 MiB |
+| 1,054 | 1 | 240 | 198 | 49% | 612–725 | 279 | 951 MiB |
+| 1,054 | 2 | 295 | 189 | 49% | 786–1,361 | 381 | 790 MiB |
+| 1,054, caching off | 1 | 300 | – | – | 638 | – | 291 MiB |
 
-Against llama.cpp's pod mode on the same model and limit (99 tokens/s reading, 23 ms a token), the engine is about 12 times slower at both today; that is Phase 5's gap. The memory question is answered in the engine's favor with about 90 MiB to spare, with the Python binding and allocator growth as the remaining risks and `memory_utilization` as the knob.
+Engine accounting under the 1 GiB limit: weights 497 MiB, cache pool 314 MiB (1,676 blocks of 192 KiB), step buffers 46 MiB. Peak RSS natively with four concurrent ~2,000-token distinct prompts: 934 MiB. The footprint is bounded by the pool: it reaches the pool's size over a run with prefix caching on (freed blocks stay resident, as with any preallocated pool) and stays small with caching off. About 90 MiB remain below the limit; the Python binding and allocator growth are the risks, `memory_utilization` the knob.
+
+Reuse works as designed: the first request reads the prompt, the second materializes the shared state at the junction (here it reads the prompt again), the third resumes from it (286 tokens: 5.9 s with 90% reused; 1,054 tokens: the second pass still reads most of it). llama.cpp on the same model reuses from the second request; vLLM too.
+
+Speed is Phase 5's gap: on the same model and limit, llama.cpp's pod mode reads 99 tokens/s and generates in 23 ms a token; the scalar engine reads 4 to 9 tokens/s and generates in 215 ms at a 286-token context, rising to 612 ms at 1,054 because every token walks the whole context in the scalar kernels. Another session's containers ran in the same Docker VM during this run, which can only have slowed it further.
 
 ### Reuse, capacity, key/value type, control
 
