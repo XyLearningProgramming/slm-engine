@@ -109,14 +109,14 @@ pub(super) unsafe fn q4_k(row: &[u8], y: &Q8K) -> f32 {
 /// 16-value half is applied to a pair of tokens through the two 128-bit lanes, one `maddubs`
 /// and one `madd` serving both tokens; the lanes and the epilogue are the per-token dot's.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q4_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+pub(super) unsafe fn q4_k_dots(row: &[u8], ys: &[Q8K], packed: &[i8], out: &mut [f32]) {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let tokens = ys.len();
         assert_eq!(out.len(), tokens);
-        // Below the engine's prefill threshold the pair path's per-pair accumulator
-        // round trips cost more than the unpacking they save; the per-token dots win.
-        if tokens < 8 {
+        // Below four tokens the pair path does not pay yet (measured: parity at two and
+        // three, a win from four); the per-token dots serve the smallest steps.
+        if tokens < 4 {
             for (y, o) in ys.iter().zip(out) {
                 *o = q4_k(row, y);
             }
@@ -133,6 +133,7 @@ pub(super) unsafe fn q4_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
         let mut sums_hi = vec![_mm256_setzero_ps(); pairs];
         let mut sumf = vec![0.0f32; pairs * 2];
         let blocks = ys.first().map_or(0, |y| y.d.len());
+        let pair_stride = 2 * blocks * QK_K;
         let mut acc_lo = vec![_mm256_setzero_si256(); pairs];
         let mut acc_hi = vec![_mm256_setzero_si256(); pairs];
         for ib in 0..blocks {
@@ -152,33 +153,24 @@ pub(super) unsafe fn q4_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
                 let q4bits = _mm256_loadu_si256(b[16 + 32 * j..].as_ptr() as *const __m256i);
                 let q4l = _mm256_and_si256(q4bits, m4);
                 let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
-                for p in 0..pairs {
-                    let a = &ys[2 * p];
-                    let b_tok = &ys[2 * p + 1];
-                    for &(q4, scale, base) in &[(q4l, scale_l, 0usize), (q4h, scale_h, 32)] {
-                        let w0 = _mm256_castsi256_si128(q4);
-                        let ya0 = _mm_loadu_si128(
-                            a.qs[ib * QK_K + 64 * j + base..].as_ptr() as *const __m128i
+                for &(q4, scale, base) in &[(q4l, scale_l, 0usize), (q4h, scale_h, 32)] {
+                    // The broadcast weight vector serves every pair of the chunk (four tokens
+                    // at the least), as llama.cpp's tiled kernels apply one tile to many rows.
+                    let w0 = both_halves(_mm256_castsi256_si128(q4));
+                    let w1 = both_halves(_mm256_extracti128_si256(q4, 1));
+                    let g = (ib * QK_K + 64 * j + base) / 16;
+                    for p in 0..pairs {
+                        // The pair's interleaved activations: the chunk's two 16-value halves
+                        // as two contiguous loads, with no lane insert.
+                        let pair0 = _mm256_loadu_si256(
+                            packed[p * pair_stride + g * 32..].as_ptr() as *const __m256i
                         );
-                        let yb0 = _mm_loadu_si128(
-                            b_tok.qs[ib * QK_K + 64 * j + base..].as_ptr() as *const __m128i
-                        );
-                        let p16_0 = _mm256_madd_epi16(
-                            scale,
-                            _mm256_maddubs_epi16(both_halves(w0), pair_of(ya0, yb0)),
-                        );
+                        let p16_0 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w0, pair0));
                         acc_lo[p] = _mm256_add_epi32(acc_lo[p], p16_0);
-                        let w1 = _mm256_extracti128_si256(q4, 1);
-                        let ya1 = _mm_loadu_si128(
-                            a.qs[ib * QK_K + 64 * j + base + 16..].as_ptr() as *const __m128i
+                        let pair1 = _mm256_loadu_si256(
+                            packed[p * pair_stride + g * 32 + 32..].as_ptr() as *const __m256i,
                         );
-                        let yb1 =
-                            _mm_loadu_si128(b_tok.qs[ib * QK_K + 64 * j + base + 16..].as_ptr()
-                                as *const __m128i);
-                        let p16_1 = _mm256_madd_epi16(
-                            scale,
-                            _mm256_maddubs_epi16(both_halves(w1), pair_of(ya1, yb1)),
-                        );
+                        let p16_1 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w1, pair1));
                         acc_hi[p] = _mm256_add_epi32(acc_hi[p], p16_1);
                     }
                 }
@@ -266,14 +258,14 @@ pub(super) unsafe fn q5_k(row: &[u8], y: &Q8K) -> f32 {
 /// 16-value half is applied to a pair of tokens through the two 128-bit lanes, one `maddubs`
 /// and one `madd` serving both tokens; the lanes and the epilogue are the per-token dot's.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q5_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+pub(super) unsafe fn q5_k_dots(row: &[u8], ys: &[Q8K], packed: &[i8], out: &mut [f32]) {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let tokens = ys.len();
         assert_eq!(out.len(), tokens);
-        // Below the engine's prefill threshold the pair path's per-pair accumulator
-        // round trips cost more than the unpacking they save; the per-token dots win.
-        if tokens < 8 {
+        // Below four tokens the pair path does not pay yet (measured: parity at two and
+        // three, a win from four); the per-token dots serve the smallest steps.
+        if tokens < 4 {
             for (y, o) in ys.iter().zip(out) {
                 *o = q5_k(row, y);
             }
@@ -292,6 +284,7 @@ pub(super) unsafe fn q5_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
         let mut sums_hi = vec![_mm256_setzero_ps(); pairs];
         let mut sumf = vec![0.0f32; pairs * 2];
         let blocks = ys.first().map_or(0, |y| y.d.len());
+        let pair_stride = 2 * blocks * QK_K;
         let mut acc_lo = vec![_mm256_setzero_si256(); pairs];
         let mut acc_hi = vec![_mm256_setzero_si256(); pairs];
         for ib in 0..blocks {
@@ -322,33 +315,21 @@ pub(super) unsafe fn q5_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
                         _mm256_andnot_si256(_mm256_cmpeq_epi8(high, zero), _mm256_set1_epi8(16));
                     let q5 = _mm256_add_epi8(nib, sixteen);
                     hmask = _mm256_slli_epi16(hmask, 1);
-                    let w0 = _mm256_castsi256_si128(q5);
-                    let w1 = _mm256_extracti128_si256(q5, 1);
+                    let w0 = both_halves(_mm256_castsi256_si128(q5));
+                    let w1 = both_halves(_mm256_extracti128_si256(q5, 1));
+                    let g = (ib * QK_K + 64 * j + 32 * half) / 16;
                     for p in 0..pairs {
-                        let a = &ys[2 * p];
-                        let b_tok = &ys[2 * p + 1];
-                        let ya0 = _mm_loadu_si128(
-                            a.qs[ib * QK_K + 64 * j + 32 * half..].as_ptr() as *const __m128i
+                        // The pair's interleaved activations: the chunk's two 16-value halves
+                        // as two contiguous loads, with no lane insert.
+                        let pair0 = _mm256_loadu_si256(
+                            packed[p * pair_stride + g * 32..].as_ptr() as *const __m256i
                         );
-                        let yb0 =
-                            _mm_loadu_si128(b_tok.qs[ib * QK_K + 64 * j + 32 * half..].as_ptr()
-                                as *const __m128i);
-                        let p16_0 = _mm256_madd_epi16(
-                            scale,
-                            _mm256_maddubs_epi16(both_halves(w0), pair_of(ya0, yb0)),
-                        );
+                        let p16_0 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w0, pair0));
                         acc_lo[p] = _mm256_add_epi32(acc_lo[p], p16_0);
-                        let ya1 =
-                            _mm_loadu_si128(a.qs[ib * QK_K + 64 * j + 32 * half + 16..].as_ptr()
-                                as *const __m128i);
-                        let yb1 = _mm_loadu_si128(
-                            b_tok.qs[ib * QK_K + 64 * j + 32 * half + 16..].as_ptr()
-                                as *const __m128i,
+                        let pair1 = _mm256_loadu_si256(
+                            packed[p * pair_stride + g * 32 + 32..].as_ptr() as *const __m256i,
                         );
-                        let p16_1 = _mm256_madd_epi16(
-                            scale,
-                            _mm256_maddubs_epi16(both_halves(w1), pair_of(ya1, yb1)),
-                        );
+                        let p16_1 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w1, pair1));
                         acc_hi[p] = _mm256_add_epi32(acc_hi[p], p16_1);
                     }
                 }
@@ -439,14 +420,14 @@ pub(super) unsafe fn q6_k(row: &[u8], y: &Q8K) -> f32 {
 /// `maddubs` and one `madd` serving both tokens; the block-sum correction lands in the same
 /// packed lanes, and the epilogue is the per-token dot's.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q6_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+pub(super) unsafe fn q6_k_dots(row: &[u8], ys: &[Q8K], packed: &[i8], out: &mut [f32]) {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let tokens = ys.len();
         assert_eq!(out.len(), tokens);
-        // Below the engine's prefill threshold the pair path's per-pair accumulator
-        // round trips cost more than the unpacking they save; the per-token dots win.
-        if tokens < 8 {
+        // Below four tokens the pair path does not pay yet (measured: parity at two and
+        // three, a win from four); the per-token dots serve the smallest steps.
+        if tokens < 4 {
             for (y, o) in ys.iter().zip(out) {
                 *o = q6_k(row, y);
             }
@@ -463,6 +444,7 @@ pub(super) unsafe fn q6_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
         let mut sums_lo = vec![_mm256_setzero_ps(); pairs];
         let mut sums_hi = vec![_mm256_setzero_ps(); pairs];
         let blocks = ys.first().map_or(0, |y| y.d.len());
+        let pair_stride = 2 * blocks * QK_K;
         let mut acc_lo = vec![_mm256_setzero_si256(); pairs];
         let mut acc_hi = vec![_mm256_setzero_si256(); pairs];
         for ib in 0..blocks {
@@ -498,55 +480,42 @@ pub(super) unsafe fn q6_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
                 for g in 0..4 {
                     let scale_lo = _mm256_set1_epi16(b[192 + 8 * h + 2 * g] as i8 as i16);
                     let scale_hi = _mm256_set1_epi16(b[193 + 8 * h + 2 * g] as i8 as i16);
-                    let w0 = _mm256_castsi256_si128(q4[g]);
-                    let w1 = _mm256_extracti128_si256(q4[g], 1);
+                    let w0 = both_halves(_mm256_castsi256_si128(q4[g]));
+                    let w1 = both_halves(_mm256_extracti128_si256(q4[g], 1));
+                    let grp = (ib * QK_K + 128 * h + 32 * g) / 16;
                     for p in 0..pairs {
-                        let a = &ys[2 * p];
-                        let b_tok = &ys[2 * p + 1];
-                        let ya0 = _mm_loadu_si128(
-                            a.qs[ib * QK_K + 128 * h + 32 * g..].as_ptr() as *const __m128i
+                        // The pair's interleaved activations: the chunk's two 16-value halves
+                        // as two contiguous loads, with no lane insert.
+                        let pair0 = _mm256_loadu_si256(
+                            packed[p * pair_stride + grp * 32..].as_ptr() as *const __m256i,
                         );
-                        let yb0 = _mm_loadu_si128(
-                            b_tok.qs[ib * QK_K + 128 * h + 32 * g..].as_ptr() as *const __m128i,
-                        );
-                        let p16_0 = _mm256_madd_epi16(
-                            scale_lo,
-                            _mm256_maddubs_epi16(both_halves(w0), pair_of(ya0, yb0)),
-                        );
+                        let p16_0 = _mm256_madd_epi16(scale_lo, _mm256_maddubs_epi16(w0, pair0));
                         acc_lo[p] = _mm256_add_epi32(acc_lo[p], p16_0);
-                        let ya1 =
-                            _mm_loadu_si128(a.qs[ib * QK_K + 128 * h + 32 * g + 16..].as_ptr()
-                                as *const __m128i);
-                        let yb1 =
-                            _mm_loadu_si128(b_tok.qs[ib * QK_K + 128 * h + 32 * g + 16..].as_ptr()
-                                as *const __m128i);
-                        let p16_1 = _mm256_madd_epi16(
-                            scale_hi,
-                            _mm256_maddubs_epi16(both_halves(w1), pair_of(ya1, yb1)),
-                        );
+                        let pair1 =
+                            _mm256_loadu_si256(packed[p * pair_stride + grp * 32 + 32..].as_ptr()
+                                as *const __m256i);
+                        let p16_1 = _mm256_madd_epi16(scale_hi, _mm256_maddubs_epi16(w1, pair1));
                         acc_hi[p] = _mm256_add_epi32(acc_hi[p], p16_1);
                     }
                 }
             }
+            let sc_lo_b = both_halves(sc_lo);
+            let sc_hi_b = both_halves(sc_hi);
             for p in 0..pairs {
                 let a = &ys[2 * p];
                 let b_tok = &ys[2 * p + 1];
                 let bs_a_lo = _mm_loadu_si128(a.bsums[ib * QK_K / 16..].as_ptr() as *const __m128i);
                 let bs_b_lo =
                     _mm_loadu_si128(b_tok.bsums[ib * QK_K / 16..].as_ptr() as *const __m128i);
-                let corr_lo = _mm256_slli_epi32(
-                    _mm256_madd_epi16(pair_of(bs_a_lo, bs_b_lo), both_halves(sc_lo)),
-                    5,
-                );
+                let corr_lo =
+                    _mm256_slli_epi32(_mm256_madd_epi16(pair_of(bs_a_lo, bs_b_lo), sc_lo_b), 5);
                 acc_lo[p] = _mm256_sub_epi32(acc_lo[p], corr_lo);
                 let bs_a_hi =
                     _mm_loadu_si128(a.bsums[ib * QK_K / 16 + 8..].as_ptr() as *const __m128i);
                 let bs_b_hi =
                     _mm_loadu_si128(b_tok.bsums[ib * QK_K / 16 + 8..].as_ptr() as *const __m128i);
-                let corr_hi = _mm256_slli_epi32(
-                    _mm256_madd_epi16(pair_of(bs_a_hi, bs_b_hi), both_halves(sc_hi)),
-                    5,
-                );
+                let corr_hi =
+                    _mm256_slli_epi32(_mm256_madd_epi16(pair_of(bs_a_hi, bs_b_hi), sc_hi_b), 5);
                 acc_hi[p] = _mm256_sub_epi32(acc_hi[p], corr_hi);
                 let d_ab = pair_of_ps(
                     _mm_set1_ps(d_row * a.d[ib]),
@@ -594,14 +563,14 @@ pub(super) unsafe fn q8_0(row: &[u8], y: &Q8_0Activations) -> f32 {
 /// 16-value half is applied to a pair of tokens through the two 128-bit lanes, one `maddubs`
 /// and one `madd` serving both tokens; the lanes and the epilogue are the per-token dot's.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q8_0_dots(row: &[u8], ys: &[Q8_0Activations], out: &mut [f32]) {
+pub(super) unsafe fn q8_0_dots(row: &[u8], ys: &[Q8_0Activations], packed: &[i8], out: &mut [f32]) {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let tokens = ys.len();
         assert_eq!(out.len(), tokens);
-        // Below the engine's prefill threshold the pair path's per-pair accumulator
-        // round trips cost more than the unpacking they save; the per-token dots win.
-        if tokens < 8 {
+        // Below four tokens the pair path does not pay yet (measured: parity at two and
+        // three, a win from four); the per-token dots serve the smallest steps.
+        if tokens < 4 {
             for (y, o) in ys.iter().zip(out) {
                 *o = q8_0(row, y);
             }
@@ -617,6 +586,7 @@ pub(super) unsafe fn q8_0_dots(row: &[u8], ys: &[Q8_0Activations], out: &mut [f3
         let mut sums_lo = vec![_mm256_setzero_ps(); pairs];
         let mut sums_hi = vec![_mm256_setzero_ps(); pairs];
         let blocks = ys.first().map_or(0, |y| y.d.len());
+        let pair_stride = 2 * blocks * QK8_0;
         let mut acc_lo = vec![_mm256_setzero_si256(); pairs];
         let mut acc_hi = vec![_mm256_setzero_si256(); pairs];
         for ib in 0..blocks {
@@ -632,15 +602,15 @@ pub(super) unsafe fn q8_0_dots(row: &[u8], ys: &[Q8_0Activations], out: &mut [f3
                 let qx = _mm_loadu_si128(b[2 + 16 * half..].as_ptr() as *const __m128i);
                 let aq = _mm_sign_epi8(qx, qx);
                 let w2 = both_halves(aq);
+                let s2 = both_halves(qx);
+                let grp = ib * 2 + half;
                 for p in 0..pairs {
-                    let a = &ys[2 * p];
-                    let b_tok = &ys[2 * p + 1];
-                    let ya =
-                        _mm_loadu_si128(a.qs[ib * QK8_0 + 16 * half..].as_ptr() as *const __m128i);
-                    let yb = _mm_loadu_si128(
-                        b_tok.qs[ib * QK8_0 + 16 * half..].as_ptr() as *const __m128i
+                    // The pair's interleaved activations: the block's two 16-value halves as
+                    // two contiguous loads, with no lane insert.
+                    let pair0 = _mm256_loadu_si256(
+                        packed[p * pair_stride + grp * 32..].as_ptr() as *const __m256i
                     );
-                    let y2 = pair_of(_mm_sign_epi8(ya, qx), _mm_sign_epi8(yb, qx));
+                    let y2 = _mm256_sign_epi8(pair0, s2);
                     let p16 = _mm256_madd_epi16(ones, _mm256_maddubs_epi16(w2, y2));
                     if half == 0 {
                         acc_lo[p] = _mm256_add_epi32(acc_lo[p], p16);
@@ -943,7 +913,7 @@ mod tests {
         }
     }
 
-    const TOKEN_COUNTS: [usize; 7] = [2, 3, 7, 8, 9, 33, 425];
+    const TOKEN_COUNTS: [usize; 14] = [2, 3, 4, 5, 7, 8, 9, 12, 13, 16, 31, 32, 33, 425];
     const BLOCK_COUNTS: [usize; 3] = [4, 6, 12];
 
     #[test]
@@ -960,7 +930,8 @@ mod tests {
             for tokens in TOKEN_COUNTS {
                 let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
                 let mut avx = vec![0.0f32; tokens];
-                unsafe { q4_k_dots(&row, &ys, &mut avx) };
+                let packed = crate::kernels::matmul::rows::pack_pairs(&ys);
+                unsafe { q4_k_dots(&row, &ys, &packed, &mut avx) };
                 let mut sca = vec![0.0f32; tokens];
                 scalar::q4_k_dots(&row, &ys, &mut sca);
                 for t in 0..tokens {
@@ -989,7 +960,8 @@ mod tests {
             for tokens in TOKEN_COUNTS {
                 let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
                 let mut avx = vec![0.0f32; tokens];
-                unsafe { q5_k_dots(&row, &ys, &mut avx) };
+                let packed = crate::kernels::matmul::rows::pack_pairs(&ys);
+                unsafe { q5_k_dots(&row, &ys, &packed, &mut avx) };
                 let mut sca = vec![0.0f32; tokens];
                 scalar::q5_k_dots(&row, &ys, &mut sca);
                 for t in 0..tokens {
@@ -1016,7 +988,8 @@ mod tests {
             for tokens in TOKEN_COUNTS {
                 let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
                 let mut avx = vec![0.0f32; tokens];
-                unsafe { q6_k_dots(&row, &ys, &mut avx) };
+                let packed = crate::kernels::matmul::rows::pack_pairs(&ys);
+                unsafe { q6_k_dots(&row, &ys, &packed, &mut avx) };
                 let mut sca = vec![0.0f32; tokens];
                 scalar::q6_k_dots(&row, &ys, &mut sca);
                 for t in 0..tokens {
@@ -1048,7 +1021,8 @@ mod tests {
                     })
                     .collect();
                 let mut avx = vec![0.0f32; tokens];
-                unsafe { q8_0_dots(&row, &ys, &mut avx) };
+                let packed = crate::kernels::matmul::rows::pack_pairs(&ys);
+                unsafe { q8_0_dots(&row, &ys, &packed, &mut avx) };
                 let mut sca = vec![0.0f32; tokens];
                 scalar::q8_0_dots(&row, &ys, &mut sca);
                 for t in 0..tokens {

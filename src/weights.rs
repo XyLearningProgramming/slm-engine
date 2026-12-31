@@ -127,11 +127,26 @@ pub struct Weights {
     tensors: HashMap<String, Entry>,
 }
 
+/// Keeps the weights in memory: every token reads the whole file, so a page evicted under a memory
+/// limit is read from disk again on the next token. Locking is a request the system may refuse (a
+/// limit on locked memory); a refusal leaves the mapping as it is and is said once, here.
+#[cfg(unix)]
+fn pin(map: &Mmap) {
+    match map.lock() {
+        Ok(()) => log::info!("weights locked in memory"),
+        Err(error) => log::info!("weights stay mapped and may be evicted: {error}"),
+    }
+}
+
+#[cfg(not(unix))]
+fn pin(_: &Mmap) {}
+
 impl Weights {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let path = gguf.path();
         // The file is never modified while it is mapped.
         let map = unsafe { Mmap::map(&gguf.file) }.map_err(|error| file_error(path, error))?;
+        pin(&map);
         let data = Bytes(std::sync::Arc::new(map));
         let data_start = usize::try_from(gguf.data_offset())
             .map_err(|_| Error::Gguf("the data offset overflows usize".into()))?;
