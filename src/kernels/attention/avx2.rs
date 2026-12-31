@@ -235,7 +235,7 @@ pub(super) unsafe fn attend_f16(
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dequant_block(bytes: &[u8]) -> (__m256, __m256) {
     unsafe {
-        let d = _mm256_set1_ps(f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32());
+        let d = _mm256_cvtph_ps(_mm_set1_epi16(i16::from_le_bytes([bytes[0], bytes[1]])));
         let nibbles = _mm256_cvtepu8_epi32(_mm_loadl_epi64(bytes[2..].as_ptr().cast()));
         let low = _mm256_cvtepi32_ps(_mm256_and_si256(nibbles, _mm256_set1_epi32(0x0F)));
         let high = _mm256_cvtepi32_ps(_mm256_srli_epi32(nibbles, 4));
@@ -247,59 +247,66 @@ unsafe fn dequant_block(bytes: &[u8]) -> (__m256, __m256) {
     }
 }
 
-/// The score dot product over the 4-bit keys: each block's two chunks of dequantized values are
-/// multiplied by the rounded query in `f32`, widened to `f64` and accumulated as `dot`
-/// accumulates its chunks.
+/// Each KV block serves all N queries before advancing. The reduction within a head
+/// stays in the same lane and token order as the single-head kernel.
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q4(keys: &[u8], rounded: &[f32]) -> f64 {
-    let mut low = _mm256_setzero_pd();
-    let mut high = _mm256_setzero_pd();
-    for b in 0..rounded.len() / 16 {
-        let (first, second) = unsafe { dequant_block(&keys[b * 10..][..10]) };
-        let products = unsafe {
-            [
-                _mm256_mul_ps(first, _mm256_loadu_ps(rounded[b * 16..].as_ptr())),
-                _mm256_mul_ps(second, _mm256_loadu_ps(rounded[b * 16 + 8..].as_ptr())),
-            ]
-        };
-        for products in products {
-            low = _mm256_add_pd(low, _mm256_cvtps_pd(_mm256_castps256_ps128(products)));
-            high = _mm256_add_pd(high, _mm256_cvtps_pd(_mm256_extractf128_ps(products, 1)));
-        }
-    }
-    let mut lanes = [0.0f64; 8];
-    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), low) };
-    unsafe { _mm256_storeu_pd(lanes[4..].as_mut_ptr(), high) };
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
-        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
-}
-
-/// Adds `weight` times the 4-bit values of one position to the accumulator, block by block,
-/// with the scalar variant's two operations per value.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn accumulate_q4(acc: &mut [f32], values: &[u8], weight: f32) {
-    let by = _mm256_set1_ps(weight);
-    for b in 0..acc.len() / 16 {
-        let (first, second) = unsafe { dequant_block(&values[b * 10..][..10]) };
-        for (packed, at) in [
-            (first, acc[b * 16..].as_mut_ptr()),
-            (second, acc[b * 16 + 8..].as_mut_ptr()),
-        ] {
-            unsafe {
-                _mm256_storeu_ps(
-                    at,
-                    _mm256_add_ps(_mm256_loadu_ps(at), _mm256_mul_ps(packed, by)),
-                )
+unsafe fn dot_q4<const N: usize>(keys: &[u8], rounded: &[f32], hd: usize) -> [f32; N] {
+    let mut low = [_mm256_setzero_pd(); N];
+    let mut high = [_mm256_setzero_pd(); N];
+    for (b, bytes) in keys.as_chunks::<10>().0.iter().enumerate() {
+        let (first, second) = unsafe { dequant_block(bytes) };
+        for h in 0..N {
+            let q = &rounded[h * hd + b * 16..][..16];
+            let products = unsafe {
+                [
+                    _mm256_mul_ps(first, _mm256_loadu_ps(q.as_ptr())),
+                    _mm256_mul_ps(second, _mm256_loadu_ps(q[8..].as_ptr())),
+                ]
             };
+            for v in products {
+                low[h] = _mm256_add_pd(low[h], _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+                high[h] = _mm256_add_pd(high[h], _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+            }
+        }
+    }
+    let mut scores = [0.0; N];
+    for h in 0..N {
+        let mut lanes = [0.0f64; 8];
+        unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), low[h]) };
+        unsafe { _mm256_storeu_pd(lanes[4..].as_mut_ptr(), high[h]) };
+        scores[h] = (((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))) as f32;
+    }
+    scores
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn accumulate_q4<const N: usize>(
+    acc: &mut [f32],
+    values: &[u8],
+    weights: [f32; N],
+    hd: usize,
+) {
+    for (b, bytes) in values.as_chunks::<10>().0.iter().enumerate() {
+        let (first, second) = unsafe { dequant_block(bytes) };
+        for (h, &weight) in weights.iter().enumerate() {
+            let by = _mm256_set1_ps(weight);
+            let dst = &mut acc[h * hd + b * 16..][..16];
+            for (packed, at) in [(first, dst.as_mut_ptr()), (second, dst[8..].as_mut_ptr())] {
+                unsafe {
+                    _mm256_storeu_ps(
+                        at,
+                        _mm256_add_ps(_mm256_loadu_ps(at), _mm256_mul_ps(packed, by)),
+                    )
+                };
+            }
         }
     }
 }
 
-/// Attention of one query token and head over the 4-bit cache: the scalar variant's arithmetic
-/// in the scalar variant's order, except the score dot product's `f64` partial sums.
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn attend_q4(
+pub(super) unsafe fn attend_q4<const N: usize>(
     out: &mut [f32],
     q: &[f32],
     cache: &KvView,
@@ -310,35 +317,41 @@ pub(super) unsafe fn attend_q4(
     work: &mut [f32],
 ) {
     let hd = cache.layout.head_dim;
-    let (query, gate) = q.split_at(hd);
-    let (vkq, rounded) = work.split_at_mut(hd);
-    unsafe { round_query(rounded, query) };
+    let (vkq, rounded) = work.split_at_mut(N * hd);
+    for h in 0..N {
+        unsafe { round_query(&mut rounded[h * hd..][..hd], &q[h * 2 * hd..][..hd]) };
+    }
     vkq.fill(0.0);
     let head_bytes = cache.layout.format.head_bytes(hd);
-    let mut m = f32::NEG_INFINITY;
-    let mut sum = 0.0f32;
+    let mut maxima = [f32::NEG_INFINITY; N];
+    let mut sums = [0.0f32; N];
     for t in 0..=end {
         let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
         let keys = &cache.k[offset..][..head_bytes];
-        let score = unsafe { dot_q4(keys, rounded) } as f32 * scale;
-        let (ms, vs);
-        if score > m {
-            let old = m;
-            m = score;
-            ms = (old - m).exp();
-            vs = 1.0;
-            unsafe { rescale(vkq, ms) };
-        } else {
-            ms = 1.0;
-            vs = (score - m).exp();
+        let scores = unsafe { dot_q4::<N>(keys, rounded, hd) };
+        let mut weights = [0.0; N];
+        for h in 0..N {
+            let score = scores[h] * scale;
+            if score > maxima[h] {
+                let factor = (maxima[h] - score).exp();
+                maxima[h] = score;
+                unsafe { rescale(&mut vkq[h * hd..][..hd], factor) };
+                sums[h] *= factor;
+                weights[h] = 1.0;
+            } else {
+                weights[h] = (score - maxima[h]).exp();
+            }
+            sums[h] += weights[h];
         }
         let values = &cache.v[offset..][..head_bytes];
-        unsafe { accumulate_q4(vkq, values, vs) };
-        sum = sum * ms + vs;
+        unsafe { accumulate_q4(vkq, values, weights, hd) };
     }
-    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-    for i in 0..hd {
-        out[i] = vkq[i] * inv * sigmoid(gate[i]);
+    for (h, sum) in sums.into_iter().enumerate() {
+        let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+        let gate = &q[(2 * h + 1) * hd..][..hd];
+        for i in 0..hd {
+            out[h * hd + i] = vkq[h * hd + i] * inv * sigmoid(gate[i]);
+        }
     }
 }
 
@@ -424,7 +437,7 @@ mod tests {
                         &mut work,
                     ),
                     (Variant::Avx2, CacheFormat::Q4) => unsafe {
-                        attend_q4(
+                        attend_q4::<1>(
                             output,
                             query,
                             &cache,
@@ -662,6 +675,22 @@ mod tests {
                 let expected =
                     attend_as(Variant::Scalar, layout, heads, &q, &k, &v, &table, tokens);
                 assert_same_bits(&got, &expected);
+                let mut dispatched = vec![0.0; got.len()];
+                let cache = KvView {
+                    layout,
+                    k: &k,
+                    v: &v,
+                };
+                scalar::attention(
+                    &mut dispatched,
+                    &q,
+                    &cache,
+                    heads,
+                    &[0, rows as u32],
+                    &[tokens as u32],
+                    &table,
+                );
+                assert_same_bits(&dispatched, &expected);
             }
         }
     }

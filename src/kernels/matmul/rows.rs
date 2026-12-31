@@ -93,9 +93,10 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     // Tile wide projections so batched vocabulary logits never require a second full buffer.
     // A tiled row costs `tokens` dots, so the minimum of rows shrinks by that factor: the
     // piece keeps the same work, not the same row count.
-    let tile = (65536 / tokens).clamp(1, out_dim);
+    let width = if blocked { tokens.min(BLOCK) } else { tokens };
+    let tile = (65536 / width).clamp(1, out_dim);
     let minimum = MINIMUM_ROWS.div_ceil(tokens);
-    let mut rows = vec![0.0f32; tile * tokens];
+    let mut rows = vec![0.0f32; tile * width];
     let mut b = 0;
     while b < tokens {
         let block = if blocked {
@@ -111,23 +112,23 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
             for_pieces(
                 pieces(n, minimum),
                 n,
-                tokens,
+                block,
                 &mut rows,
                 |_, start, _, span| {
-                    for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
+                    for (i, outputs) in span.chunks_exact_mut(block).enumerate() {
                         Q::dots(
                             weight.row(base + start + i),
                             &activations[b..b + block],
                             &packed,
-                            &mut outputs[b..b + block],
+                            outputs,
                         );
                     }
                 },
             );
-            for t in b..b + block {
-                let output = &mut out[t * out_dim..][..out_dim];
+            for t in 0..block {
+                let output = &mut out[(b + t) * out_dim..][..out_dim];
                 for (i, value) in output[base..][..n].iter_mut().enumerate() {
-                    *value = rows[i * tokens + t];
+                    *value = rows[i * block + t];
                 }
             }
         }
@@ -156,7 +157,7 @@ pub(super) const MIN_PAIR_TOKENS: usize = 4;
 /// each matmul. Measured on the 416-token prompt step in the x86_64 container at 2 CPUs,
 /// against 32, 128 and 256: 64 gave the least matmul and delta_net time (32 within two per
 /// cent, 256 the most, and the delta net's slowdown returns as the buffer grows).
-const BLOCK: usize = 64;
+pub(super) const BLOCK: usize = 64;
 
 /// The quantized values of a token's activations, the only part the pair kernels read through
 /// the interleaved layout.
@@ -176,10 +177,8 @@ impl Q8Values for Q8_0Activations {
     }
 }
 
-/// Interleaves the quantized activations of each token pair into `packed`: for pair
-/// `(t, t + 1)` and every 16-value group, token `t`'s 16 values then token `t + 1`'s, so a
-/// weight chunk's two halves for the pair are two contiguous vector loads. The buffer must
-/// hold two values' bytes per pair.
+/// Group-major order gives each broadcast weight two sequential streams of token pairs.
+/// Each vector holds 16 bytes from one token followed by 16 from the next.
 pub(super) fn interleave_into<A: Q8Values>(packed: &mut [i8], ys: &[A]) {
     let values = ys.first().map_or(0, |y| y.qs().len());
     let pairs = ys.len() / 2;
@@ -187,16 +186,13 @@ pub(super) fn interleave_into<A: Q8Values>(packed: &mut [i8], ys: &[A]) {
     for p in 0..pairs {
         let (a, b) = (ys[2 * p].qs(), ys[2 * p + 1].qs());
         for g in 0..values / 16 {
-            let dst = p * 2 * values + g * 32;
+            let dst = (g * pairs + p) * 32;
             packed[dst..dst + 16].copy_from_slice(&a[g * 16..g * 16 + 16]);
             packed[dst + 16..dst + 32].copy_from_slice(&b[g * 16..g * 16 + 16]);
         }
     }
 }
 
-/// The interleaved pairs for the AVX2 multi-token path, empty everywhere else: the scalar
-/// variant and the single-token dots read the per-token layout, and `isa()` reports `Avx2`
-/// only where the pair kernels run.
 /// The interleaved pairs as one owned buffer, for the AVX2 tests.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(super) fn pack_pairs<A: Q8Values>(ys: &[A]) -> Vec<i8> {
@@ -420,7 +416,7 @@ mod tests {
         interleave_into(&mut packed, &ys);
         for p in 0..2 {
             for g in 0..4 * QK_K / 16 {
-                let dst = p * 2 * 4 * QK_K + g * 32;
+                let dst = (g * 2 + p) * 32;
                 for v in 0..16 {
                     let expected = ys[2 * p].qs[g * 16 + v];
                     assert_eq!(packed[dst + v], expected, "pair {p} group {g} value {v}");
