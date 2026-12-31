@@ -1,0 +1,188 @@
+warn: LLAMA_ARG_HOST environment variable is set, but will be overwritten by command line argument --host
+warn: LLAMA_ARG_PORT environment variable is set, but will be overwritten by command line argument --port
+0.00.001.202 I srv  llama_server: initializing ...
+0.00.005.444 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.030.685 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.034.146 I srv    load_model: loading model '/models/Qwen3.5-0.8B-Q4_K_M.gguf'
+0.00.427.694 I cmn          init: llama threadpool init, n_threads = 2
+0.00.469.459 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 2560, kv_unified = 'true'
+0.00.469.508 I srv    load_model: prompt sharing between slots is enabled (copy at the end of the shared tokens only)
+0.00.472.149 I srv  server_run_i: model loaded
+0.00.472.308 I srv  server_on_li: listening on http://0.0.0.0:8081
+0.01.934.856 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.934.945 I slot launch_slot_: id  0 | task 4 | processing task, is_child = 0
+0.01.934.973 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.934.996 I slot launch_slot_: id  1 | task 3 | processing task, is_child = 0
+0.01.935.004 I slot process_sing: id  1 | task 3 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.01.935.007 I slot       select: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.935.035 I slot launch_slot_: id  2 | task 1 | processing task, is_child = 0
+0.01.935.036 I slot process_sing: id  2 | task 1 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.01.935.043 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.935.082 I slot launch_slot_: id  3 | task 2 | processing task, is_child = 0
+0.01.935.089 I slot process_sing: id  3 | task 2 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.07.543.619 I slot print_timing: id  0 | task 4 | prompt processing, n_tokens =   1024, progress = 0.49, t =   5.61 s / 182.58 tokens per second
+0.10.632.253 I slot print_timing: id  0 | task 4 | prompt processing, n_tokens =   1536, progress = 0.74, t =   8.70 s / 176.61 tokens per second
+0.10.884.555 I slot print_timing: id  0 | task 4 | prompt processing, n_tokens =   1568, progress = 0.75, t =   8.95 s / 175.21 tokens per second
+0.13.918.097 I slot start_waitin: id  1 | task 3 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.13.918.183 I slot start_waitin: id  2 | task 1 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.13.918.265 I slot start_waitin: id  3 | task 2 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.13.918.346 I slot print_timing: id  0 | task 4 | prompt processing, n_tokens =   2057, progress = 0.99, t =  11.98 s / 171.66 tokens per second
+0.14.591.402 I slot print_timing: id  0 | task 4 | prompt processing, n_tokens =   2076, progress = 1.00, t =  12.66 s / 164.03 tokens per second
+0.17.964.137 I slot print_timing: id  0 | task 4 | prompt eval time =   12814.08 ms /  2080 tokens (    6.16 ms per token,   162.32 tokens per second)
+0.17.964.143 I slot print_timing: id  0 | task 4 |        eval time =    3214.88 ms /    64 tokens (   51.03 ms per token,    19.60 tokens per second)
+0.17.964.144 I slot print_timing: id  0 | task 4 |       total time =   16028.96 ms /  2144 tokens
+0.17.964.150 I slot print_timing: id  0 | task 4 |    graphs reused =         62
+0.17.964.150 I slot print_timing: id  0 | task 4 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.17.964.265 I slot      release: id  0 | task 4 | stop processing: n_tokens = 2143, truncated = 0
+0.17.964.590 I slot print_timing: id  1 | task 3 | prompt eval time =     830.19 ms /    23 tokens (   36.10 ms per token,    27.70 tokens per second)
+0.17.964.596 I slot print_timing: id  1 | task 3 |        eval time =    3214.92 ms /    64 tokens (   51.03 ms per token,    19.60 tokens per second)
+0.17.964.596 I slot print_timing: id  1 | task 3 |       total time =    4045.11 ms /    87 tokens
+0.17.964.596 I slot print_timing: id  1 | task 3 |    graphs reused =         62
+0.17.964.597 I slot print_timing: id  1 | task 3 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.17.964.707 I slot      release: id  1 | task 3 | stop processing: n_tokens = 2143, truncated = 0
+0.17.965.022 I slot print_timing: id  2 | task 1 | prompt eval time =     829.48 ms /    23 tokens (   36.06 ms per token,    27.73 tokens per second)
+0.17.965.027 I slot print_timing: id  2 | task 1 |        eval time =    3214.92 ms /    64 tokens (   51.03 ms per token,    19.60 tokens per second)
+0.17.965.027 I slot print_timing: id  2 | task 1 |       total time =    4044.40 ms /    87 tokens
+0.17.965.028 I slot print_timing: id  2 | task 1 |    graphs reused =         62
+0.17.965.028 I slot print_timing: id  2 | task 1 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.17.965.102 I slot      release: id  2 | task 1 | stop processing: n_tokens = 2143, truncated = 0
+0.17.965.407 I slot print_timing: id  3 | task 2 | prompt eval time =     828.78 ms /    23 tokens (   36.03 ms per token,    27.75 tokens per second)
+0.17.965.411 I slot print_timing: id  3 | task 2 |        eval time =    3214.90 ms /    64 tokens (   51.03 ms per token,    19.60 tokens per second)
+0.17.965.411 I slot print_timing: id  3 | task 2 |       total time =    4043.68 ms /    87 tokens
+0.17.965.412 I slot print_timing: id  3 | task 2 |    graphs reused =         62
+0.17.965.412 I slot print_timing: id  3 | task 2 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.17.965.465 I slot      release: id  3 | task 2 | stop processing: n_tokens = 2143, truncated = 0
+0.17.987.217 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.988 (> 0.100 thold), f_keep = 0.959
+0.17.987.251 I slot launch_slot_: id  0 | task 76 | processing task, is_child = 0
+0.17.993.167 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4047299661
+0.17.993.305 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.993.599 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.993.685 E srv          load: failed to restore state with size 34243036
+0.17.993.690 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.17.993.691 I slot update_promp: id  1 | task -1 | retrying prompt restore after clearing idle slots
+0.17.993.771 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.993.787 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.993.787 E srv          load: failed to restore state with size 34243036
+0.17.993.787 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.17.993.821 I slot launch_slot_: id  1 | task 77 | processing task, is_child = 0
+0.17.993.825 I slot process_sing: id  1 | task 77 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.17.993.827 I slot       select: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4047300055
+0.17.993.902 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.993.915 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.993.916 E srv          load: failed to restore state with size 34243036
+0.17.993.916 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.17.993.916 I slot update_promp: id  2 | task -1 | retrying prompt restore after clearing idle slots
+0.17.993.991 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.994.002 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.994.003 E srv          load: failed to restore state with size 34243036
+0.17.994.003 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.17.994.016 I slot launch_slot_: id  2 | task 78 | processing task, is_child = 0
+0.17.994.020 I slot process_sing: id  2 | task 78 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.17.994.022 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4047300417
+0.17.994.103 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.994.116 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.994.116 E srv          load: failed to restore state with size 34243036
+0.17.994.116 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.17.994.116 I slot update_promp: id  3 | task -1 | retrying prompt restore after clearing idle slots
+0.17.994.190 E state_read_meta: failed to find 2143 available cells in kv cache
+0.17.994.203 E state_seq_set_data: error loading state: failed to restore kv cache
+0.17.994.203 E srv          load: failed to restore state with size 34243036
+0.17.994.204 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.17.994.215 I slot launch_slot_: id  3 | task 79 | processing task, is_child = 0
+0.17.994.216 I slot process_sing: id  3 | task 79 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.21.104.665 I slot start_waitin: id  1 | task 77 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.21.104.741 I slot start_waitin: id  2 | task 78 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.21.104.812 I slot start_waitin: id  3 | task 79 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.21.104.885 I slot print_timing: id  0 | task 76 | prompt processing, n_tokens =    489, progress = 0.99, t =   3.11 s / 157.21 tokens per second
+0.21.795.421 I slot print_timing: id  0 | task 76 | prompt processing, n_tokens =    508, progress = 1.00, t =   3.80 s / 133.66 tokens per second
+0.25.164.332 I slot print_timing: id  0 | task 76 | prompt eval time =    3957.89 ms /   512 tokens (    7.73 ms per token,   129.36 tokens per second)
+0.25.164.342 I slot print_timing: id  0 | task 76 |        eval time =    3211.74 ms /    64 tokens (   50.98 ms per token,    19.62 tokens per second)
+0.25.164.342 I slot print_timing: id  0 | task 76 |       total time =    7169.64 ms /   576 tokens
+0.25.164.343 I slot print_timing: id  0 | task 76 |    graphs reused =        123
+0.25.164.343 I slot print_timing: id  0 | task 76 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.25.164.444 I slot      release: id  0 | task 76 | stop processing: n_tokens = 2143, truncated = 0
+0.25.164.755 I slot print_timing: id  1 | task 77 | prompt eval time =     846.66 ms /    23 tokens (   36.81 ms per token,    27.17 tokens per second)
+0.25.164.760 I slot print_timing: id  1 | task 77 |        eval time =    3211.76 ms /    64 tokens (   50.98 ms per token,    19.62 tokens per second)
+0.25.164.761 I slot print_timing: id  1 | task 77 |       total time =    4058.42 ms /    87 tokens
+0.25.164.761 I slot print_timing: id  1 | task 77 |    graphs reused =        123
+0.25.164.761 I slot print_timing: id  1 | task 77 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.25.164.849 I slot      release: id  1 | task 77 | stop processing: n_tokens = 2143, truncated = 0
+0.25.165.141 I slot print_timing: id  2 | task 78 | prompt eval time =     846.09 ms /    23 tokens (   36.79 ms per token,    27.18 tokens per second)
+0.25.165.145 I slot print_timing: id  2 | task 78 |        eval time =    3211.75 ms /    64 tokens (   50.98 ms per token,    19.62 tokens per second)
+0.25.165.146 I slot print_timing: id  2 | task 78 |       total time =    4057.84 ms /    87 tokens
+0.25.165.146 I slot print_timing: id  2 | task 78 |    graphs reused =        123
+0.25.165.146 I slot print_timing: id  2 | task 78 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.25.165.204 I slot      release: id  2 | task 78 | stop processing: n_tokens = 2143, truncated = 0
+0.25.165.493 I slot print_timing: id  3 | task 79 | prompt eval time =     845.56 ms /    23 tokens (   36.76 ms per token,    27.20 tokens per second)
+0.25.165.497 I slot print_timing: id  3 | task 79 |        eval time =    3211.67 ms /    64 tokens (   50.98 ms per token,    19.62 tokens per second)
+0.25.165.498 I slot print_timing: id  3 | task 79 |       total time =    4057.23 ms /    87 tokens
+0.25.165.498 I slot print_timing: id  3 | task 79 |    graphs reused =        123
+0.25.165.498 I slot print_timing: id  3 | task 79 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.25.165.559 I slot      release: id  3 | task 79 | stop processing: n_tokens = 2143, truncated = 0
+0.25.194.274 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.988 (> 0.100 thold), f_keep = 0.959
+0.25.194.306 I slot launch_slot_: id  0 | task 148 | processing task, is_child = 0
+0.25.200.307 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4054499360
+0.25.200.392 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.421 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.427 E srv          load: failed to restore state with size 34243036
+0.25.200.428 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.25.200.428 I slot update_promp: id  1 | task -1 | retrying prompt restore after clearing idle slots
+0.25.200.490 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.509 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.510 E srv          load: failed to restore state with size 34243036
+0.25.200.510 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.25.200.537 I slot launch_slot_: id  1 | task 149 | processing task, is_child = 0
+0.25.200.542 I slot process_sing: id  1 | task 149 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.25.200.544 I slot       select: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4054499717
+0.25.200.620 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.633 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.633 E srv          load: failed to restore state with size 34243036
+0.25.200.634 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.25.200.634 I slot update_promp: id  2 | task -1 | retrying prompt restore after clearing idle slots
+0.25.200.709 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.721 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.721 E srv          load: failed to restore state with size 34243036
+0.25.200.721 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.25.200.734 I slot launch_slot_: id  2 | task 147 | processing task, is_child = 0
+0.25.200.738 I slot process_sing: id  2 | task 147 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.25.200.739 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4054500066
+0.25.200.815 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.827 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.827 E srv          load: failed to restore state with size 34243036
+0.25.200.828 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.25.200.828 I slot update_promp: id  3 | task -1 | retrying prompt restore after clearing idle slots
+0.25.200.904 E state_read_meta: failed to find 2143 available cells in kv cache
+0.25.200.916 E state_seq_set_data: error loading state: failed to restore kv cache
+0.25.200.916 E srv          load: failed to restore state with size 34243036
+0.25.200.916 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.25.200.928 I slot launch_slot_: id  3 | task 150 | processing task, is_child = 0
+0.25.200.929 I slot process_sing: id  3 | task 150 | waiting for slot 0 to process the first 2057 tokens of the prompt
+0.28.335.329 I slot start_waitin: id  1 | task 149 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.28.335.420 I slot start_waitin: id  2 | task 147 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.28.335.515 I slot start_waitin: id  3 | task 150 | copying the first 2057 tokens of the prompt from slot 0 (n_have = 0, n_wait = 2057)
+0.28.335.607 I slot print_timing: id  0 | task 148 | prompt processing, n_tokens =    489, progress = 0.99, t =   3.13 s / 156.01 tokens per second
+0.29.009.775 I slot print_timing: id  0 | task 148 | prompt processing, n_tokens =    508, progress = 1.00, t =   3.81 s / 133.37 tokens per second
+0.32.451.699 I slot print_timing: id  0 | task 148 | prompt eval time =    3963.26 ms /   512 tokens (    7.74 ms per token,   129.19 tokens per second)
+0.32.451.704 I slot print_timing: id  0 | task 148 |        eval time =    3287.48 ms /    64 tokens (   52.18 ms per token,    19.16 tokens per second)
+0.32.451.705 I slot print_timing: id  0 | task 148 |       total time =    7250.74 ms /   576 tokens
+0.32.451.706 I slot print_timing: id  0 | task 148 |    graphs reused =        184
+0.32.451.706 I slot print_timing: id  0 | task 148 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.32.451.828 I slot      release: id  0 | task 148 | stop processing: n_tokens = 2143, truncated = 0
+0.32.452.194 I slot print_timing: id  1 | task 149 | prompt eval time =     828.28 ms /    23 tokens (   36.01 ms per token,    27.77 tokens per second)
+0.32.452.199 I slot print_timing: id  1 | task 149 |        eval time =    3287.52 ms /    64 tokens (   52.18 ms per token,    19.16 tokens per second)
+0.32.452.199 I slot print_timing: id  1 | task 149 |       total time =    4115.80 ms /    87 tokens
+0.32.452.200 I slot print_timing: id  1 | task 149 |    graphs reused =        184
+0.32.452.200 I slot print_timing: id  1 | task 149 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.32.452.266 I slot      release: id  1 | task 149 | stop processing: n_tokens = 2143, truncated = 0
+0.32.452.551 I slot print_timing: id  2 | task 147 | prompt eval time =     827.74 ms /    23 tokens (   35.99 ms per token,    27.79 tokens per second)
+0.32.452.555 I slot print_timing: id  2 | task 147 |        eval time =    3287.48 ms /    64 tokens (   52.18 ms per token,    19.16 tokens per second)
+0.32.452.556 I slot print_timing: id  2 | task 147 |       total time =    4115.22 ms /    87 tokens
+0.32.452.556 I slot print_timing: id  2 | task 147 |    graphs reused =        184
+0.32.452.556 I slot print_timing: id  2 | task 147 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.32.452.612 I slot      release: id  2 | task 147 | stop processing: n_tokens = 2143, truncated = 0
+0.32.452.888 I slot print_timing: id  3 | task 150 | prompt eval time =     827.09 ms /    23 tokens (   35.96 ms per token,    27.81 tokens per second)
+0.32.452.894 I slot print_timing: id  3 | task 150 |        eval time =    3287.42 ms /    64 tokens (   52.18 ms per token,    19.16 tokens per second)
+0.32.452.895 I slot print_timing: id  3 | task 150 |       total time =    4114.51 ms /    87 tokens
+0.32.452.895 I slot print_timing: id  3 | task 150 |    graphs reused =        184
+0.32.452.895 I slot print_timing: id  3 | task 150 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.32.452.943 I slot      release: id  3 | task 150 | stop processing: n_tokens = 2143, truncated = 0

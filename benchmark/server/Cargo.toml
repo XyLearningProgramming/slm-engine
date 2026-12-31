@@ -1,0 +1,17 @@
+[package]
+name = "slm-bench-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The benchmark's HTTP face for slm-engine: the library stays serverless, this adapter speaks the same streaming chat API as llama.cpp and vLLM"
+
+[workspace]
+
+[dependencies]
+slm-engine = { path = "../.." }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }

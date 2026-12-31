@@ -1,0 +1,1 @@
+Run 20261231T120228 (merged: 113 server starts) is the matrix; run 20261231T125827 holds the llama.cpp weights-mode comparison (`fit`, 6 starts). mlflow.db and mlartifacts/ are rebuilt with `uv run slm-bench mlflow results/20261231T120228`.

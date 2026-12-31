@@ -1,0 +1,244 @@
+warn: LLAMA_ARG_HOST environment variable is set, but will be overwritten by command line argument --host
+warn: LLAMA_ARG_PORT environment variable is set, but will be overwritten by command line argument --port
+0.00.001.366 I srv  llama_server: initializing ...
+0.00.005.650 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.019.671 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.022.352 I srv    load_model: loading model '/models/Qwen3-0.6B-Q4_K_M.gguf'
+0.00.133.100 W load: control-looking token: 128247 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden
+0.00.279.642 I cmn          init: llama threadpool init, n_threads = 2
+0.00.307.705 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 768, kv_unified = 'true'
+0.00.307.754 I srv    load_model: prompt sharing between slots is enabled
+0.00.312.430 I srv  server_run_i: model loaded
+0.00.312.593 I srv  server_on_li: listening on http://0.0.0.0:8081
+0.01.955.790 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.955.886 I slot launch_slot_: id  0 | task 1 | processing task, is_child = 0
+0.03.018.588 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.03.018.629 I slot launch_slot_: id  1 | task 3 | processing task, is_child = 0
+0.03.018.633 I slot process_sing: id  1 | task 3 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.03.018.636 I slot       select: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.03.018.646 I slot launch_slot_: id  2 | task 4 | processing task, is_child = 0
+0.03.018.646 I slot process_sing: id  2 | task 4 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.03.018.647 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.03.018.656 I slot launch_slot_: id  3 | task 5 | processing task, is_child = 0
+0.03.018.662 I slot process_sing: id  3 | task 5 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.03.018.666 I slot start_waitin: id  1 | task 3 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.03.018.680 I slot start_waitin: id  2 | task 4 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.03.018.691 I slot start_waitin: id  3 | task 5 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.05.676.185 I slot print_timing: id  0 | task 1 | prompt eval time =    1062.54 ms /   279 tokens (    3.81 ms per token,   262.58 tokens per second)
+0.05.676.192 I slot print_timing: id  0 | task 1 |        eval time =    2657.61 ms /    64 tokens (   42.18 ms per token,    23.71 tokens per second)
+0.05.676.193 I slot print_timing: id  0 | task 1 |       total time =    3720.15 ms /   343 tokens
+0.05.676.197 I slot print_timing: id  0 | task 1 |    graphs reused =         61
+0.05.676.198 I slot print_timing: id  0 | task 1 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.05.676.248 I slot      release: id  0 | task 1 | stop processing: n_tokens = 342, truncated = 0
+0.05.722.323 I slot print_timing: id  1 | task 3 | prompt eval time =     287.66 ms /    21 tokens (   13.70 ms per token,    73.00 tokens per second)
+0.05.722.331 I slot print_timing: id  1 | task 3 |        eval time =    2415.93 ms /    64 tokens (   38.35 ms per token,    26.08 tokens per second)
+0.05.722.331 I slot print_timing: id  1 | task 3 |       total time =    2703.59 ms /    85 tokens
+0.05.722.332 I slot print_timing: id  1 | task 3 |    graphs reused =         61
+0.05.722.332 I slot print_timing: id  1 | task 3 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.05.722.359 I slot      release: id  1 | task 3 | stop processing: n_tokens = 342, truncated = 0
+0.05.722.552 I slot print_timing: id  2 | task 4 | prompt eval time =     287.85 ms /    21 tokens (   13.71 ms per token,    72.95 tokens per second)
+0.05.722.557 I slot print_timing: id  2 | task 4 |        eval time =    2415.91 ms /    64 tokens (   38.35 ms per token,    26.08 tokens per second)
+0.05.722.558 I slot print_timing: id  2 | task 4 |       total time =    2703.76 ms /    85 tokens
+0.05.722.558 I slot print_timing: id  2 | task 4 |    graphs reused =         61
+0.05.722.558 I slot print_timing: id  2 | task 4 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.05.722.568 I slot      release: id  2 | task 4 | stop processing: n_tokens = 342, truncated = 0
+0.05.722.765 I slot print_timing: id  3 | task 5 | prompt eval time =     288.08 ms /    21 tokens (   13.72 ms per token,    72.90 tokens per second)
+0.05.722.771 I slot print_timing: id  3 | task 5 |        eval time =    2415.85 ms /    64 tokens (   38.35 ms per token,    26.08 tokens per second)
+0.05.722.772 I slot print_timing: id  3 | task 5 |       total time =    2703.92 ms /    85 tokens
+0.05.722.772 I slot print_timing: id  3 | task 5 |    graphs reused =         61
+0.05.722.772 I slot print_timing: id  3 | task 5 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.05.722.787 I slot      release: id  3 | task 5 | stop processing: n_tokens = 342, truncated = 0
+0.05.742.897 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.918 (> 0.100 thold), f_keep = 0.749
+0.05.742.928 I slot launch_slot_: id  0 | task 71 | processing task, is_child = 0
+0.05.748.847 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4665861409
+0.05.750.124 I slot launch_slot_: id  1 | task 72 | processing task, is_child = 0
+0.05.750.134 I slot       select: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4665861617
+0.05.750.161 E state_read_meta: failed to find 342 available cells in kv cache
+0.05.750.348 E state_seq_set_data: error loading state: failed to restore kv cache
+0.05.750.356 E srv          load: failed to restore state with size 20842184
+0.05.750.357 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.05.750.358 I slot update_promp: id  2 | task -1 | retrying prompt restore after clearing idle slots
+0.05.750.379 E state_read_meta: failed to find 342 available cells in kv cache
+0.05.750.392 E state_seq_set_data: error loading state: failed to restore kv cache
+0.05.750.392 E srv          load: failed to restore state with size 20842184
+0.05.750.392 W slot  prompt_load: id  2 | task -1 | failed to load prompt from cache
+0.05.750.406 I slot launch_slot_: id  2 | task 73 | processing task, is_child = 0
+0.05.750.410 I slot process_sing: id  2 | task 73 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.05.750.413 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4665861836
+0.05.750.431 E state_read_meta: failed to find 342 available cells in kv cache
+0.05.750.444 E state_seq_set_data: error loading state: failed to restore kv cache
+0.05.750.444 E srv          load: failed to restore state with size 20842184
+0.05.750.445 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.05.750.445 I slot update_promp: id  3 | task -1 | retrying prompt restore after clearing idle slots
+0.05.750.479 E state_read_meta: failed to find 342 available cells in kv cache
+0.05.750.488 E state_seq_set_data: error loading state: failed to restore kv cache
+0.05.750.492 E srv          load: failed to restore state with size 20842184
+0.05.750.492 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.05.750.501 I slot launch_slot_: id  3 | task 74 | processing task, is_child = 0
+0.05.750.502 I slot process_sing: id  3 | task 74 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.06.085.558 I slot start_waitin: id  2 | task 73 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.06.085.583 I slot start_waitin: id  3 | task 74 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.08.078.566 W decode: failed to find a memory slot for batch of size 4
+0.08.078.607 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 256, ret = 1
+0.08.078.620 W decode: failed to find a memory slot for batch of size 4
+0.08.078.691 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 128, ret = 1
+0.08.078.753 W decode: failed to find a memory slot for batch of size 4
+0.08.078.808 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 64, ret = 1
+0.08.078.825 W decode: failed to find a memory slot for batch of size 4
+0.08.078.881 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 32, ret = 1
+0.08.078.899 W decode: failed to find a memory slot for batch of size 4
+0.08.078.924 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 16, ret = 1
+0.08.078.962 W decode: failed to find a memory slot for batch of size 4
+0.08.078.975 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 8, ret = 1
+0.08.078.992 W decode: failed to find a memory slot for batch of size 4
+0.08.079.052 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 4, ret = 1
+0.08.079.070 W decode: failed to find a memory slot for batch of size 4
+0.08.079.088 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 2, ret = 1
+0.08.108.750 W decode: failed to find a memory slot for batch of size 2
+0.08.108.822 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 256, ret = 1
+0.08.108.871 W decode: failed to find a memory slot for batch of size 2
+0.08.108.949 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 128, ret = 1
+0.08.108.980 W decode: failed to find a memory slot for batch of size 2
+0.08.109.039 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 64, ret = 1
+0.08.109.056 W decode: failed to find a memory slot for batch of size 2
+0.08.109.120 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 32, ret = 1
+0.08.109.138 W decode: failed to find a memory slot for batch of size 2
+0.08.109.159 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 16, ret = 1
+0.08.109.177 W decode: failed to find a memory slot for batch of size 2
+0.08.109.183 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 8, ret = 1
+0.08.109.189 W decode: failed to find a memory slot for batch of size 2
+0.08.109.219 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 4, ret = 1
+0.08.109.233 W decode: failed to find a memory slot for batch of size 2
+0.08.109.286 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 2, ret = 1
+0.08.109.301 W decode: failed to find a memory slot for batch of size 2
+0.08.109.346 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 1, ret = 1
+0.08.109.361 W decode: failed to find a memory slot for batch of size 1
+0.08.109.409 W slot select_preem: id  3 | task 74 | KV cache is full, pausing the request to recompute it later, n_tokens = 320, n_slots_busy = 4
+0.09.047.058 I slot print_timing: id  0 | task 71 | prompt eval time =     334.74 ms /    23 tokens (   14.55 ms per token,    68.71 tokens per second)
+0.09.047.064 I slot print_timing: id  0 | task 71 |        eval time =    2961.78 ms /    64 tokens (   47.01 ms per token,    21.27 tokens per second)
+0.09.047.065 I slot print_timing: id  0 | task 71 |       total time =    3296.52 ms /    87 tokens
+0.09.047.066 I slot print_timing: id  0 | task 71 |    graphs reused =        120
+0.09.047.066 I slot print_timing: id  0 | task 71 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.09.047.139 I slot      release: id  0 | task 71 | stop processing: n_tokens = 342, truncated = 0
+0.09.047.343 I slot print_timing: id  1 | task 72 | prompt eval time =     334.94 ms /    23 tokens (   14.56 ms per token,    68.67 tokens per second)
+0.09.047.348 I slot print_timing: id  1 | task 72 |        eval time =    2961.80 ms /    64 tokens (   47.01 ms per token,    21.27 tokens per second)
+0.09.047.349 I slot print_timing: id  1 | task 72 |       total time =    3296.74 ms /    87 tokens
+0.09.047.349 I slot print_timing: id  1 | task 72 |    graphs reused =        120
+0.09.047.349 I slot print_timing: id  1 | task 72 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.09.047.359 I slot      release: id  1 | task 72 | stop processing: n_tokens = 342, truncated = 0
+0.09.047.693 W decode: failed to find a memory slot for batch of size 321
+0.09.047.748 W srv  try_clear_id: purging slot 0 with 342 tokens
+0.09.047.784 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 512, ret = 1
+0.09.047.896 W decode: failed to find a memory slot for batch of size 321
+0.09.047.937 W srv  try_clear_id: purging slot 1 with 342 tokens
+0.09.047.999 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 512, ret = 1
+0.10.722.862 I slot print_timing: id  2 | task 73 | prompt eval time =     324.86 ms /    21 tokens (   15.47 ms per token,    64.64 tokens per second)
+0.10.722.869 I slot print_timing: id  2 | task 73 |        eval time =    4312.38 ms /    64 tokens (   68.45 ms per token,    14.61 tokens per second)
+0.10.722.869 I slot print_timing: id  2 | task 73 |       total time =    4637.23 ms /    85 tokens
+0.10.722.870 I slot print_timing: id  2 | task 73 |    graphs reused =        120
+0.10.722.870 I slot print_timing: id  2 | task 73 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.10.722.897 I slot      release: id  2 | task 73 | stop processing: n_tokens = 342, truncated = 0
+0.10.722.906 I slot   operator(): id  3 | task 74 | recomputed 320 tokens, resuming the request
+0.11.085.763 I slot print_timing: id  3 | task 74 | prompt eval time =     325.08 ms /    21 tokens (   15.48 ms per token,    64.60 tokens per second)
+0.11.085.768 I slot print_timing: id  3 | task 74 |        eval time =    4675.02 ms /    64 tokens (   74.21 ms per token,    13.48 tokens per second)
+0.11.085.769 I slot print_timing: id  3 | task 74 |       total time =    5000.09 ms /    85 tokens
+0.11.085.769 I slot print_timing: id  3 | task 74 |    graphs reused =        141
+0.11.085.770 I slot print_timing: id  3 | task 74 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.11.085.791 I slot      release: id  3 | task 74 | stop processing: n_tokens = 342, truncated = 0
+0.11.111.019 I slot       select: id  2 | task -1 | selected slot by LCP similarity, f_sim_best = 0.918 (> 0.100 thold), f_keep = 0.749
+0.11.111.045 I slot launch_slot_: id  2 | task 164 | processing task, is_child = 0
+0.11.112.207 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4669186195
+0.11.113.253 I slot launch_slot_: id  0 | task 165 | processing task, is_child = 0
+0.11.113.262 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4669186408
+0.11.113.285 E state_read_meta: failed to find 342 available cells in kv cache
+0.11.113.307 E state_seq_set_data: error loading state: failed to restore kv cache
+0.11.113.312 E srv          load: failed to restore state with size 20842184
+0.11.113.313 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.11.113.313 I slot update_promp: id  1 | task -1 | retrying prompt restore after clearing idle slots
+0.11.113.332 E state_read_meta: failed to find 342 available cells in kv cache
+0.11.113.341 E state_seq_set_data: error loading state: failed to restore kv cache
+0.11.113.341 E srv          load: failed to restore state with size 20842184
+0.11.113.341 W slot  prompt_load: id  1 | task -1 | failed to load prompt from cache
+0.11.113.352 I slot launch_slot_: id  1 | task 163 | processing task, is_child = 0
+0.11.113.352 I slot process_sing: id  1 | task 163 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.11.113.354 I slot       select: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = 4671224840
+0.11.113.372 E state_read_meta: failed to find 342 available cells in kv cache
+0.11.113.384 E state_seq_set_data: error loading state: failed to restore kv cache
+0.11.113.385 E srv          load: failed to restore state with size 20842184
+0.11.113.385 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.11.113.385 I slot update_promp: id  3 | task -1 | retrying prompt restore after clearing idle slots
+0.11.113.403 E state_read_meta: failed to find 342 available cells in kv cache
+0.11.113.415 E state_seq_set_data: error loading state: failed to restore kv cache
+0.11.113.415 E srv          load: failed to restore state with size 20842184
+0.11.113.415 W slot  prompt_load: id  3 | task -1 | failed to load prompt from cache
+0.11.113.425 I slot launch_slot_: id  3 | task 166 | processing task, is_child = 0
+0.11.113.425 I slot process_sing: id  3 | task 166 | waiting for slot 0 to process the first 258 tokens of the prompt
+0.11.449.396 I slot start_waitin: id  1 | task 163 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.11.449.420 I slot start_waitin: id  3 | task 166 | copying the first 258 tokens of the prompt from slot 0 (n_have = 0, n_wait = 258)
+0.13.408.535 W decode: failed to find a memory slot for batch of size 4
+0.13.408.591 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 256, ret = 1
+0.13.408.621 W decode: failed to find a memory slot for batch of size 4
+0.13.408.683 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 128, ret = 1
+0.13.408.706 W decode: failed to find a memory slot for batch of size 4
+0.13.408.764 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 64, ret = 1
+0.13.408.779 W decode: failed to find a memory slot for batch of size 4
+0.13.408.813 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 32, ret = 1
+0.13.408.837 W decode: failed to find a memory slot for batch of size 4
+0.13.408.886 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 16, ret = 1
+0.13.408.905 W decode: failed to find a memory slot for batch of size 4
+0.13.408.943 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 8, ret = 1
+0.13.408.971 W decode: failed to find a memory slot for batch of size 4
+0.13.409.053 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 4, ret = 1
+0.13.409.069 W decode: failed to find a memory slot for batch of size 4
+0.13.409.128 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 2, ret = 1
+0.13.438.254 W decode: failed to find a memory slot for batch of size 2
+0.13.438.305 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 256, ret = 1
+0.13.438.376 W decode: failed to find a memory slot for batch of size 2
+0.13.438.456 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 128, ret = 1
+0.13.438.486 W decode: failed to find a memory slot for batch of size 2
+0.13.438.537 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 64, ret = 1
+0.13.438.558 W decode: failed to find a memory slot for batch of size 2
+0.13.438.614 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 32, ret = 1
+0.13.438.632 W decode: failed to find a memory slot for batch of size 2
+0.13.438.668 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 16, ret = 1
+0.13.438.682 W decode: failed to find a memory slot for batch of size 2
+0.13.438.716 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 8, ret = 1
+0.13.438.732 W decode: failed to find a memory slot for batch of size 2
+0.13.438.799 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 4, ret = 1
+0.13.438.813 W decode: failed to find a memory slot for batch of size 2
+0.13.438.861 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 2, ret = 1
+0.13.438.877 W decode: failed to find a memory slot for batch of size 2
+0.13.438.912 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 2, n_batch = 1, ret = 1
+0.13.438.927 W decode: failed to find a memory slot for batch of size 1
+0.13.438.947 W slot select_preem: id  3 | task 166 | KV cache is full, pausing the request to recompute it later, n_tokens = 320, n_slots_busy = 4
+0.14.384.362 I slot print_timing: id  0 | task 165 | prompt eval time =     335.68 ms /    23 tokens (   14.59 ms per token,    68.52 tokens per second)
+0.14.384.369 I slot print_timing: id  0 | task 165 |        eval time =    2935.23 ms /    64 tokens (   46.59 ms per token,    21.46 tokens per second)
+0.14.384.369 I slot print_timing: id  0 | task 165 |       total time =    3270.91 ms /    87 tokens
+0.14.384.370 I slot print_timing: id  0 | task 165 |    graphs reused =        200
+0.14.384.371 I slot print_timing: id  0 | task 165 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.14.384.406 I slot      release: id  0 | task 165 | stop processing: n_tokens = 342, truncated = 0
+0.14.384.794 I slot print_timing: id  2 | task 164 | prompt eval time =     335.87 ms /    23 tokens (   14.60 ms per token,    68.48 tokens per second)
+0.14.384.833 I slot print_timing: id  2 | task 164 |        eval time =    2935.40 ms /    64 tokens (   46.59 ms per token,    21.46 tokens per second)
+0.14.384.834 I slot print_timing: id  2 | task 164 |       total time =    3271.28 ms /    87 tokens
+0.14.384.834 I slot print_timing: id  2 | task 164 |    graphs reused =        200
+0.14.384.834 I slot print_timing: id  2 | task 164 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.14.384.867 I slot      release: id  2 | task 164 | stop processing: n_tokens = 342, truncated = 0
+0.14.385.007 W decode: failed to find a memory slot for batch of size 321
+0.14.385.063 W srv  try_clear_id: purging slot 0 with 342 tokens
+0.14.385.104 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 512, ret = 1
+0.14.385.223 W decode: failed to find a memory slot for batch of size 321
+0.14.385.263 W srv  try_clear_id: purging slot 2 with 342 tokens
+0.14.385.306 W srv        decode: failed to find free space in the KV cache, retrying with smaller batch size, off = 0, n_batch = 512, ret = 1
+0.16.043.923 I slot print_timing: id  1 | task 163 | prompt eval time =     318.71 ms /    21 tokens (   15.18 ms per token,    65.89 tokens per second)
+0.16.043.930 I slot print_timing: id  1 | task 163 |        eval time =    4275.75 ms /    64 tokens (   67.87 ms per token,    14.73 tokens per second)
+0.16.043.930 I slot print_timing: id  1 | task 163 |       total time =    4594.47 ms /    85 tokens
+0.16.043.931 I slot print_timing: id  1 | task 163 |    graphs reused =        200
+0.16.043.931 I slot print_timing: id  1 | task 163 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.16.043.962 I slot      release: id  1 | task 163 | stop processing: n_tokens = 342, truncated = 0
+0.16.043.971 I slot   operator(): id  3 | task 166 | recomputed 320 tokens, resuming the request
+0.16.402.211 I slot print_timing: id  3 | task 166 | prompt eval time =     319.09 ms /    21 tokens (   15.19 ms per token,    65.81 tokens per second)
+0.16.402.216 I slot print_timing: id  3 | task 166 |        eval time =    4633.56 ms /    64 tokens (   73.55 ms per token,    13.60 tokens per second)
+0.16.402.217 I slot print_timing: id  3 | task 166 |       total time =    4952.65 ms /    85 tokens
+0.16.402.218 I slot print_timing: id  3 | task 166 |    graphs reused =        221
+0.16.402.218 I slot print_timing: id  3 | task 166 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.16.402.242 I slot      release: id  3 | task 166 | stop processing: n_tokens = 342, truncated = 0
