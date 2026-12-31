@@ -65,6 +65,13 @@ def matrix(server, reps: int = 2) -> list[Scenario]:
     return out
 
 
+def quick(server) -> list[Scenario]:
+    """A short first pass for a slow server: the two shorter prompts, one and two slots, and the control."""
+    out = [Scenario(server, "main", length, conc, True, 1) for length in (256, 1024) for conc in (1, 2)]
+    out.append(Scenario(server, "control", 1024, 1, False, 1))
+    return out
+
+
 def kv_sweep(server) -> list[Scenario]:
     """The key/value cache types on a 2,048-token prompt with one slot, so the three can be compared without the
     four-slot pod cells being killed; the same prompts serve every type, so the greedy answers can be compared too."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 LLAMA_CPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
+SLM_IMAGE = "slm-bench/slm-engine:local"  # built from this worktree: slm-bench build
 VLLM_IMAGE = "vllm/vllm-openai-cpu:{tag}-arm64"
 THREADS = 2
 CTX_PER_SEQ = 2304  # the default context per sequence when a workload does not size it
@@ -42,6 +43,16 @@ class Server:
     def command(self, conc: int, cache: bool = True, ctx: int | None = None) -> list[str]:
         """The launch line; `ctx` is the whole key/value pool in tokens, sized to the workload when given."""
         ctx = ctx or self.ctx
+        if self.framework == "slm":
+            # The engine reads the cgroup's memory limit itself and sizes its pool from it; the context per
+            # sequence and the slot count come from the cell (the harness's ctx is the shared pool, so subtract
+            # the other slots' private parts).
+            per_sequence = ctx - (conc - 1) * PRIVATE
+            return [
+                "--model", f"/models/{self.model}", "--port", str(self.port), "--threads", str(THREADS),
+                "--max-model-len", str(per_sequence), "--max-num-seqs", str(conc),
+                *(["--prefix-caching", "true"] if cache else ["--prefix-caching", "false"]),
+            ]
         if self.framework == "llamacpp":
             return [
                 "-m", f"/models/{self.model}", "--host", "0.0.0.0", "--port", str(self.port),
@@ -78,6 +89,12 @@ COUNTERS = {
         "out_seconds": "llamacpp:tokens_predicted_seconds_total",
         "kv_usage": "llamacpp:kv_cache_usage_ratio",
     },
+    "slm": {
+        "prompt_tokens": "slm_bench_prompt_tokens_total",
+        "out_tokens": "slm_bench_output_tokens_total",
+        "hits": "slm_bench_cached_tokens_total",
+        "queries": "slm_bench_prompt_tokens_total",
+    },
     "vllm": {
         "prompt_tokens": "vllm:prompt_tokens_total",
         "out_tokens": "vllm:generation_tokens_total",
@@ -103,6 +120,10 @@ def servers(vllm_tag: str) -> dict[str, Server]:
         free.update(capacity_ctx=capacity_ctx, tags={"series": "free", **weights})
         out[f"llamacpp-{short}"] = Server(key=f"llamacpp-{short}", model=model, **{**llama, **pod})
         out[f"llamacpp-{short}-free"] = Server(key=f"llamacpp-{short}-free", model=model, **{**llama, **free})
+    out["slm-qwen35"] = Server(
+        key="slm-qwen35", framework="slm", image=SLM_IMAGE, port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
+        memory="1g", tags={"series": "pod", "weights": "Q4_K_M"},
+    )
     out["vllm-qwen06"] = Server(
         key="vllm-qwen06", framework="vllm", image=VLLM_IMAGE.format(tag=vllm_tag), port=8001,
         model="Qwen3-0.6B", model_name="/models/Qwen3-0.6B", memory="6g", shm="2g",

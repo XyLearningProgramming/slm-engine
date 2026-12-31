@@ -1,0 +1,15 @@
+[package]
+name = "memprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "slm-engine's memory under the pod's 1 GiB limit with concurrent 2,048-token requests"
+
+[workspace]
+
+[dependencies]
+slm-engine = { path = "../.." }
+libc = "0.2"
+
+[profile.release]
+debug = false

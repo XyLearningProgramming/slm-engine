@@ -11,6 +11,8 @@ uv run slm-bench prepare            # model files into the Docker volume (Qwen3.
 uv run slm-bench prepare --safetensors   # Qwen3-0.6B safetensors, for vLLM
 uv run slm-bench corpus && uv run slm-bench prompts   # once: corpus and prompts cut to exact token counts
 uv run slm-bench run --servers llamacpp-qwen35,llamacpp-qwen35-free,llamacpp-qwen06,llamacpp-qwen06-free,vllm-qwen06 --reps 2 --sweeps
+uv run slm-bench build               # the slm-engine adapter image, from this worktree's engine source
+uv run slm-bench run --servers slm-qwen35 --quick   # the engine under the pod's limits (256 and 1,024 tokens, 1 and 2 slots)
 uv run slm-bench report results/<run id>
 uv run slm-bench mlflow results/<run id>     # browsable index (SQLite store), then:
 uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
@@ -29,6 +31,7 @@ uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
 | `llamacpp-qwen06` | same | Qwen3-0.6B Q4_K_M (484 MB, the production file) | as the pod series, capacity pool 4,096 tokens | 2 CPUs, 1 GiB |
 | `llamacpp-qwen06-free` | same | same | as the free series | 2 CPUs, 3 GiB |
 | `vllm-qwen06` | vLLM 0.36.0 CPU (`vllm/vllm-openai-cpu:v0.36.0-arm64`) | Qwen3-0.6B FP16 safetensors | `VLLM_CPU_KVCACHE_SPACE=1 VLLM_CPU_OMP_THREADS_BIND=0-1`, `--dtype float16 --max-model-len (prompt + 128) --max-num-seqs N --enable-prefix-caching` | 2 CPUs, 6 GiB |
+| `slm-qwen35` | this engine through `benchmark/server` (an adapter that gives `AsyncLLM` the same streaming chat API, `/health` and `/metrics`; the library stays serverless) | Qwen3.5-0.8B Q4_K_M (532 MB) | `--threads 2 --max-model-len (prompt + 128) --max-num-seqs N --prefix-caching true`; the engine reads the cgroup's memory limit and sizes its pool from it | 2 CPUs, 1 GiB (the pod) |
 
 The pod series is what the pod gets; the free series lifts the memory cap so llama.cpp's compute speed can be read without it. vLLM cannot fit the pod (about 5 GiB anonymous for this model), so it has its own limit. Production's settings (2 threads, context 2,048, batch 512, concurrency 1, mmap with mlock) are mirrored by the thread count, batch size and mapped-and-locked weights.
 
@@ -93,6 +96,18 @@ Run `20261231T120228` (Mac M4, Docker VM, 2 CPUs): 113 server starts, 726 reques
 - On the same model, llama.cpp without the memory limit reads a prompt 1.1 to 1.2 times faster than vLLM (185 against 156 tokens/s cold at 1,050 tokens; 159 against 145 at 2,050) and under the pod's limit (no repack) 0.8 times as fast (124 and 112). It generates about twice as fast in both modes: 26–41 ms a token against vLLM's 60–66 with one slot.
 - vLLM reuses whole 16-token blocks, so a warm request reads about 140 tokens where llama.cpp's hybrid model re-reads 512; on this attention-only model llama.cpp is token-exact (0.55 s).
 - Total generation over four slots: llama.cpp 35–65 tokens/s, vLLM 29–36; a slot's own speed falls about four times on both, so batching buys throughput, not speed per request (requirement 5).
+
+### slm-engine under the pod's limits (2026-12-31, Phase 3 state of the engine, 2 threads)
+
+| Measure | Value |
+|---|---|
+| Engine accounting under the 1 GiB limit | weights 497 MiB, cache pool 314 MiB (1,676 blocks of 192 KiB), step buffers 46 MiB (425-token step budget) |
+| Process memory, cgroup peak | 935 MiB on one 286-token request; 934 MiB peak RSS natively with four concurrent ~2,000-token distinct prompts. About 90 MiB below the limit, independent of load, because the pool is touched up front |
+| Prompt reading | 286 tokens in 33 s (8.6 tokens/s); the same request with its prefix already read and its junction state kept: 4.4 s |
+| Generation | 253–287 ms a token (3.5–4 tokens/s) with one slot |
+| Prefix reuse | As designed: the first request reads the prompt, the second reads it again to the boundary where it keeps the shared state (40 s here), the third resumes from that state (4.4 s) |
+
+Against llama.cpp's pod mode on the same model and limit (99 tokens/s reading, 23 ms a token), the engine is about 12 times slower at both today; that is Phase 5's gap. The memory question is answered in the engine's favor with about 90 MiB to spare, with the Python binding and allocator growth as the remaining risks and `memory_utilization` as the knob.
 
 ### Reuse, capacity, key/value type, control
 

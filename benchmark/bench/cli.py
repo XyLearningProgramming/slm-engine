@@ -14,7 +14,7 @@ import httpx
 
 from . import prompts
 from .runner import DockerRunner, copy_into_volume, docker, drop_page_cache, sh
-from .run import CAPACITY_KS, Run, kv_sweep, matrix, sha256, ubatch_sweep
+from .run import CAPACITY_KS, Run, kv_sweep, matrix, quick, sha256, ubatch_sweep
 from .scenario import Scenario, measure
 from .mlflow_log import index
 from .plot import plot
@@ -34,6 +34,12 @@ def download(url: str, dest: Path):
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["curl", "-fSL", "--retry", "5", "-C", "-", "-o", str(dest), url], check=True)
+
+
+def build(args):
+    """Builds the slm-engine adapter image from this worktree, so a change to the engine is one build away from a run."""
+    root = HERE.parent
+    print(docker("build", "-q", "-t", "slm-bench/slm-engine:local", "-f", "benchmark/server/Dockerfile", str(root), timeout=3600))
 
 
 def prepare(args):
@@ -176,6 +182,9 @@ def main():
     s.add_argument("run_dir")
     s.set_defaults(fn=lambda a: print(f"{index(Path(a.run_dir))} server starts indexed"))
 
+    s = sub.add_parser("build")
+    s.set_defaults(fn=build)
+
     s = sub.add_parser("plot")
     s.add_argument("run_dirs", nargs="+", help="one or more results directories, plotted together")
     s.add_argument("--out", default=None, help="where the graphs go (default: graphs/ of the last directory)")
@@ -208,6 +217,7 @@ def main():
     s.add_argument("--vllm-reps", type=int, default=1)
     s.add_argument("--skip-matrix", action="store_true")
     s.add_argument("--sweeps", action="store_true", help="key/value cache type sweep and ubatch (reuse granularity) sweep on the llama.cpp servers")
+    s.add_argument("--quick", action="store_true", help="the short matrix (256 and 1,024 tokens, 1 and 2 slots, the control) for every server")
     s.set_defaults(fn=run_matrix)
 
     args = p.parse_args()
@@ -277,7 +287,7 @@ def run_matrix(args):
     all_servers = servers(args.vllm_tag)
     chosen = [all_servers[k] for k in args.servers.split(",")]
     reps = {**{s.key: args.reps for s in chosen}, **{s.key: args.vllm_reps for s in chosen if s.framework == "vllm"}}
-    plan = [] if args.skip_matrix else [sc for s in chosen for sc in matrix(s, reps[s.key])]
+    plan = [] if args.skip_matrix else [sc for s in chosen for sc in (quick(s) if args.quick else matrix(s, reps[s.key]))]
     if args.sweeps:
         for s in chosen:
             if s.framework == "llamacpp" and s.memory == "1g":

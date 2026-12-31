@@ -29,6 +29,7 @@ LABELS = {
     "llamacpp-qwen06": "llama.cpp · Qwen3-0.6B · 1 GiB",
     "llamacpp-qwen06-free": "llama.cpp · Qwen3-0.6B · 3 GiB",
     "vllm-qwen06": "vLLM CPU · Qwen3-0.6B · 6 GiB",
+    "slm-qwen35": "slm-engine · Qwen3.5-0.8B · 1 GiB",
 }
 COLORS = {
     "llamacpp-qwen35": "#1f77b4",
@@ -36,8 +37,9 @@ COLORS = {
     "llamacpp-qwen06": "#d62728",
     "llamacpp-qwen06-free": "#f08a7a",
     "vllm-qwen06": "#2ca02c",
+    "slm-qwen35": "#9467bd",
 }
-ORDER = list(LABELS)
+ORDER = [key for key in LABELS if key != "slm-qwen35"] + ["slm-qwen35"]
 PALETTE = ["#9467bd", "#ff7f0e", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"]
 LENGTHS = (256, 1024, 2048)
 SLOTS = (1, 2, 4)
