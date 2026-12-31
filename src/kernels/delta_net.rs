@@ -1,5 +1,6 @@
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod preamble;
 mod scalar;
 mod state;
 

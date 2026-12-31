@@ -1,8 +1,9 @@
+use super::preamble::Gates;
+use super::preamble::preamble;
 use super::state::DeltaNetLayer;
 use super::state::DeltaNetRead;
 use super::state::DeltaNetState;
 use super::state::StepPages;
-use crate::kernels;
 
 pub(crate) fn delta_net(
     mixed_qkv: &[f32],
@@ -16,6 +17,13 @@ pub(crate) fn delta_net(
     let width = layer.conv.len();
     let heads = layer.n_heads;
     let value_dim = heads * layer.head_dim;
+    let mut gates = vec![
+        Gates {
+            beta: 0.0,
+            decay: 0.0
+        };
+        heads
+    ];
     for seq in 0..queries.len() - 1 {
         let first = queries[seq] as usize;
         let last = queries[seq + 1] as usize;
@@ -24,13 +32,7 @@ pub(crate) fn delta_net(
         }
         let (read, write) = pages.sequence(seq);
         let previous = DeltaNetRead::new(read, layer.head_dim);
-        let mut state = DeltaNetState::new(
-            write,
-            layer.n_heads,
-            layer.head_dim,
-            width,
-            layer.conv_kernel,
-        );
+        let mut state = DeltaNetState::new(write, layer.head_dim);
         for i in first..last {
             layer.token(
                 &mut state,
@@ -39,12 +41,14 @@ pub(crate) fn delta_net(
                 &b[i * heads..][..heads],
                 &a[i * heads..][..heads],
                 &mut core_attn_out[i * value_dim..][..value_dim],
+                &mut gates,
             );
         }
     }
 }
 
 impl DeltaNetLayer<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn token(
         &mut self,
         state: &mut DeltaNetState<'_, '_>,
@@ -53,63 +57,29 @@ impl DeltaNetLayer<'_> {
         betas: &[f32],
         alphas: &[f32],
         o: &mut [f32],
+        gates: &mut [Gates],
     ) {
         let hd = self.head_dim;
         let key_dim = self.n_k_heads * hd;
-        let width = self.conv.len();
-        let kernel = self.conv_kernel;
         let (previous, starts_the_step) = previous;
-        let conv_len = state.conv_len();
-        let conv_offset = state.conv_offset();
-        let conv = &mut self.conv[..];
-        for (c, ((out, x), weights)) in conv
-            .iter_mut()
-            .zip(qkv)
-            .zip(self.conv_weight.chunks_exact(kernel))
-            .enumerate()
-        {
-            let mut acc = 0.0f32;
-            for (j, &weight) in weights.iter().enumerate() {
-                let input = if j + 1 < kernel {
-                    let at = conv_offset + j * width + c;
-                    if starts_the_step {
-                        previous.at(at)
-                    } else {
-                        state.at(at)
-                    }
-                } else {
-                    *x
-                };
-                acc += weight * input;
-            }
-            *out = kernels::silu(acc);
-        }
-        for at in conv_offset..conv_offset + conv_len - width {
-            let value = if starts_the_step {
-                previous.at(at + width)
-            } else {
-                state.at(at + width)
-            };
-            state.set(at, value);
-        }
-        for (c, &x) in qkv.iter().enumerate() {
-            state.set(conv_offset + conv_len - width + c, x);
-        }
-
-        for h in 0..self.n_k_heads {
-            kernels::l2_norm(&mut conv[h * hd..][..hd], self.eps);
-        }
-        for h in 0..self.n_k_heads {
-            kernels::l2_norm(&mut conv[key_dim + h * hd..][..hd], self.eps);
-        }
-
+        preamble(
+            self,
+            state,
+            previous,
+            starts_the_step,
+            qkv,
+            betas,
+            alphas,
+            gates,
+        );
         let scale = 1.0 / (hd as f32).sqrt();
+        let conv = &self.conv[..];
         for h in 0..self.n_heads {
             let q = &conv[h * hd..][..hd];
             let k = &conv[key_dim + h * hd..][..hd];
             let v = &conv[2 * key_dim + h * hd..][..hd];
-            let beta = kernels::sigmoid(betas[h]);
-            let decay = (self.a[h] * kernels::softplus(alphas[h] + self.dt_bias[h])).exp();
+            let beta = gates[h].beta;
+            let decay = gates[h].decay;
             let offset = h * hd * hd;
             for (j, &v_j) in v.iter().enumerate() {
                 let (first, rest) = state.row_mut(offset + j * hd);
