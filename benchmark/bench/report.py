@@ -138,15 +138,33 @@ def markdown_tables(scenarios, requests) -> str:
         for s, reqs in sorted(caps, key=lambda x: (ORDER.index(x[0]["server"]), x[0]["k"])):
             ptok = med([r.get("prompt_tokens") for r in reqs if r.get("prompt_tokens")])
             lines.append(f"| {LABELS.get(s['server'], s['server'])} | {s['k']} | {fmt(ptok, 0, unit=' tok')} | {fmt(reused_fraction(s, reqs, 'pass1'), 0, scale=0.01, unit='%')} | {fmt(reused_fraction(s, reqs, 'pass2'), 0, scale=0.01, unit='%')} | {fmt(med([r['ttft_ms'] for r in reqs if group_of(s, r) == 'pass2']), 2, scale=1000)} |")
-    kvs = [s for s in scenarios if s.get("kind") == "kv"]
+    kvs = [s for s in scenarios if s.get("kind") == "kv" and "error" not in s]
     if kvs:
-        lines += ["", "### Key/value cache type (2,048-token prompt, 1 slot)", "",
-                  "| Server | KV type | Peak (MiB) | TPOT warm (ms) | Starts killed |", "|---|---|---|---|---|"]
-        for s in sorted(kvs, key=lambda s: (ORDER.index(s["server"]), s["kv"])):
+        lines += ["", "### Key/value cache type (2,048-token prompt, 1 slot; the same prompts go to every type, answers are greedy)", "",
+                  "| Server | KV type | Peak (MiB) | TPOT warm (ms) | Reused (warm) | Same answer as f16 |", "|---|---|---|---|---|---|"]
+        for server in sorted({s["server"] for s in kvs}, key=ORDER.index):
+            mine = {s["kv"]: s for s in kvs if s["server"] == server}
+            base = {r["tag"]: (r.get("generated"), r.get("reasoning")) for r in scenario_requests(mine["f16"], requests) if "tag" in r}
+            for kv, s in sorted(mine.items()):
+                reqs = scenario_requests(s, requests)
+                tpot = med([r["tpot_ms"] for r in reqs if group_of(s, r) == "warm" and "tpot_ms" in r])
+                peak = max(s["memory"]["peak_sampled"], s["memory"]["peak_cgroup"] or 0) if s.get("memory") else None
+                same = sum(1 for r in reqs if r.get("tag") in base and (r.get("generated"), r.get("reasoning")) == base[r["tag"]])
+                lines.append(f"| {LABELS.get(server, server)} | {kv} | {fmt(peak, 0, 2**20)} | {fmt(tpot, 0)} | {fmt(reused_fraction(s, reqs, 'warm'), 0, scale=0.01, unit='%')} | {same} of {len(base)} |")
+    ubs = [s for s in scenarios if s.get("kind") == "ubatch" and "error" not in s]
+    if ubs:
+        lines += ["", "### Reuse granularity: llama.cpp's ubatch (1,024-token prompt, 1 slot)", "",
+                  "| Server | ubatch | Re-read on a warm request (tokens) | TTFT cold (s) | TTFT warm (s) | Prompt read cold (tok/s) |", "|---|---|---|---|---|---|"]
+        for s in sorted(ubs, key=lambda s: (ORDER.index(s["server"]), int(s["flags"][s["flags"].index("-ub") + 1]))):
+            ub = int(s["flags"][s["flags"].index("-ub") + 1])
             reqs = scenario_requests(s, requests)
-            tpot = med([r["tpot_ms"] for r in reqs if group_of(s, r) == "warm" and "tpot_ms" in r])
-            peak = max(s["memory"]["peak_sampled"], s["memory"]["peak_cgroup"] or 0) if s.get("memory") else None
-            lines.append(f"| {LABELS.get(s['server'], s['server'])} | {s['kv']} | {fmt(peak, 0, 2**20)} | {fmt(tpot, 0)} | {'yes' if 'error' in s else 'no'} |")
+            warm = [r for r in reqs if group_of(s, r) == "warm" and r.get("prompt_evaluated") is not None]
+            cold = [r for r in reqs if group_of(s, r) == "cold"]
+            reread = med([r["prompt_evaluated"] for r in warm])
+            ptok = med([r["prompt_tokens"] for r in reqs if r.get("prompt_tokens")])
+            cold_ttft = med([r["ttft_ms"] for r in cold])
+            rate = med([r["prompt_tokens"] / (r["ttft_ms"] / 1000) for r in cold]) if cold else None
+            lines.append(f"| {LABELS.get(s['server'], s['server'])} | {ub} | {fmt(reread, 0)} of {fmt(ptok, 0)} | {fmt(cold_ttft, 2, scale=1000)} | {fmt(med([r['ttft_ms'] for r in warm]), 2, scale=1000)} | {fmt(rate, 0)} |")
     return "\n".join(lines) + "\n"
 
 

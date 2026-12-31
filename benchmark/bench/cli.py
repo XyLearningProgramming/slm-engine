@@ -180,8 +180,8 @@ def main():
     s = sub.add_parser("fit")
     s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen06")
     s.add_argument("--variants", default="none,mmap,mmaplock")
-    s.add_argument("--length", type=int, default=2048)
-    s.add_argument("--conc", type=int, default=4)
+    s.add_argument("--length", type=int, default=1024)
+    s.add_argument("--conc", type=int, default=1)
     s.set_defaults(fn=fit)
 
 
