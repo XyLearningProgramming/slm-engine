@@ -215,7 +215,7 @@ Earlier Phase 5 experiments on the Mac included llama.cpp's tiled prompt kernel 
 | 6 | Library only, no web server | A library plus a small command-line tool for tests; any HTTP API lives in the application that uses it |
 | 7 | Observability like vLLM v1: metrics, almost no logs | For every shared feature, the matching statistics of vLLM's [metrics list](https://docs.vllm.ai/en/latest/usage/metrics/) with vLLM v1's names, labels, types and meanings, behind this engine's `slm:` prefix by default: tokens read, generated and reused from cache, cache hit rate, running and waiting requests, cache fullness, and per request the waiting time, prompt read time, generating time, time to first token and time per token. The engine defines the metrics and the application serves them at `/metrics`. No log line per request or step by default; a debug setting adds one line per step with the time of each part |
 | 8 | Model order | Qwen3.5-0.8B first. Timing of any later model work is to be determined. slm-server#20 names Qwen3-0.6B first; the order changed on 2026-12-28 |
-| 9 | KV cache precision | Use §Config::kv_cache_dtype = Some(CacheFormat::Q4)§ for VPS tuning. At 2,048 tokens Qwen3.5-0.8B uses 7.5 MiB for Q4 attention rows or 24 MiB for F16. The recurrent state stays at full precision. The engine still sizes its pool to the memory budget. Q4 buys capacity within that pool. |
+| 9 | KV cache precision | Use `Config { kv_cache_dtype: Some(CacheFormat::Q4), ..Config::default() }` for VPS tuning. At 2,048 tokens Qwen3.5-0.8B uses 7.5 MiB for Q4 attention rows or 24 MiB for F16. The recurrent state stays at full precision. The engine still sizes its pool to the memory budget. Q4 buys capacity within that pool. |
 
 ## Limits
 
