@@ -63,7 +63,6 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
-    let packed = pack_pairs(&activations);
     if tokens == 0 || out_dim == 0 {
         return;
     }
@@ -82,30 +81,57 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
         return;
     }
 
+    // The pair kernels serve the tokens in blocks, so the interleaved pair buffer stays
+    // `BLOCK` tokens wide instead of the whole step's: a full step's buffer (1.7 MB at 416
+    // tokens) measurably slowed the delta net after each matmul, and at `BLOCK` tokens the
+    // buffer sits in the caches beside the weight tile. The scalar variant unpacks a row
+    // once for the whole step, so it serves all tokens in one block; a block of fewer than
+    // `MIN_PAIR_TOKENS` tokens runs the per-token dots through the kernel's own threshold.
+    let blocked = matches!(isa(), Isa::Avx2) && tokens >= MIN_PAIR_TOKENS;
+    let mut packed = vec![0i8; if blocked { BLOCK * in_dim } else { 0 }];
+
     // Tile wide projections so batched vocabulary logits never require a second full buffer.
     // A tiled row costs `tokens` dots, so the minimum of rows shrinks by that factor: the
     // piece keeps the same work, not the same row count.
     let tile = (65536 / tokens).clamp(1, out_dim);
     let minimum = MINIMUM_ROWS.div_ceil(tokens);
     let mut rows = vec![0.0f32; tile * tokens];
-    for base in (0..out_dim).step_by(tile) {
-        let n = tile.min(out_dim - base);
-        for_pieces(
-            pieces(n, minimum),
-            n,
-            tokens,
-            &mut rows,
-            |_, start, _, span| {
-                for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
-                    Q::dots(weight.row(base + start + i), &activations, &packed, outputs);
+    let mut b = 0;
+    while b < tokens {
+        let block = if blocked {
+            BLOCK.min(tokens - b)
+        } else {
+            tokens
+        };
+        if blocked && block >= MIN_PAIR_TOKENS {
+            interleave_into(&mut packed, &activations[b..b + block]);
+        }
+        for base in (0..out_dim).step_by(tile) {
+            let n = tile.min(out_dim - base);
+            for_pieces(
+                pieces(n, minimum),
+                n,
+                tokens,
+                &mut rows,
+                |_, start, _, span| {
+                    for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
+                        Q::dots(
+                            weight.row(base + start + i),
+                            &activations[b..b + block],
+                            &packed,
+                            &mut outputs[b..b + block],
+                        );
+                    }
+                },
+            );
+            for t in b..b + block {
+                let output = &mut out[t * out_dim..][..out_dim];
+                for (i, value) in output[base..][..n].iter_mut().enumerate() {
+                    *value = rows[i * tokens + t];
                 }
-            },
-        );
-        for (t, output) in out.chunks_exact_mut(out_dim).enumerate() {
-            for (i, value) in output[base..][..n].iter_mut().enumerate() {
-                *value = rows[i * tokens + t];
             }
         }
+        b += block;
     }
 }
 
@@ -123,6 +149,14 @@ pub(super) struct Q8_0Activations {
 /// The fewest tokens at which the AVX2 pair path serves a step (measured: parity at two and
 /// three, a win from four).
 pub(super) const MIN_PAIR_TOKENS: usize = 4;
+
+/// The tokens the pair kernels of one matmul call serve in one pass: the interleaved pair
+/// buffer holds this many tokens' values (64 KiB at an input width of 1024) instead of the
+/// whole step's, whose 1.7 MiB at 416 tokens measurably slowed the delta net that follows
+/// each matmul. Measured on the 416-token prompt step in the x86_64 container at 2 CPUs,
+/// against 32, 128 and 256: 64 gave the least matmul and delta_net time (32 within two per
+/// cent, 256 the most, and the delta net's slowdown returns as the buffer grows).
+const BLOCK: usize = 64;
 
 /// The quantized values of a token's activations, the only part the pair kernels read through
 /// the interleaved layout.
@@ -142,13 +176,15 @@ impl Q8Values for Q8_0Activations {
     }
 }
 
-/// Interleaves the quantized activations of each token pair: for pair `(t, t + 1)` and every
-/// 16-value group, token `t`'s 16 values then token `t + 1`'s, so a weight chunk's two halves
-/// for the pair are two contiguous vector loads.
-fn interleave<A: Q8Values>(ys: &[A]) -> Vec<i8> {
+/// Interleaves the quantized activations of each token pair into `packed`: for pair
+/// `(t, t + 1)` and every 16-value group, token `t`'s 16 values then token `t + 1`'s, so a
+/// weight chunk's two halves for the pair are two contiguous vector loads. The buffer must
+/// hold two values' bytes per pair.
+pub(super) fn interleave_into<A: Q8Values>(packed: &mut [i8], ys: &[A]) {
     let values = ys.first().map_or(0, |y| y.qs().len());
-    let mut packed = vec![0i8; (ys.len() / 2) * 2 * values];
-    for p in 0..ys.len() / 2 {
+    let pairs = ys.len() / 2;
+    assert!(packed.len() >= pairs * 2 * values);
+    for p in 0..pairs {
         let (a, b) = (ys[2 * p].qs(), ys[2 * p + 1].qs());
         for g in 0..values / 16 {
             let dst = p * 2 * values + g * 32;
@@ -156,17 +192,21 @@ fn interleave<A: Q8Values>(ys: &[A]) -> Vec<i8> {
             packed[dst + 16..dst + 32].copy_from_slice(&b[g * 16..g * 16 + 16]);
         }
     }
-    packed
 }
 
 /// The interleaved pairs for the AVX2 multi-token path, empty everywhere else: the scalar
 /// variant and the single-token dots read the per-token layout, and `isa()` reports `Avx2`
 /// only where the pair kernels run.
+/// The interleaved pairs as one owned buffer, for the AVX2 tests.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(super) fn pack_pairs<A: Q8Values>(ys: &[A]) -> Vec<i8> {
     if ys.len() < MIN_PAIR_TOKENS || !matches!(isa(), Isa::Avx2) {
         return Vec::new();
     }
-    interleave(ys)
+    let values = ys.first().map_or(0, |y| y.qs().len());
+    let mut packed = vec![0i8; (ys.len() / 2) * 2 * values];
+    interleave_into(&mut packed, ys);
+    packed
 }
 
 fn nearest_int(fval: f32) -> i32 {
@@ -376,8 +416,8 @@ mod tests {
             })
             .collect();
         ys.truncate(4);
-        let packed = interleave(&ys);
-        assert_eq!(packed.len(), 2 * 2 * 4 * QK_K);
+        let mut packed = vec![0i8; 2 * 2 * 4 * QK_K];
+        interleave_into(&mut packed, &ys);
         for p in 0..2 {
             for g in 0..4 * QK_K / 16 {
                 let dst = p * 2 * 4 * QK_K + g * 32;
