@@ -2,6 +2,7 @@ use slm_engine::config::Config;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::engine::CacheSpec;
 use slm_engine::engine::CacheStore;
+use slm_engine::engine::EngineCore;
 use slm_engine::engine::FinishReason;
 use slm_engine::engine::ForwardContext;
 use slm_engine::engine::StopReason;
@@ -86,6 +87,30 @@ fn two_requests_sharing_a_prefix_record_the_vllm_v1_metrics() {
     let first = llm.generate_all("abcabcabca", params.clone()).unwrap();
     assert_eq!(first.outputs[0].token_ids.len(), 3);
     assert_eq!(first.num_cached_tokens, 0);
+    // Three generated tokens: every phase the request passed through has a timing.
+    let timings = &first.metrics;
+    assert!(timings.e2e > std::time::Duration::ZERO);
+    assert!(
+        timings
+            .time_to_first_token
+            .is_some_and(|t| t > std::time::Duration::ZERO)
+    );
+    assert!(
+        timings
+            .queue_time
+            .is_some_and(|t| t > std::time::Duration::ZERO)
+    );
+    assert!(
+        timings
+            .prefill_time
+            .is_some_and(|t| t > std::time::Duration::ZERO)
+    );
+    assert!(
+        timings
+            .decode_time
+            .is_some_and(|t| t > std::time::Duration::ZERO)
+    );
+    assert!(timings.time_per_output_token.is_some());
     let second = llm
         .generate_all(
             "abcabcabca",
@@ -102,46 +127,46 @@ fn two_requests_sharing_a_prefix_record_the_vllm_v1_metrics() {
     let text = llm.metrics().render();
     assert!(text.contains("model_name=\"echo\""));
     // The first request read its whole prompt; the second read what the cache did not spare it.
-    assert_eq!(metric(&text, "vllm:prompt_tokens", ""), 12.0);
-    assert_eq!(metric(&text, "vllm:prompt_tokens_cached", ""), 8.0);
-    assert_eq!(metric(&text, "vllm:generation_tokens", ""), 5.0);
+    assert_eq!(metric(&text, "slm:prompt_tokens", ""), 12.0);
+    assert_eq!(metric(&text, "slm:prompt_tokens_cached", ""), 8.0);
+    assert_eq!(metric(&text, "slm:generation_tokens", ""), 5.0);
     let (queries, hits) = (
-        metric(&text, "vllm:prefix_cache_queries", ""),
-        metric(&text, "vllm:prefix_cache_hits", ""),
+        metric(&text, "slm:prefix_cache_queries", ""),
+        metric(&text, "slm:prefix_cache_hits", ""),
     );
     assert_eq!(queries, 20.0);
     assert_eq!(hits, 8.0);
     assert!(hits >= 1.0 && hits <= queries);
     // Both requests ended at their length, so they count once each under `length`.
     assert_eq!(
-        metric(&text, "vllm:request_success", "finished_reason=\"length\""),
+        metric(&text, "slm:request_success", "finished_reason=\"length\""),
         2.0
     );
     // Everything settled back to zero.
-    assert_eq!(metric(&text, "vllm:num_requests_running", ""), 0.0);
-    assert_eq!(metric(&text, "vllm:num_requests_waiting", ""), 0.0);
-    assert_eq!(metric(&text, "vllm:kv_cache_usage_perc", ""), 0.0);
+    assert_eq!(metric(&text, "slm:num_requests_running", ""), 0.0);
+    assert_eq!(metric(&text, "slm:num_requests_waiting", ""), 0.0);
+    assert_eq!(metric(&text, "slm:kv_cache_usage_perc", ""), 0.0);
     for name in [
-        "vllm:time_to_first_token_seconds",
-        "vllm:request_queue_time_seconds",
-        "vllm:request_prefill_time_seconds",
-        "vllm:request_decode_time_seconds",
-        "vllm:request_inference_time_seconds",
-        "vllm:e2e_request_latency_seconds",
-        "vllm:request_time_per_output_token_seconds",
+        "slm:time_to_first_token_seconds",
+        "slm:request_queue_time_seconds",
+        "slm:request_prefill_time_seconds",
+        "slm:request_decode_time_seconds",
+        "slm:request_inference_time_seconds",
+        "slm:e2e_request_latency_seconds",
+        "slm:request_time_per_output_token_seconds",
     ] {
         assert_eq!(metric(&text, &format!("{name}_count"), ""), 2.0);
     }
     assert!(
-        metric(&text, "vllm:request_inference_time_seconds_sum", "") > 0.0,
+        metric(&text, "slm:request_inference_time_seconds_sum", "") > 0.0,
         "{text}"
     );
     assert!(
-        metric(&text, "vllm:request_decode_time_seconds_sum", "") > 0.0,
+        metric(&text, "slm:request_decode_time_seconds_sum", "") > 0.0,
         "{text}"
     );
     assert!(
-        metric(&text, "vllm:e2e_request_latency_seconds_sum", "") > 0.0,
+        metric(&text, "slm:e2e_request_latency_seconds_sum", "") > 0.0,
         "{text}"
     );
 }
@@ -168,18 +193,18 @@ fn an_aborted_request_finishes_with_reason_abort() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let text = loop {
         let text = llm.metrics().render();
-        if metric(&text, "vllm:request_success", "finished_reason=\"abort\"") == 1.0 {
+        if metric(&text, "slm:request_success", "finished_reason=\"abort\"") == 1.0 {
             break text;
         }
         assert!(Instant::now() < deadline, "no abort recorded in:\n{text}");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(
-        metric(&text, "vllm:request_success", "finished_reason=\"stop\""),
+        metric(&text, "slm:request_success", "finished_reason=\"stop\""),
         0.0
     );
     assert_eq!(
-        metric(&text, "vllm:request_success", "finished_reason=\"length\""),
+        metric(&text, "slm:request_success", "finished_reason=\"length\""),
         0.0
     );
 }
@@ -210,20 +235,68 @@ fn a_request_stopped_by_a_stop_string_finishes_with_reason_stop() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let text = loop {
         let text = llm.metrics().render();
-        if metric(&text, "vllm:request_success", "finished_reason=\"stop\"") == 1.0 {
+        if metric(&text, "slm:request_success", "finished_reason=\"stop\"") == 1.0 {
             break text;
         }
         assert!(Instant::now() < deadline, "no stop recorded in:\n{text}");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(
-        metric(&text, "vllm:request_success", "finished_reason=\"abort\""),
+        metric(&text, "slm:request_success", "finished_reason=\"abort\""),
         0.0
     );
     assert_eq!(
-        metric(&text, "vllm:request_success", "finished_reason=\"length\""),
+        metric(&text, "slm:request_success", "finished_reason=\"length\""),
         0.0
     );
+}
+
+#[test]
+fn the_metrics_prefix_is_a_setting() {
+    let mut llm = AsyncLLM::new(
+        Box::new(Echo),
+        Tokenizer::test_vocab(),
+        &Config {
+            memory_limit_bytes: Some(80 << 20),
+            metrics_prefix: Some("vllm:".into()),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    llm.generate_all(
+        "abcabcabca",
+        SamplingParams {
+            temperature: 0.0,
+            max_tokens: 2,
+            ..SamplingParams::default()
+        },
+    )
+    .unwrap();
+    let text = llm.metrics().render();
+    assert!(text.contains("# TYPE vllm:prompt_tokens counter"), "{text}");
+    assert!(!text.contains("slm:"), "{text}");
+}
+
+#[test]
+fn the_logging_consumer_attaches_at_debug_level_only() {
+    let debug = Config {
+        memory_limit_bytes: Some(80 << 20),
+        log_level: Some(log::LevelFilter::Debug),
+        ..Config::default()
+    }
+    .resolve(&Echo)
+    .unwrap();
+    let core = EngineCore::new(Box::new(Echo), debug).unwrap();
+    assert_eq!(core.num_stat_loggers(), 2);
+
+    let default = Config {
+        memory_limit_bytes: Some(80 << 20),
+        ..Config::default()
+    }
+    .resolve(&Echo)
+    .unwrap();
+    let core = EngineCore::new(Box::new(Echo), default).unwrap();
+    assert_eq!(core.num_stat_loggers(), 1);
 }
 
 #[test]

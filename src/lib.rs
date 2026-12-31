@@ -20,5 +20,5 @@ pub use config::{Config, EngineConfig};
 pub use engine::{AsyncLLM, RequestOutput};
 pub use error::{Error, Result};
 pub use log::LevelFilter;
-pub use metrics::Metrics;
+pub use metrics::{Metrics, RequestTimings};
 pub use sampling::{Rng, SamplingParams};

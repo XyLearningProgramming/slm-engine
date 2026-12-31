@@ -534,18 +534,24 @@ fn a_step_is_logged_only_at_the_debug_level() {
     to_the_end(&mut core, 1);
     assert_eq!(log::max_level(), LevelFilter::Debug);
     let lines = lines.lock().unwrap().clone();
-    let steps = lines
+    let steps: Vec<&String> = lines
         .iter()
         .filter(|line| line.starts_with("step: "))
-        .count();
-    assert!(steps >= 2, "{steps} step lines: {lines:?}");
-    assert_eq!(steps, lines.len());
+        .collect();
+    assert!(steps.len() >= 2, "{} step lines: {lines:?}", steps.len());
     assert!(
-        lines.iter().all(|line| line.contains(", schedule ")
+        steps.iter().all(|line| line.contains(", schedule ")
             && line.contains(" ms, forward ")
             && line.contains(" ms, sample ")),
         "{lines:?}"
     );
+    // The summary stat logger adds its startup line at debug level.
+    let startup = lines
+        .iter()
+        .filter(|line| line.starts_with("engine started: "))
+        .count();
+    assert_eq!(startup, 1, "{lines:?}");
+    assert_eq!(steps.len() + startup, lines.len());
 }
 
 #[test]

@@ -6,8 +6,13 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::engine::FinishReason;
+
+mod logging;
+
+pub use logging::LoggingStatLogger;
 
 // The bucket lists are sized to what this engine measures, not copied from vLLM, whose defaults
 // cover GPU timings (a deployment sets its own there through `custom_histogram_buckets`). The
@@ -64,19 +69,72 @@ impl Histogram {
     }
 }
 
-/// A finished request's intervals, in seconds, as vLLM's `FinishedRequestStats`. An interval
+/// A request's timings so far, as vLLM's `RequestOutput.metrics` carries them. An interval
 /// is `None` when the request never reached its start, as one aborted before its first token.
-pub struct RequestIntervals {
-    /// Finish minus arrival.
-    pub e2e: f64,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTimings {
+    /// Since the request reached the engine.
+    pub e2e: Duration,
+    /// Arrival to the first token.
+    pub time_to_first_token: Option<Duration>,
     /// First scheduled minus queued.
-    pub queue: Option<f64>,
+    pub queue_time: Option<Duration>,
     /// First token minus first scheduled.
-    pub prefill: Option<f64>,
-    /// Last token minus first token.
-    pub decode: Option<f64>,
-    /// Decode over generated tokens less one, as vLLM's `mean_time_per_output_token`.
-    pub time_per_output_token: f64,
+    pub prefill_time: Option<Duration>,
+    /// Latest token minus first token.
+    pub decode_time: Option<Duration>,
+    /// Decode time over generated tokens less one; `None` under two generated tokens.
+    pub time_per_output_token: Option<Duration>,
+}
+
+/// One prefix-cache lookup's reach, in tokens, as vLLM v1's `PrefixCacheStats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub queries: u64,
+    pub hits: u64,
+}
+
+/// The scheduler's state after one step, as vLLM v1's `SchedulerStats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SchedulerStats {
+    pub num_running_reqs: usize,
+    pub num_waiting_reqs: usize,
+    pub kv_cache_usage: f64,
+    pub prefix_cache_stats: PrefixCacheStats,
+}
+
+/// What one step computed, as vLLM v1's `IterationStats`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IterationStats {
+    pub num_prompt_tokens: u64,
+    pub num_cached_tokens: u64,
+    pub num_generation_tokens: u64,
+    pub time_to_first_tokens: Vec<Duration>,
+    pub finished_requests: Vec<FinishedRequestStats>,
+}
+
+/// One finished request, as vLLM v1's `FinishedRequestStats`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedRequestStats {
+    pub finish_reason: FinishReason,
+    pub num_prompt_tokens: usize,
+    pub num_cached_tokens: usize,
+    pub num_generation_tokens: usize,
+    pub timings: RequestTimings,
+}
+
+/// A consumer of the engine's stats, as vLLM v1's `StatLoggerBase` behind its
+/// `StatLoggerManager`. `record` runs once per booked step with that step's scheduler
+/// state and outputs (and once for the `IterationStats` an abort path builds), `log`
+/// runs right after every `record` — a logger with a period emits there, so an idle
+/// engine emits nothing — and `log_engine_initialized` runs once, right after the core
+/// builds its loggers.
+pub trait StatLogger: Send {
+    fn record(&mut self, scheduler: &SchedulerStats, iteration: &IterationStats);
+
+    fn log(&mut self) {}
+
+    fn log_engine_initialized(&mut self) {}
 }
 
 /// Every value one engine keeps, behind one lock.
@@ -123,10 +181,14 @@ impl Values {
     }
 }
 
-/// The metrics of one engine, as vLLM v1's `PrometheusStatLogger` defines them. The core
-/// records on its own thread; any thread may render.
+/// The metrics of one engine, as vLLM v1's `PrometheusStatLogger` defines them. Every name
+/// is the prefix followed by vLLM v1's name. The core records on its own thread; any thread
+/// may render.
 pub struct Metrics {
     model_name: String,
+    /// The prefix before every metric name; `slm:` by default, so this engine and a real
+    /// vLLM scraped into one Prometheus do not collide.
+    prefix: String,
     /// The engine's ordinal in the process, as vLLM's engine index.
     engine: usize,
     values: Mutex<Values>,
@@ -134,68 +196,68 @@ pub struct Metrics {
 
 impl Metrics {
     /// Builds the metrics of one engine and takes its ordinal in the process.
-    pub fn new(model_name: impl Into<String>) -> Self {
+    pub fn new(model_name: impl Into<String>, prefix: impl Into<String>) -> Self {
         static ENGINES: AtomicUsize = AtomicUsize::new(0);
         Self {
             model_name: model_name.into(),
+            prefix: prefix.into(),
             engine: ENGINES.fetch_add(1, Ordering::Relaxed),
             values: Mutex::new(Values::new()),
         }
     }
 
-    /// The scheduler's state after a step, as vLLM's `SchedulerStats`.
-    pub fn record_scheduler(&self, running: usize, waiting: usize, kv_cache_usage: f64) {
-        let mut values = self.values.lock().unwrap();
-        values.num_requests_running = running;
-        values.num_requests_waiting = waiting;
-        values.kv_cache_usage_perc = kv_cache_usage;
+    /// One metric's full name: the prefix followed by vLLM v1's name without `vllm:`.
+    fn name(&self, vllm_name: &str) -> String {
+        format!("{}{}", self.prefix, &vllm_name["vllm:".len()..])
     }
 
-    /// Prompt tokens a request computed and skipped, and the tokens a step sampled, as vLLM's
-    /// `IterationStats`.
-    pub fn record_tokens(&self, prompt: u64, cached: u64, generated: u64) {
+    /// Folds one step's stats into the values, as the `StatLogger` implementation does.
+    pub(crate) fn record_stats(&self, scheduler: &SchedulerStats, iteration: &IterationStats) {
         let mut values = self.values.lock().unwrap();
-        values.prompt_tokens += prompt;
-        values.prompt_tokens_cached += cached;
-        values.generation_tokens += generated;
-    }
-
-    /// One prefix-cache lookup at admission, in tokens, as vLLM's `PrefixCacheStats`.
-    pub fn record_prefix_cache(&self, queries: u64, hits: u64) {
-        let mut values = self.values.lock().unwrap();
-        values.prefix_cache_queries += queries;
-        values.prefix_cache_hits += hits;
-    }
-
-    /// Time to the first token, observed when the first token is produced.
-    pub fn record_time_to_first_token(&self, seconds: f64) {
-        self.values
-            .lock()
-            .unwrap()
-            .time_to_first_token_seconds
-            .observe(seconds);
-    }
-
-    /// One finished request's reason and intervals.
-    pub fn record_finish(&self, reason: FinishReason, intervals: &RequestIntervals) {
-        let mut values = self.values.lock().unwrap();
-        values.request_success[reason_index(reason)] += 1;
-        if let Some(seconds) = intervals.queue {
-            values.request_queue_time_seconds.observe(seconds);
-        }
-        if let Some(seconds) = intervals.prefill {
-            values.request_prefill_time_seconds.observe(seconds);
-        }
-        if let Some(seconds) = intervals.decode {
-            values.request_decode_time_seconds.observe(seconds);
+        values.num_requests_running = scheduler.num_running_reqs;
+        values.num_requests_waiting = scheduler.num_waiting_reqs;
+        values.kv_cache_usage_perc = scheduler.kv_cache_usage;
+        values.prefix_cache_queries += scheduler.prefix_cache_stats.queries;
+        values.prefix_cache_hits += scheduler.prefix_cache_stats.hits;
+        values.prompt_tokens += iteration.num_prompt_tokens;
+        values.prompt_tokens_cached += iteration.num_cached_tokens;
+        values.generation_tokens += iteration.num_generation_tokens;
+        for seconds in &iteration.time_to_first_tokens {
             values
-                .request_inference_time_seconds
-                .observe(intervals.prefill.unwrap_or(0.0) + seconds);
+                .time_to_first_token_seconds
+                .observe(seconds.as_secs_f64());
         }
-        values.e2e_request_latency_seconds.observe(intervals.e2e);
-        values
-            .request_time_per_output_token_seconds
-            .observe(intervals.time_per_output_token);
+        for finished in &iteration.finished_requests {
+            let timings = &finished.timings;
+            values.request_success[reason_index(finished.finish_reason)] += 1;
+            if let Some(seconds) = timings.queue_time {
+                values
+                    .request_queue_time_seconds
+                    .observe(seconds.as_secs_f64());
+            }
+            if let Some(seconds) = timings.prefill_time {
+                values
+                    .request_prefill_time_seconds
+                    .observe(seconds.as_secs_f64());
+            }
+            if let Some(seconds) = timings.decode_time {
+                values
+                    .request_decode_time_seconds
+                    .observe(seconds.as_secs_f64());
+                values.request_inference_time_seconds.observe(
+                    timings.prefill_time.unwrap_or_default().as_secs_f64() + seconds.as_secs_f64(),
+                );
+            }
+            values
+                .e2e_request_latency_seconds
+                .observe(timings.e2e.as_secs_f64());
+            values.request_time_per_output_token_seconds.observe(
+                timings
+                    .time_per_output_token
+                    .unwrap_or_default()
+                    .as_secs_f64(),
+            );
+        }
     }
 
     /// The text exposition format, version 0.0.4, as a Prometheus server scrapes it.
@@ -210,7 +272,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:num_requests_running",
+            &self.name("vllm:num_requests_running"),
             "Number of requests in model execution batches.",
             "gauge",
             values.num_requests_running,
@@ -218,7 +280,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:num_requests_waiting",
+            &self.name("vllm:num_requests_waiting"),
             "Number of requests waiting to be processed.",
             "gauge",
             values.num_requests_waiting,
@@ -226,7 +288,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:kv_cache_usage_perc",
+            &self.name("vllm:kv_cache_usage_perc"),
             "KV-cache usage. 1 means 100 percent usage.",
             "gauge",
             values.kv_cache_usage_perc,
@@ -234,7 +296,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:prompt_tokens",
+            &self.name("vllm:prompt_tokens"),
             "Number of prefill tokens processed.",
             "counter",
             values.prompt_tokens,
@@ -242,7 +304,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:prompt_tokens_cached",
+            &self.name("vllm:prompt_tokens_cached"),
             "Number of cached prompt tokens (local + external).",
             "counter",
             values.prompt_tokens_cached,
@@ -250,7 +312,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:generation_tokens",
+            &self.name("vllm:generation_tokens"),
             "Number of generation tokens processed.",
             "counter",
             values.generation_tokens,
@@ -258,7 +320,7 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:prefix_cache_queries",
+            &self.name("vllm:prefix_cache_queries"),
             "Prefix cache queries, in terms of number of queried tokens.",
             "counter",
             values.prefix_cache_queries,
@@ -266,74 +328,81 @@ impl Metrics {
         metric(
             &mut text,
             &labels,
-            "vllm:prefix_cache_hits",
+            &self.name("vllm:prefix_cache_hits"),
             "Prefix cache hits, in terms of number of cached tokens.",
             "counter",
             values.prefix_cache_hits,
         );
         family(
             &mut text,
-            "vllm:request_success",
+            &self.name("vllm:request_success"),
             "Count of successfully processed requests.",
             "counter",
         );
+        let request_success = self.name("vllm:request_success");
         for (index, reason) in FINISHED_REASONS.iter().enumerate() {
             let _ = writeln!(
                 text,
-                "vllm:request_success{{{labels},finished_reason=\"{reason}\"}} {}",
+                "{request_success}{{{labels},finished_reason=\"{reason}\"}} {}",
                 values.request_success[index]
             );
         }
         histogram(
             &mut text,
             &labels,
-            "vllm:time_to_first_token_seconds",
+            &self.name("vllm:time_to_first_token_seconds"),
             "Histogram of time to first token in seconds.",
             &values.time_to_first_token_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:request_queue_time_seconds",
+            &self.name("vllm:request_queue_time_seconds"),
             "Histogram of time spent in WAITING phase for request.",
             &values.request_queue_time_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:request_prefill_time_seconds",
+            &self.name("vllm:request_prefill_time_seconds"),
             "Histogram of time spent in PREFILL phase for request.",
             &values.request_prefill_time_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:request_decode_time_seconds",
+            &self.name("vllm:request_decode_time_seconds"),
             "Histogram of time spent in DECODE phase for request.",
             &values.request_decode_time_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:request_inference_time_seconds",
+            &self.name("vllm:request_inference_time_seconds"),
             "Histogram of time spent in RUNNING phase for request.",
             &values.request_inference_time_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:e2e_request_latency_seconds",
+            &self.name("vllm:e2e_request_latency_seconds"),
             "Histogram of e2e request latency in seconds.",
             &values.e2e_request_latency_seconds,
         );
         histogram(
             &mut text,
             &labels,
-            "vllm:request_time_per_output_token_seconds",
+            &self.name("vllm:request_time_per_output_token_seconds"),
             "Histogram of time_per_output_token_seconds per request.",
             &values.request_time_per_output_token_seconds,
         );
         text
+    }
+}
+
+impl StatLogger for Metrics {
+    fn record(&mut self, scheduler: &SchedulerStats, iteration: &IterationStats) {
+        self.record_stats(scheduler, iteration);
     }
 }
 
@@ -423,7 +492,7 @@ mod tests {
 
     #[test]
     fn renders_vllm_v1s_names_types_and_labels() {
-        let text = Metrics::new("test model").render();
+        let text = Metrics::new("test model", "vllm:").render();
         for (name, kind) in TYPES {
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{text}");
             assert!(text.contains(&format!("# HELP {name} ")), "{text}");
@@ -451,10 +520,38 @@ mod tests {
     }
 
     #[test]
+    fn the_default_prefix_is_slm() {
+        let text = Metrics::new("m", "slm:").render();
+        for (name, _) in TYPES {
+            assert!(
+                text.contains(&format!("# TYPE slm:{} ", &name["vllm:".len()..])),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("vllm:"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_prefix_renders_bare_names() {
+        let text = Metrics::new("m", "").render();
+        assert!(text.contains("# TYPE num_requests_running gauge"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("num_requests_running{")),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn histograms_are_cumulative_and_end_with_inf() {
-        let metrics = Metrics::new("test");
-        metrics.record_time_to_first_token(0.001);
-        metrics.record_time_to_first_token(100.0);
+        let metrics = Metrics::new("test", "vllm:");
+        metrics.record_stats(
+            &SchedulerStats::default(),
+            &IterationStats {
+                time_to_first_tokens: vec![Duration::from_millis(1), Duration::from_secs(100)],
+                ..IterationStats::default()
+            },
+        );
         let text = metrics.render();
         let buckets: Vec<&str> = text
             .lines()
@@ -486,8 +583,57 @@ mod tests {
     }
 
     #[test]
+    fn records_a_finished_request_through_the_stats() {
+        let metrics = Metrics::new("test", "vllm:");
+        metrics.record_stats(
+            &SchedulerStats::default(),
+            &IterationStats {
+                finished_requests: vec![FinishedRequestStats {
+                    finish_reason: FinishReason::Length,
+                    num_prompt_tokens: 10,
+                    num_cached_tokens: 2,
+                    num_generation_tokens: 3,
+                    timings: RequestTimings {
+                        e2e: Duration::from_secs(9),
+                        time_to_first_token: Some(Duration::from_secs(2)),
+                        queue_time: Some(Duration::from_millis(1)),
+                        prefill_time: Some(Duration::from_secs(2)),
+                        decode_time: Some(Duration::from_secs(7)),
+                        time_per_output_token: Some(Duration::from_secs(3)),
+                    },
+                }],
+                ..IterationStats::default()
+            },
+        );
+        let text = metrics.render();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("vllm:request_success{")
+                    && line.contains("finished_reason=\"length\"")
+                    && line.ends_with(" 1")),
+            "{text}"
+        );
+        // Inference is prefill plus decode; every other interval is its own.
+        for (name, value) in [
+            ("vllm:request_queue_time_seconds", "0.001"),
+            ("vllm:request_prefill_time_seconds", "2"),
+            ("vllm:request_decode_time_seconds", "7"),
+            ("vllm:request_inference_time_seconds", "9"),
+            ("vllm:e2e_request_latency_seconds", "9"),
+            ("vllm:request_time_per_output_token_seconds", "3"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(&format!("{name}_sum{{"))
+                        && line.ends_with(&format!(" {value}"))),
+                "{name} not {value} in:\n{text}"
+            );
+        }
+    }
+
+    #[test]
     fn escapes_label_values() {
-        let text = Metrics::new("a \"b\" \\ c\nd").render();
+        let text = Metrics::new("a \"b\" \\ c\nd", "slm:").render();
         assert!(
             text.contains("model_name=\"a \\\"b\\\" \\\\ c\\nd\""),
             "{text}"
@@ -500,7 +646,7 @@ mod tests {
             metrics
                 .render()
                 .lines()
-                .find(|line| line.starts_with("vllm:num_requests_running{"))
+                .find(|line| line.starts_with("slm:num_requests_running{"))
                 .unwrap()
                 .split("engine=\"")
                 .nth(1)
@@ -511,8 +657,8 @@ mod tests {
                 .parse::<usize>()
                 .unwrap()
         };
-        let first = Metrics::new("a");
-        let second = Metrics::new("b");
+        let first = Metrics::new("a", "slm:");
+        let second = Metrics::new("b", "slm:");
         assert!(engine(&second) > engine(&first));
     }
 }
