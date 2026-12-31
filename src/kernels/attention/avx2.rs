@@ -35,7 +35,7 @@ pub(super) unsafe fn pack_f16(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-/// Packs `src` in llama.cpp's `q4_0` layout, byte-identical to the scalar packing: the same
+/// Packs `src` in groups of 16, byte-identical to the scalar packing with the same
 /// scale, the same truncation toward zero of `x * id + 8.5`, and the same clamp at 15. The
 /// maximum keeps the earliest of equal values, as the reference's strict comparison does.
 #[target_feature(enable = "avx2,fma,f16c")]

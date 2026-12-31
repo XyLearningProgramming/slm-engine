@@ -2,7 +2,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFormat {
     F16,
-    /// llama.cpp's `q4_0`: 16 values in 10 bytes — a 16-bit scale then 16 four-bit values,
+    /// An engine-specific group of 16 values in 10 bytes with a 16-bit scale then 16 four-bit values,
     /// value `j` in the low nibble of byte `j` and value `j + 8` in its high nibble, a value
     /// reading back as `(nibble - 8) * scale`.
     Q4,

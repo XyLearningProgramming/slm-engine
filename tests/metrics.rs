@@ -10,12 +10,17 @@ use slm_engine::models::Model;
 use slm_engine::models::ModelInfo;
 use slm_engine::sampling::SamplingParams;
 use slm_engine::tokenizer::Tokenizer;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use std::time::Instant;
 
 /// A model that echoes the token each step reads last, so a greedy request repeats its final
 /// prompt token forever.
-struct Echo;
+#[derive(Default)]
+struct Echo {
+    resume_decode: Option<Receiver<()>>,
+    sampled: bool,
+}
 
 impl Model for Echo {
     fn info(&self) -> ModelInfo {
@@ -38,6 +43,12 @@ impl Model for Echo {
     }
 
     fn forward(&mut self, ctx: &ForwardContext, _: &mut CacheStore<'_>, logits: &mut [f32]) {
+        if self.sampled
+            && let Some(resume) = self.resume_decode.take()
+        {
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.sampled |= !ctx.logits_indices.is_empty();
         for (row, &i) in logits
             .as_chunks_mut::<4>()
             .0
@@ -50,8 +61,12 @@ impl Model for Echo {
 }
 
 fn engine() -> AsyncLLM {
+    engine_with(Echo::default())
+}
+
+fn engine_with(model: Echo) -> AsyncLLM {
     AsyncLLM::new(
-        Box::new(Echo),
+        Box::new(model),
         Tokenizer::test_vocab(),
         &Config {
             max_num_batched_tokens: Some(8),
@@ -173,7 +188,12 @@ fn two_requests_sharing_a_prefix_record_the_vllm_v1_metrics() {
 
 #[test]
 fn an_aborted_request_finishes_with_reason_abort() {
-    let mut llm = engine();
+    // The collector can coalesce every sample before the first read.
+    let (resume, paused) = channel();
+    let mut llm = engine_with(Echo {
+        resume_decode: Some(paused),
+        ..Echo::default()
+    });
     let reader = llm
         .add_request(
             "abcabcabca",
@@ -186,6 +206,7 @@ fn an_aborted_request_finishes_with_reason_abort() {
         .unwrap();
     assert!(!llm.get(&reader).unwrap().finished);
     llm.abort(&[reader.request_id()]);
+    resume.send(()).unwrap();
     assert!(llm.get(&reader).unwrap().finished);
 
     // The front end answers the reader before the core books the abort, so it may take a
@@ -254,7 +275,7 @@ fn a_request_stopped_by_a_stop_string_finishes_with_reason_stop() {
 #[test]
 fn the_metrics_prefix_is_a_setting() {
     let mut llm = AsyncLLM::new(
-        Box::new(Echo),
+        Box::<Echo>::default(),
         Tokenizer::test_vocab(),
         &Config {
             memory_limit_bytes: Some(80 << 20),
@@ -284,18 +305,18 @@ fn the_logging_consumer_attaches_at_debug_level_only() {
         log_level: Some(log::LevelFilter::Debug),
         ..Config::default()
     }
-    .resolve(&Echo)
+    .resolve(&Echo::default())
     .unwrap();
-    let core = EngineCore::new(Box::new(Echo), debug).unwrap();
+    let core = EngineCore::new(Box::<Echo>::default(), debug).unwrap();
     assert_eq!(core.num_stat_loggers(), 2);
 
     let default = Config {
         memory_limit_bytes: Some(80 << 20),
         ..Config::default()
     }
-    .resolve(&Echo)
+    .resolve(&Echo::default())
     .unwrap();
-    let core = EngineCore::new(Box::new(Echo), default).unwrap();
+    let core = EngineCore::new(Box::<Echo>::default(), default).unwrap();
     assert_eq!(core.num_stat_loggers(), 1);
 }
 
@@ -306,7 +327,7 @@ fn default_engines_log_nothing() {
         memory_limit_bytes: Some(80 << 20),
         ..Config::default()
     }
-    .resolve(&Echo)
+    .resolve(&Echo::default())
     .unwrap();
     assert!(config.log_level < log::LevelFilter::Debug);
 }

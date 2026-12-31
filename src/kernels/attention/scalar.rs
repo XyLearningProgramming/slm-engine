@@ -177,7 +177,7 @@ pub(super) fn attend_f16(
     }
 }
 
-/// The 4-bit packing, llama.cpp's `quantize_row_q4_0_ref`: per 16 values, the scale is the
+/// Uses the rounding of llama.cpp's `quantize_row_q4_0_ref` in groups of 16. The scale is the
 /// signed maximum over -8, and value `j` and value `j + 8` share byte `j`.
 pub(super) fn pack_q4(dst: &mut [u8], src: &[f32]) {
     let blocks = src.len() / 16;
