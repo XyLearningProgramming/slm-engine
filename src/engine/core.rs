@@ -436,8 +436,12 @@ impl EngineCore {
         let sequence = &mut self.sequences[index];
         if sequence.in_flight > 0
             || !sequence.status.finished()
-            || self.cache.held_for_save(sequence.request_id)
+            || self.scheduler.held_for_load(sequence.request_id)
         {
+            return;
+        }
+        if self.cache.held_for_save(sequence.request_id) {
+            self.cache.keep_save_sources(sequence);
             return;
         }
         if self.admission.release(sequence.request_id) {
@@ -459,8 +463,10 @@ impl EngineCore {
             if !self.in_flight.is_empty() {
                 return Ok(false);
             }
-            if !self.connector.has_pending_saves() {
-                if output.waiting_for_connector {
+            let transfers =
+                self.connector.has_pending_saves() || self.scheduler.has_pending_loads();
+            if !transfers || !self.connector.needs_worker() {
+                if transfers || output.waiting_for_connector {
                     // Connectors are polled. Avoid spinning when the lookup is the only work.
                     std::thread::sleep(Duration::from_millis(1));
                     return Ok(false);
@@ -572,6 +578,15 @@ impl EngineCore {
             &output.dropped,
             &mut self.cache,
         );
+        for load in self.connector.get_finished() {
+            let index = self.scheduler.finish_load(
+                load.request_id,
+                load.success,
+                &mut self.sequences,
+                &mut self.cache,
+            )?;
+            self.release_if_idle(index);
+        }
         for request_id in self.connector.saves_done(&output.stored) {
             if let Some(index) = self.cache.release_save(request_id) {
                 self.release_if_idle(index);

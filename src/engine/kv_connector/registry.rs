@@ -14,6 +14,7 @@ fn registry() -> &'static Mutex<HashMap<&'static str, ConnectorFactory>> {
     REGISTRY.get_or_init(|| {
         let mut registry: HashMap<&'static str, ConnectorFactory> = HashMap::new();
         registry.insert("memory_store", MemoryStore::build);
+        registry.insert("local_ssd", super::local_ssd::build);
         Mutex::new(registry)
     })
 }
