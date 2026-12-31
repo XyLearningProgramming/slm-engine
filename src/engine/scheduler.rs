@@ -8,6 +8,7 @@ use crate::error::Error;
 use crate::error::Result;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 /// One scheduled sequence in a batch. A position at or past `known` reads the token the step
 /// before samples.
@@ -49,6 +50,10 @@ pub struct SchedulerOutput {
     pub preempted: Vec<usize>,
     /// A connector lookup needs another poll, even if no batch can run yet.
     pub waiting_for_connector: bool,
+    /// Tokens the prefix cache was queried for at admission, and the tokens it was holding, as
+    /// vLLM's `PrefixCacheStats` records them.
+    pub prefix_cache_queries: usize,
+    pub prefix_cache_hits: usize,
 }
 
 /// Orders sequences over steps, as the vLLM v1 scheduler does: running sequences come first in
@@ -130,6 +135,20 @@ impl Scheduler {
             seq.loading_from.is_some()
                 && seq.block_hashes[seq.num_computed_tokens / seq.block_size - 1] == hash
         })
+    }
+
+    pub fn num_running(&self) -> usize {
+        self.running.len()
+    }
+
+    pub fn num_waiting(&self, sequences: &[Sequence]) -> usize {
+        self.waiting.len()
+            + self.loaded.len()
+            + self
+                .loading
+                .values()
+                .filter(|&&i| !sequences[i].is_finished())
+                .count()
     }
 
     /// Running sequences come first in arrival order, then waiting ones are admitted, all within
@@ -229,6 +248,11 @@ impl Scheduler {
                 if !cache.admit(seq, hits, external) {
                     break;
                 }
+                // Count the first admission, before an async load can yield its slot.
+                if seq.status != SequenceStatus::Preempted && !seq.load_failed {
+                    output.prefix_cache_queries += seq.tokens();
+                    output.prefix_cache_hits += local;
+                }
                 self.waiting.remove(deferred);
                 seq.shared_prefix_boundary = junction;
                 if external > 0 {
@@ -275,6 +299,9 @@ impl Scheduler {
             let seq = &mut sequences[entry.index];
             debug_assert_eq!(seq.request_id, entry.request_id);
             debug_assert_eq!(seq.steps, entry.step);
+            if seq.first_scheduled.is_none() {
+                seq.first_scheduled = Some(Instant::now());
+            }
             seq.in_flight += 1;
             seq.tokens_ahead += entry.count;
             seq.sampling_in_flight += usize::from(entry.samples());

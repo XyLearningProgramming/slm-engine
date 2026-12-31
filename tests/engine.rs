@@ -296,6 +296,7 @@ fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run(
                     request_id: id,
                     prompt_token_ids: tokens,
                     params: greedy(3),
+                    arrival: std::time::Instant::now(),
                 })
                 .unwrap();
         }
@@ -524,6 +525,7 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
             request_id: id,
             prompt_token_ids: prompt.clone(),
             params: greedy(5),
+            arrival: std::time::Instant::now(),
         })
         .unwrap();
         let mut tokens = Vec::new();
@@ -551,6 +553,7 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
                 request_id: id,
                 prompt_token_ids: prompt.clone(),
                 params: greedy(5),
+                arrival: std::time::Instant::now(),
             })
             .unwrap();
     }

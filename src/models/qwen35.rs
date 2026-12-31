@@ -23,6 +23,8 @@ pub const MODEL_QWEN3_5_0_8B: &str =
     "unsloth/Qwen3.5-0.8B-GGUF@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0:Qwen3.5-0.8B-Q4_K_M.gguf";
 
 pub struct Qwen35Config {
+    /// The model's own name, from `general.name`, which the metrics report.
+    pub name: String,
     pub block_count: u32,
     pub context_length: u32,
     pub embedding_length: u32,
@@ -48,6 +50,7 @@ pub struct Qwen35Config {
 impl Qwen35Config {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         Ok(Self {
+            name: gguf.string("general.name").unwrap_or("qwen35").to_owned(),
             block_count: gguf.u32("qwen35.block_count")?,
             context_length: gguf.u32("qwen35.context_length")?,
             embedding_length: gguf.u32("qwen35.embedding_length")?,
@@ -332,6 +335,7 @@ impl Qwen35 {
 impl Model for Qwen35 {
     fn info(&self) -> ModelInfo {
         ModelInfo {
+            name: self.config.name.clone(),
             context_length: self.config.context_length,
             eos_token_id: self.config.eos_token_id,
             vocab_size: self.embed.vocab_size() as u32,

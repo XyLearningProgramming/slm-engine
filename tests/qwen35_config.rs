@@ -28,6 +28,7 @@ fn reads_the_qwen35_model_config() {
     assert_eq!(config.ssm_inner_size, 2048);
     assert_eq!(config.full_attention_interval, 4);
     assert_eq!(config.eos_token_id, 248046);
+    assert_eq!(config.name, "Qwen3.5-0.8B");
 
     assert_eq!(gguf.tensors().len(), 320);
 }

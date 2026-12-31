@@ -160,6 +160,12 @@ impl KVCacheManager {
         self.coordinator.num_cached()
     }
 
+    /// Blocks in use over all blocks, as vLLM's `KVCacheManager.usage`: only what live
+    /// requests hold; blocks only checkpoints hold count as free, as vLLM's cached blocks do.
+    pub fn usage(&self) -> f64 {
+        self.coordinator.usage()
+    }
+
     /// Releases blocks by id: a key/value table, or the kept pages a request borrowed.
     pub fn free(&mut self, blocks: &[u32]) {
         self.coordinator.release_blocks(blocks);

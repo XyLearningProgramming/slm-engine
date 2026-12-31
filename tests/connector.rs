@@ -29,6 +29,7 @@ struct MockModel;
 impl Model for MockModel {
     fn info(&self) -> ModelInfo {
         ModelInfo {
+            name: "mock".into(),
             context_length: 1024,
             eos_token_id: u32::MAX,
             vocab_size: VOCAB as u32,
@@ -134,6 +135,7 @@ fn request(id: u64, prompt: Vec<u32>) -> EngineCoreRequest {
             max_tokens: 2,
             ..SamplingParams::default()
         },
+        arrival: std::time::Instant::now(),
     }
 }
 
@@ -532,12 +534,24 @@ fn a_step_is_logged_only_at_the_debug_level() {
     to_the_end(&mut core, 1);
     assert_eq!(log::max_level(), LevelFilter::Debug);
     let lines = lines.lock().unwrap().clone();
-    let steps = lines
+    let steps: Vec<&String> = lines
         .iter()
         .filter(|line| line.starts_with("step: "))
+        .collect();
+    assert!(steps.len() >= 2, "{} step lines: {lines:?}", steps.len());
+    assert!(
+        steps.iter().all(|line| line.contains(", schedule ")
+            && line.contains(" ms, forward ")
+            && line.contains(" ms, sample ")),
+        "{lines:?}"
+    );
+    // The summary stat logger adds its startup line at debug level.
+    let startup = lines
+        .iter()
+        .filter(|line| line.starts_with("engine started: "))
         .count();
-    assert!(steps >= 2, "{steps} step lines: {lines:?}");
-    assert_eq!(steps, lines.len());
+    assert_eq!(startup, 1, "{lines:?}");
+    assert_eq!(steps.len() + startup, lines.len());
 }
 
 #[test]
@@ -786,6 +800,10 @@ fn an_async_load_yields_the_forward_slot_and_holds_its_blocks_even_on_abort() {
                 engine.abort_requests(&[1]);
             }
             assert!(engine.add_request(request(1, vec![3])).is_err());
+            let waiting = if abort { " 0" } else { " 1" };
+            assert!(engine.metrics().render().lines().any(|line| {
+                line.starts_with("slm:num_requests_waiting{") && line.ends_with(waiting)
+            }));
         }
         assert!(engine.has_requests());
         assert!(engine.step().unwrap().outputs.is_empty());
@@ -797,6 +815,10 @@ fn an_async_load_yields_the_forward_slot_and_holds_its_blocks_even_on_abort() {
             let mut cold = core(16, None, false);
             cold.add_request(request(1, vec![1; 5])).unwrap();
             assert_eq!(to_the_end(&mut engine, 1), to_the_end(&mut cold, 1));
+            // Five queried tokens plus one, even after the failed read and retry.
+            assert!(engine.metrics().render().lines().any(|line| {
+                line.starts_with("slm:prefix_cache_queries{") && line.ends_with(" 6")
+            }));
         }
         assert!(!engine.has_requests());
     }

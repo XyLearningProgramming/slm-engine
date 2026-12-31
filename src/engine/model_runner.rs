@@ -4,6 +4,8 @@ use crate::engine::KVBytes;
 use crate::engine::KVCacheManager;
 use crate::engine::StatePage;
 use crate::kernels::ThreadPool;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::engine::context::ForwardContext;
 use crate::engine::kv_connector::ConnectorMeta;
@@ -194,6 +196,9 @@ pub struct ExecutorOutput {
     pub dropped: Vec<usize>,
     /// Finished requests whose save sources the connector no longer needs.
     pub stored: Vec<u64>,
+    /// How long the model's forward and the sampling each took.
+    pub forward: Duration,
+    pub sample: Duration,
 }
 
 /// One copy of the model and the cache bytes it runs on, as vLLM v1's model runner on the
@@ -294,7 +299,7 @@ impl ModelRunner {
     }
 
     pub fn info(&self) -> ModelInfo {
-        self.info
+        self.info.clone()
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -325,6 +330,8 @@ impl ModelRunner {
             samples: Vec::with_capacity(batch.rules.len()),
             dropped: Vec::new(),
             stored: Vec::new(),
+            forward: Duration::ZERO,
+            sample: Duration::ZERO,
         };
         let mut rules = batch.rules.iter();
         let mut rows = Vec::with_capacity(batch.rules.len());
@@ -383,6 +390,7 @@ impl ModelRunner {
         let vocab = self.info.vocab_size as usize;
         self.logits.clear();
         self.logits.resize(step.logits_indices.len() * vocab, 0.0);
+        let forward_started = Instant::now();
         self.pool.install(|| {
             self.model.forward(
                 &ForwardContext {
@@ -401,10 +409,12 @@ impl ModelRunner {
                 &mut self.logits,
             )
         });
+        output.forward = forward_started.elapsed();
         if let Some(worker) = &mut self.worker {
             worker.poll_loads(&mut self.bytes)?;
             output.stored = worker.wait_for_save(&self.bytes)?;
         }
+        let sample_started = Instant::now();
         for (row, (entry, rule, mut rng)) in rows.into_iter().enumerate() {
             let token =
                 sample_with_temperature(self.logits(row), rule.params.temperature, &mut rng)?;
@@ -427,6 +437,7 @@ impl ModelRunner {
                 rng,
             });
         }
+        output.sample = sample_started.elapsed();
         self.previous.clone_from(&output.samples);
         Ok(output)
     }

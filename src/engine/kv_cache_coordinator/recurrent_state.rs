@@ -65,6 +65,16 @@ impl RecurrentStateManager {
         self.blocks_per_page
     }
 
+    /// The pool blocks that only checkpoints hold: no live sequence reads them. vLLM's free
+    /// queue holds its cached blocks the same way, so usage counts them as free.
+    pub(super) fn num_checkpoint_blocks(&self, pool: &BlockPool) -> usize {
+        self.checkpoints
+            .values()
+            .flat_map(|checkpoint| checkpoint.pages.iter().flatten())
+            .filter(|&&id| pool.ref_count(id) == 1)
+            .count()
+    }
+
     /// Only the state at the end of the prefix is needed, so search backwards.
     pub(super) fn find_longest_cache_hit(&self, hashes: &[BlockHash]) -> usize {
         if self.is_empty() {

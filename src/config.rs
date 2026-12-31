@@ -84,6 +84,8 @@ pub struct Config {
     pub kv_connector: Option<String>,
     /// Enables the local_ssd connector. Cannot be combined with another connector.
     pub local_ssd: Option<LocalSsdConfig>,
+    /// The prefix before every metric name, with vLLM v1's name after it. Default: `slm:`.
+    pub metrics_prefix: Option<String>,
     /// The level the engine logs at. Default: none, which leaves logging to the program.
     pub log_level: Option<LevelFilter>,
 }
@@ -96,6 +98,7 @@ pub struct EngineConfig {
     pub kv_connector: Option<String>,
     /// Enables the local_ssd connector. Cannot be combined with another connector.
     pub local_ssd: Option<LocalSsdConfig>,
+    pub metrics_prefix: String,
     pub log_level: LevelFilter,
 }
 
@@ -215,6 +218,15 @@ impl Config {
             ));
         }
         let log_level = self.log_level.unwrap_or(LevelFilter::Warn);
+        let metrics_prefix = self.metrics_prefix.clone().unwrap_or_else(|| "slm:".into());
+        if !metrics_prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        {
+            return Err(Error::Config(format!(
+                "metrics_prefix `{metrics_prefix}` holds a character outside letters, digits, `_` and `:`"
+            )));
+        }
         let long_prefill_token_threshold = self
             .long_prefill_token_threshold
             .unwrap_or(DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD);
@@ -329,6 +341,7 @@ impl Config {
             num_threads,
             kv_connector,
             local_ssd: self.local_ssd.clone(),
+            metrics_prefix,
             log_level,
             cache,
             scheduler: SchedulerConfig {
@@ -360,6 +373,7 @@ mod tests {
 
     fn info() -> ModelInfo {
         ModelInfo {
+            name: "fake".into(),
             context_length: 262_144,
             eos_token_id: 248_046,
             vocab_size: 248_320,
@@ -401,7 +415,7 @@ mod tests {
 
     impl Model for Fake {
         fn info(&self) -> ModelInfo {
-            self.0
+            self.0.clone()
         }
 
         fn cache_specs(&self) -> Vec<CacheSpec> {
@@ -461,6 +475,7 @@ mod tests {
         // A model small enough that the 64 MiB runtime allowance decides the pool.
         let tiny = Fake(
             ModelInfo {
+                name: "tiny".into(),
                 context_length: 8192,
                 eos_token_id: 3,
                 vocab_size: 16,
@@ -582,6 +597,37 @@ mod tests {
                 .unwrap()
                 .cache
                 .enable_mamba_shared_prefix_checkpoint
+        );
+    }
+
+    #[test]
+    fn refuses_a_metric_prefix_outside_the_name_alphabet() {
+        let config = Config {
+            metrics_prefix: Some("slm-".into()),
+            ..one_gibibyte()
+        };
+        assert_eq!(
+            resolve(&config).err().unwrap().to_string(),
+            "config: metrics_prefix `slm-` holds a character outside letters, digits, `_` and `:`"
+        );
+        assert_eq!(resolve(&one_gibibyte()).unwrap().metrics_prefix, "slm:");
+        assert_eq!(
+            resolve(&Config {
+                metrics_prefix: Some("vllm:".into()),
+                ..one_gibibyte()
+            })
+            .unwrap()
+            .metrics_prefix,
+            "vllm:"
+        );
+        assert_eq!(
+            resolve(&Config {
+                metrics_prefix: Some(String::new()),
+                ..one_gibibyte()
+            })
+            .unwrap()
+            .metrics_prefix,
+            ""
         );
     }
 

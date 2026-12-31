@@ -21,8 +21,10 @@ pub trait Model: Send {
     fn forward(&mut self, ctx: &ForwardContext, caches: &mut CacheStore<'_>, logits: &mut [f32]);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
+    /// The model's own name, the file's `general.name`.
+    pub name: String,
     pub context_length: u32,
     pub eos_token_id: u32,
     pub vocab_size: u32,
