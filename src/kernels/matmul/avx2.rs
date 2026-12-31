@@ -1,13 +1,10 @@
 //! The AVX2 dots behind `kernels::matmul`. Everything here compiles only on x86_64, where the
 //! intrinsics exist; the functions run only under `Isa::Avx2` (see `rows.rs`).
 //!
-//! The scalar dots keep one f32 lane per value position modulo 8, so the integer kernels cannot
-//! use llama.cpp's lane structure, which mixes several residues in one 32-bit lane. Instead each
-//! 32-value chunk is permuted so `maddubs` pairs value `m` with value `m + 8` (same residue),
-//! and `interleave_pairs` folds the two 16-value halves so every 32-bit lane of the final
-//! `madd` holds exactly one of the scalar path's lanes. The integer sums are exact, so equality
-//! with the scalar result is decided by the float epilogue, which mirrors the scalar path: no
-//! fused multiply-add, the minimum term per super-block in scalar code, and the eight lanes
+//! The integer kernels follow llama.cpp's AVX2 kernels (commit 3aac6b71) exactly: one 32-bit
+//! lane per four consecutive values of each 32-value chunk, no residue shuffles. The float
+//! epilogue differs from llama.cpp so the scalar reference can reproduce the result bit for bit:
+//! no fused multiply-add, the minimum term per super-block in scalar code, and the eight lanes
 //! folded in lane order at the end.
 
 use core::arch::x86_64::*;
@@ -21,25 +18,6 @@ use crate::kernels::formats::f16_at;
 use crate::kernels::formats::scale_min_k4;
 use crate::weights::Quant;
 
-/// Byte `2m` of each 16-value half holds value `m` and byte `2m + 1` holds value `m + 8`, so
-/// every `maddubs` lane holds one residue class modulo 8.
-const PAIR_MASK: [u8; 32] = [
-    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, //
-    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
-];
-
-/// Lays the two 16-value halves of a chunk's `maddubs` result as alternating 16-bit lanes, so
-/// the following `madd` pairs sub-block A's lane `k` with sub-block B's lane `k` in one 32-bit
-/// lane: exactly the scalar path's lane `k`.
-fn interleave_pairs(p: __m256i) -> __m256i {
-    // SAFETY: register permutation, no memory access.
-    unsafe {
-        let a = _mm256_permute4x64_epi64(p, 0x54);
-        let b = _mm256_permute4x64_epi64(p, 0xFE);
-        _mm256_unpacklo_epi16(a, b)
-    }
-}
-
 /// Adds the eight f32 lanes to `sumf` in lane order, as the scalar path folds its lane array.
 fn fold_lanes(acc: __m256, mut sumf: f32) -> f32 {
     let mut lanes = [0.0f32; 8];
@@ -51,27 +29,13 @@ fn fold_lanes(acc: __m256, mut sumf: f32) -> f32 {
     sumf
 }
 
-/// Horizontally adds eight f32 lanes; llama.cpp's `hsum_float_8`. The Q8_0 sums it folds are
-/// integers below 2^24, so the additions are exact regardless of order.
-fn hsum_float_8(x: __m256) -> f32 {
-    // SAFETY: register arithmetic, no memory access.
-    unsafe {
-        let mut res = _mm256_extractf128_ps(x, 1);
-        res = _mm_add_ps(res, _mm256_castps256_ps128(x));
-        res = _mm_add_ps(res, _mm_movehl_ps(res, res));
-        res = _mm_add_ss(res, _mm_movehdup_ps(res));
-        _mm_cvtss_f32(res)
-    }
-}
-
-/// The Q4_K row dot on AVX2, adapted from llama.cpp's `ggml_vec_dot_q4_K_q8_K`.
+/// The Q4_K row dot on AVX2, llama.cpp's `ggml_vec_dot_q4_K_q8_K`.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn q4_k(row: &[u8], y: &Q8K) -> f32 {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let bytes = Quant::Q4K.block_bytes();
         let m4 = _mm256_set1_epi8(0xF);
-        let pair = _mm256_loadu_si256(PAIR_MASK.as_ptr() as *const __m256i);
         let mut acc = _mm256_setzero_ps();
         let mut sumf = 0.0f32;
         for (ib, b) in row.chunks_exact(bytes).enumerate() {
@@ -79,26 +43,18 @@ pub(super) unsafe fn q4_k(row: &[u8], y: &Q8K) -> f32 {
             let d = f16_at(b, 0) * y.d[ib];
             let dmin = f16_at(b, 2) * y.d[ib];
             let mut sumi = _mm256_setzero_si256();
-            for g in 0..4 {
-                let pbits = _mm256_shuffle_epi8(
-                    _mm256_loadu_si256(b[16 + 32 * g..].as_ptr() as *const __m256i),
-                    pair,
-                );
-                for half in 0..2 {
-                    let c = 2 * g + half;
-                    let q4 = if half == 0 {
-                        _mm256_and_si256(pbits, m4)
-                    } else {
-                        _mm256_and_si256(_mm256_srli_epi16(pbits, 4), m4)
-                    };
-                    let qy = _mm256_shuffle_epi8(
-                        _mm256_loadu_si256(y.qs[ib * QK_K + 32 * c..].as_ptr() as *const __m256i),
-                        pair,
-                    );
-                    let p16 = _mm256_maddubs_epi16(q4, qy);
-                    let scale = _mm256_set1_epi16(scale_min_k4(&scales, c).0 as i16);
-                    sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(scale, interleave_pairs(p16)));
-                }
+            for j in 0..4 {
+                let scale_l = _mm256_set1_epi16(scale_min_k4(&scales, 2 * j).0 as i16);
+                let scale_h = _mm256_set1_epi16(scale_min_k4(&scales, 2 * j + 1).0 as i16);
+                let q4bits = _mm256_loadu_si256(b[16 + 32 * j..].as_ptr() as *const __m256i);
+                let q4l = _mm256_and_si256(q4bits, m4);
+                let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+                let q8l = _mm256_loadu_si256(y.qs[ib * QK_K + 64 * j..].as_ptr() as *const __m256i);
+                let p16l = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(q4l, q8l));
+                let q8h =
+                    _mm256_loadu_si256(y.qs[ib * QK_K + 64 * j + 32..].as_ptr() as *const __m256i);
+                let p16h = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(q4h, q8h));
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
             }
             let vd = _mm256_set1_ps(d);
             acc = _mm256_add_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(sumi)), acc);
@@ -109,43 +65,44 @@ pub(super) unsafe fn q4_k(row: &[u8], y: &Q8K) -> f32 {
     }
 }
 
-/// The Q5_K row dot on AVX2, adapted from llama.cpp's `ggml_vec_dot_q5_K_q8_K`.
+/// The Q5_K row dot on AVX2, llama.cpp's `ggml_vec_dot_q5_K_q8_K`.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn q5_k(row: &[u8], y: &Q8K) -> f32 {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let bytes = Quant::Q5K.block_bytes();
         let m4 = _mm256_set1_epi8(0xF);
+        let mone = _mm256_set1_epi8(1);
         let zero = _mm256_setzero_si256();
-        let pair = _mm256_loadu_si256(PAIR_MASK.as_ptr() as *const __m256i);
         let mut acc = _mm256_setzero_ps();
         let mut sumf = 0.0f32;
         for (ib, b) in row.chunks_exact(bytes).enumerate() {
             let scales: [u8; 12] = b[4..16].try_into().unwrap();
             let d = f16_at(b, 0) * y.d[ib];
             let dmin = f16_at(b, 2) * y.d[ib];
-            let qh = _mm256_loadu_si256(b[16..].as_ptr() as *const __m256i);
+            let hbits = _mm256_loadu_si256(b[16..].as_ptr() as *const __m256i);
+            let mut hmask = mone;
             let mut sumi = _mm256_setzero_si256();
-            for g in 0..4 {
-                let bits = _mm256_loadu_si256(b[48 + 32 * g..].as_ptr() as *const __m256i);
+            for j in 0..4 {
+                let q5bits = _mm256_loadu_si256(b[48 + 32 * j..].as_ptr() as *const __m256i);
                 for half in 0..2 {
-                    let c = 2 * g + half;
+                    let scale = _mm256_set1_epi16(scale_min_k4(&scales, 2 * j + half).0 as i16);
                     let nib = if half == 0 {
-                        _mm256_and_si256(bits, m4)
+                        _mm256_and_si256(q5bits, m4)
                     } else {
-                        _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4)
+                        _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4)
                     };
-                    let high = _mm256_and_si256(qh, _mm256_set1_epi8((1u8 << c) as i8));
+                    // llama.cpp's ((hbits & hmask) >> bit) << 4, as the byte value it produces
+                    let high = _mm256_and_si256(hbits, hmask);
                     let sixteen =
                         _mm256_andnot_si256(_mm256_cmpeq_epi8(high, zero), _mm256_set1_epi8(16));
-                    let q5 = _mm256_shuffle_epi8(_mm256_add_epi8(nib, sixteen), pair);
-                    let qy = _mm256_shuffle_epi8(
-                        _mm256_loadu_si256(y.qs[ib * QK_K + 32 * c..].as_ptr() as *const __m256i),
-                        pair,
+                    let q5 = _mm256_add_epi8(nib, sixteen);
+                    hmask = _mm256_slli_epi16(hmask, 1);
+                    let q8 = _mm256_loadu_si256(
+                        y.qs[ib * QK_K + 64 * j + 32 * half..].as_ptr() as *const __m256i
                     );
-                    let p16 = _mm256_maddubs_epi16(q5, qy);
-                    let scale = _mm256_set1_epi16(scale_min_k4(&scales, c).0 as i16);
-                    sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(scale, interleave_pairs(p16)));
+                    let p16 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(q5, q8));
+                    sumi = _mm256_add_epi32(sumi, p16);
                 }
             }
             let vd = _mm256_set1_ps(d);
@@ -157,7 +114,8 @@ pub(super) unsafe fn q5_k(row: &[u8], y: &Q8K) -> f32 {
     }
 }
 
-/// The Q6_K row dot on AVX2, adapted from llama.cpp's `ggml_vec_dot_q6_K_q8_K`.
+/// The Q6_K row dot on AVX2, llama.cpp's `ggml_vec_dot_q6_K_q8_K`: the values enter as raw 6-bit
+/// integers and the -32 offset is carried by the block sums of the activations.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn q6_k(row: &[u8], y: &Q8K) -> f32 {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
@@ -165,75 +123,66 @@ pub(super) unsafe fn q6_k(row: &[u8], y: &Q8K) -> f32 {
         let bytes = Quant::Q6K.block_bytes();
         let m3 = _mm256_set1_epi8(3);
         let m15 = _mm256_set1_epi8(15);
-        let pair = _mm256_loadu_si256(PAIR_MASK.as_ptr() as *const __m256i);
         let mut acc = _mm256_setzero_ps();
-        let sumf = 0.0f32;
         for (ib, b) in row.chunks_exact(bytes).enumerate() {
             let d = f16_at(b, 208) * y.d[ib];
+            let scales = _mm_loadu_si128(b[192..].as_ptr() as *const __m128i);
+            let scales_16 = _mm256_cvtepi8_epi16(scales);
             let mut sumi = _mm256_setzero_si256();
             for h in 0..2 {
-                let qh = _mm256_loadu_si256(b[128 + 32 * h..].as_ptr() as *const __m256i);
-                let planes = [
-                    _mm256_and_si256(qh, m3),
-                    _mm256_and_si256(_mm256_srli_epi16(qh, 2), m3),
-                    _mm256_and_si256(_mm256_srli_epi16(qh, 4), m3),
-                    _mm256_and_si256(_mm256_srli_epi16(qh, 6), m3),
-                ];
+                let q4bits1 = _mm256_loadu_si256(b[64 * h..].as_ptr() as *const __m256i);
+                let q4bits2 = _mm256_loadu_si256(b[64 * h + 32..].as_ptr() as *const __m256i);
+                let q4bits_h = _mm256_loadu_si256(b[128 + 32 * h..].as_ptr() as *const __m256i);
+                let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m3), 4);
+                let q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, _mm256_set1_epi8(12)), 2);
+                let q4h_2 = _mm256_and_si256(q4bits_h, _mm256_set1_epi8(48));
+                let q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bits_h, _mm256_set1_epi8(-64)), 2);
+                let q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
+                let q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
+                let q4_2 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
+                let q4_3 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
+                let q4 = [q4_0, q4_1, q4_2, q4_3];
                 for g in 0..4 {
-                    let c = 4 * h + g;
-                    let bits =
-                        _mm256_loadu_si256(b[64 * h + 32 * (g % 2)..].as_ptr() as *const __m256i);
-                    let nib = if g < 2 {
-                        _mm256_and_si256(bits, m15)
-                    } else {
-                        _mm256_and_si256(_mm256_srli_epi16(bits, 4), m15)
-                    };
-                    let raw = _mm256_or_si256(nib, _mm256_slli_epi16(planes[g], 4));
-                    let q6 = _mm256_sub_epi8(raw, _mm256_set1_epi8(32));
-                    let pq6 = _mm256_shuffle_epi8(q6, pair);
-                    let qy = _mm256_shuffle_epi8(
-                        _mm256_loadu_si256(y.qs[ib * QK_K + 32 * c..].as_ptr() as *const __m256i),
-                        pair,
+                    let lo = _mm_set1_epi8(b[192 + 8 * h + 2 * g] as i8);
+                    let hi = _mm_set1_epi8(b[193 + 8 * h + 2 * g] as i8);
+                    let scale = _mm256_cvtepi8_epi16(_mm_unpacklo_epi64(lo, hi));
+                    let q8 = _mm256_loadu_si256(
+                        y.qs[ib * QK_K + 128 * h + 32 * g..].as_ptr() as *const __m256i
                     );
-                    let aq = _mm256_sign_epi8(pq6, pq6);
-                    let sy = _mm256_sign_epi8(qy, pq6);
-                    let p16 = _mm256_maddubs_epi16(aq, sy);
-                    let pattern = _mm256_unpacklo_epi16(
-                        _mm256_set1_epi16(b[192 + 2 * c] as i8 as i16),
-                        _mm256_set1_epi16(b[193 + 2 * c] as i8 as i16),
-                    );
-                    sumi =
-                        _mm256_add_epi32(sumi, _mm256_madd_epi16(pattern, interleave_pairs(p16)));
+                    let p16 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(q4[g], q8));
+                    sumi = _mm256_add_epi32(sumi, p16);
                 }
             }
+            let q8sums = _mm256_loadu_si256(y.bsums[ib * QK_K / 16..].as_ptr() as *const __m256i);
+            let q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
+            sumi = _mm256_sub_epi32(sumi, q8sclsub);
             let vd = _mm256_set1_ps(d);
             acc = _mm256_add_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(sumi)), acc);
         }
-        fold_lanes(acc, sumf)
+        fold_lanes(acc, 0.0)
     }
 }
 
-/// The Q8_0 row dot on AVX2, adapted from llama.cpp's `ggml_vec_dot_q8_0_q8_0`. The scalar path
-/// keeps one running f32 over the 32-value blocks, so only the integer dot is vector: the float
-/// multiply and add stay scalar and sequential, in block order.
+/// The Q8_0 row dot on AVX2, llama.cpp's `ggml_vec_dot_q8_0_q8_0`.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn q8_0(row: &[u8], y: &Q8_0Activations) -> f32 {
     // SAFETY: called only under `Isa::Avx2`, where the CPU reports avx2, fma and f16c.
     unsafe {
         let bytes = Quant::Q8_0.block_bytes();
         let ones = _mm256_set1_epi16(1);
-        let mut sumf = 0.0f32;
+        let mut acc = _mm256_setzero_ps();
         for (ib, b) in row.chunks_exact(bytes).enumerate() {
             let qx = _mm256_loadu_si256(b[2..].as_ptr() as *const __m256i);
             let qy = _mm256_loadu_si256(y.qs[ib * QK8_0..].as_ptr() as *const __m256i);
             let aq = _mm256_sign_epi8(qx, qx);
             let sy = _mm256_sign_epi8(qy, qx);
-            let dot = _mm256_maddubs_epi16(aq, sy);
-            let sumi = hsum_float_8(_mm256_cvtepi32_ps(_mm256_madd_epi16(ones, dot)));
-            let d = f16_at(b, 0) * y.d[ib].to_f32();
-            sumf += sumi * d;
+            let q = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, _mm256_maddubs_epi16(aq, sy)));
+            let d = _mm256_set1_ps(f16_at(b, 0) * y.d[ib].to_f32());
+            acc = _mm256_add_ps(_mm256_mul_ps(d, q), acc);
         }
-        sumf
+        fold_lanes(acc, 0.0)
     }
 }
 
@@ -280,7 +229,7 @@ mod tests {
         Q8K {
             d: vec![d; blocks],
             qs: vec![qs; blocks * QK_K],
-            bsums: vec![qs as i32 * 16; blocks * QK_K / 16],
+            bsums: vec![qs as i16 * 16; blocks * QK_K / 16],
         }
     }
 

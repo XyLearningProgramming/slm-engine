@@ -96,7 +96,7 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
 pub(super) struct Q8K {
     pub(super) d: Vec<f32>,
     pub(super) qs: Vec<i8>,
-    pub(super) bsums: Vec<i32>,
+    pub(super) bsums: Vec<i16>,
 }
 
 pub(super) struct Q8_0Activations {
@@ -139,7 +139,7 @@ pub(super) fn quantize_q8_k(x: &[f32]) -> Q8K {
             out.bsums[ib * QK_K / 16 + j] = out.qs[ib * QK_K + j * 16..][..16]
                 .iter()
                 .map(|&q| q as i32)
-                .sum();
+                .sum::<i32>() as i16;
         }
         out.d[ib] = 1.0 / iscale;
     }

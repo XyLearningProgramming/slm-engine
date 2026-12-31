@@ -42,14 +42,16 @@ fn q5_value(qs: &[u8], qh: &[u8], v: usize) -> i32 {
     nib + if qh[w % 32] & mask != 0 { 16 } else { 0 }
 }
 
-pub(super) fn k_scales_and_mins(scales: &[u8; 12], bsums: &[i32]) -> i32 {
+pub(super) fn k_scales_and_mins(scales: &[u8; 12], bsums: &[i16]) -> i32 {
     bsums
         .iter()
         .enumerate()
-        .map(|(j, &sum)| sum * scale_min_k4(scales, j / 2).1)
+        .map(|(j, &sum)| sum as i32 * scale_min_k4(scales, j / 2).1)
         .sum()
 }
 
+/// The Q4_K row dot; its lanes follow llama.cpp's `ggml_vec_dot_q4_K_q8_K` AVX2 kernel, one lane
+/// per four consecutive values of each 32-value sub-block.
 pub(super) fn q4_k(row: &[u8], y: &Q8K) -> f32 {
     let mut sums = [0.0f32; 8];
     let mut sumf = 0.0f32;
@@ -70,7 +72,7 @@ pub(super) fn q4_k(row: &[u8], y: &Q8K) -> f32 {
                 let base = 32 * j + 8 * g;
                 for l in 0..8 {
                     let product = yqs[base + l] as i32 * q4_nibble(qs, base + l);
-                    aux32[l] += scale * product;
+                    aux32[2 * g + l / 4] += scale * product;
                 }
             }
         }
@@ -85,6 +87,8 @@ pub(super) fn q4_k(row: &[u8], y: &Q8K) -> f32 {
     sumf
 }
 
+/// The Q5_K row dot; its lanes follow llama.cpp's `ggml_vec_dot_q5_K_q8_K` AVX2 kernel, one lane
+/// per four consecutive values of each 32-value sub-block.
 pub(super) fn q5_k(row: &[u8], y: &Q8K) -> f32 {
     let mut sums = [0.0f32; 8];
     let mut sumf = 0.0f32;
@@ -106,7 +110,7 @@ pub(super) fn q5_k(row: &[u8], y: &Q8K) -> f32 {
                 let base = 32 * j + 8 * g;
                 for l in 0..8 {
                     let product = yqs[base + l] as i32 * q5_value(qs, qh, base + l);
-                    aux32[l] += scale * product;
+                    aux32[2 * g + l / 4] += scale * product;
                 }
             }
         }
@@ -121,6 +125,9 @@ pub(super) fn q5_k(row: &[u8], y: &Q8K) -> f32 {
     sumf
 }
 
+/// The Q6_K row dot; its lanes follow llama.cpp's `ggml_vec_dot_q6_K_q8_K` AVX2 kernel: lane
+/// `4 * (j % 2) + (v % 16) / 4` holds value `v` of 16-value sub-block `j`'s raw 6-bit products,
+/// and lane k carries the -32 offset of sub-blocks 2k and 2k+1 through their block sums.
 pub(super) fn q6_k(row: &[u8], y: &Q8K) -> f32 {
     let mut sums = [0.0f32; 8];
     let mut sumf = 0.0f32;
@@ -132,14 +139,21 @@ pub(super) fn q6_k(row: &[u8], y: &Q8K) -> f32 {
         let sc = &b[192..208];
         let yqs = &y.qs[ib * QK_K..][..QK_K];
         let d = f16_at(b, 208) * y.d[ib];
+        let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
 
         let mut aux32 = [0i32; 8];
         for (j, &scale) in sc.iter().enumerate() {
-            let g = 16 * j;
+            let group = 4 * (j % 2);
             for l in 0..16 {
-                let product = yqs[g + l] as i32 * q6_int(ql, qh, g + l);
-                aux32[l % 8] += scale as i8 as i32 * product;
+                let v = 16 * j + l;
+                let product = yqs[v] as i32 * (q6_int(ql, qh, v) + 32);
+                aux32[group + l / 4] += scale as i8 as i32 * product;
             }
+        }
+        for (k, lane) in aux32.iter_mut().enumerate() {
+            let offset = sc[2 * k] as i8 as i32 * bsums[2 * k] as i32
+                + sc[2 * k + 1] as i8 as i32 * bsums[2 * k + 1] as i32;
+            *lane -= 32 * offset;
         }
         for (s, &a) in sums.iter_mut().zip(&aux32) {
             *s += d * a as f32;
@@ -151,17 +165,25 @@ pub(super) fn q6_k(row: &[u8], y: &Q8K) -> f32 {
     sumf
 }
 
+/// The Q8_0 row dot; its lanes follow llama.cpp's `ggml_vec_dot_q8_0_q8_0` AVX2 kernel: one lane
+/// per four consecutive values of each 32-value block, accumulated across the blocks.
 pub(super) fn q8_0(row: &[u8], y: &Q8_0Activations) -> f32 {
-    let mut sumf = 0.0f32;
+    let mut sums = [0.0f32; 8];
     let blocks = y.d.len();
     for ib in 0..blocks {
         let b = &row[ib * Quant::Q8_0.block_bytes()..][..Quant::Q8_0.block_bytes()];
         let d = f16_at(b, 0) * y.d[ib].to_f32();
-        let mut sumi = 0i32;
+        let mut aux32 = [0i32; 8];
         for j in 0..QK8_0 {
-            sumi += (b[2 + j] as i8) as i32 * y.qs[ib * QK8_0 + j] as i32;
+            aux32[j / 4] += (b[2 + j] as i8) as i32 * y.qs[ib * QK8_0 + j] as i32;
         }
-        sumf += sumi as f32 * d;
+        for (s, &a) in sums.iter_mut().zip(&aux32) {
+            *s += d * a as f32;
+        }
+    }
+    let mut sumf = 0.0f32;
+    for &s in &sums {
+        sumf += s;
     }
     sumf
 }
