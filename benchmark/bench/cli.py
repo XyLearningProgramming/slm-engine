@@ -176,6 +176,8 @@ def main():
     s.set_defaults(fn=lambda a: print(f"{index(Path(a.run_dir))} server starts indexed"))
 
     s = sub.add_parser("report")
+    s.add_argument("run_dir")
+    s.set_defaults(fn=lambda a: print(write_summary(Path(a.run_dir))))
 
     s = sub.add_parser("fit")
     s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen06")

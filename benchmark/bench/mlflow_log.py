@@ -1,4 +1,4 @@
-"""MLflow Tracking (a file store) as the browsable index of a results directory: one MLflow run per server start.
+"""MLflow Tracking (a SQLite store beside the results) as the browsable index of a results directory: one MLflow run per server start.
 
 The raw files in the results directory are canonical and committed; this index is rebuilt from them with
 `slm-bench mlflow <results dir>` whenever needed, so it stays out of git. Params are the launch line and the axes,
@@ -25,9 +25,11 @@ SERIES = ("memory_current", "anon", "file", "cpu_usage_usec")
 
 
 def index(run_dir: Path, experiment: str = "slm-bench") -> int:
-    mlflow.set_tracking_uri((run_dir / "mlruns").as_uri())
-    mlflow.set_experiment(experiment)
+    mlflow.set_tracking_uri(f"sqlite:///{(run_dir.resolve() / 'mlflow.db')}")
     client = MlflowClient()
+    if client.get_experiment_by_name(experiment) is None:
+        client.create_experiment(experiment, artifact_location=(run_dir.resolve() / "mlartifacts").as_uri())
+    mlflow.set_experiment(experiment)
     meta = json.loads((run_dir / "meta.json").read_text())
     scenarios = [json.loads(line) for line in (run_dir / "scenarios.jsonl").open()]
     requests = [json.loads(line) for line in (run_dir / "requests.jsonl").open()]

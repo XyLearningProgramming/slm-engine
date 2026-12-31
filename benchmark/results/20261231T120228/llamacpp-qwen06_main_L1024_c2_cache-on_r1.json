@@ -1,0 +1,214 @@
+{
+ "id": "llamacpp-qwen06_main_L1024_c2_cache-on_r1",
+ "t_start": 1798690907.465157,
+ "server": "llamacpp-qwen06",
+ "framework": "llamacpp",
+ "model": "Qwen3-0.6B-Q4_K_M.gguf",
+ "image": "ghcr.io/ggml-org/llama.cpp:server",
+ "flags": [
+  "-m",
+  "/models/Qwen3-0.6B-Q4_K_M.gguf",
+  "--host",
+  "0.0.0.0",
+  "--port",
+  "8081",
+  "-t",
+  "2",
+  "-tb",
+  "2",
+  "-b",
+  "512",
+  "-ub",
+  "512",
+  "-np",
+  "2",
+  "-c",
+  "1280",
+  "--kv-unified",
+  "--cache-ram",
+  "128",
+  "--load-mode",
+  "mmap+mlock",
+  "--no-repack",
+  "--metrics",
+  "--cache-type-k",
+  "q8_0",
+  "--cache-type-v",
+  "q8_0"
+ ],
+ "ctx": 1280,
+ "env": {},
+ "kind": "main",
+ "length": 1024,
+ "conc": 2,
+ "cache": true,
+ "kv": "q8_0",
+ "dtype": null,
+ "k": null,
+ "rep": 1,
+ "max_tokens": 64,
+ "limits": {
+  "cpu_max": "200000 100000",
+  "memory_max": 1073741824,
+  "memory_peak": 697233408,
+  "memory_current": 697184256
+ },
+ "cpus_limit": 2,
+ "oom_killed": false,
+ "load_s": 0.47368850000202656,
+ "n_requests": 6,
+ "errors": 0,
+ "waves": [
+  {
+   "wave": 1,
+   "n": 2,
+   "errors": 0,
+   "prompt_tokens": 1062.0,
+   "out_tokens": 128.0,
+   "prompt_seconds": 8.64663,
+   "out_seconds": 6.93207
+  },
+  {
+   "wave": 2,
+   "n": 2,
+   "errors": 0,
+   "prompt_tokens": 44.0,
+   "out_tokens": 128.0,
+   "prompt_seconds": 0.8175799999999995,
+   "out_seconds": 7.00693
+  },
+  {
+   "wave": 3,
+   "n": 2,
+   "errors": 0,
+   "prompt_tokens": 44.0,
+   "out_tokens": 128.0,
+   "prompt_seconds": 0.8016900000000007,
+   "out_seconds": 6.976400000000002
+  }
+ ],
+ "counters": {
+  "prompt_tokens": 1150.0,
+  "out_tokens": 384.0,
+  "prompt_seconds": 10.2659,
+  "out_seconds": 20.9154
+ },
+ "prompt_tokens_total": 6246,
+ "prompt_evaluated_total": 1150,
+ "prompt_evaluated_source": "timings.prompt_n",
+ "cache_hit_tokens": null,
+ "cache_query_tokens": null,
+ "output_tokens_total": 384,
+ "reused_tokens": 5096,
+ "requests": {
+  "cold": {
+   "ttft_ms": {
+    "n": 2,
+    "mean": 8769.625686982181,
+    "median": 8769.625686982181,
+    "p90": 8769.794670201372,
+    "p99": 8769.83269142569,
+    "min": 8769.414457958192,
+    "max": 8769.83691600617
+   },
+   "tpot_ms": {
+    "n": 2,
+    "mean": 53.20182143773381,
+    "median": 53.20182143773381,
+    "p90": 53.20345106967059,
+    "p99": 53.20381773685637,
+    "min": 53.19978439781283,
+    "max": 53.20385847765479
+   },
+   "e2el_ms": {
+    "n": 2,
+    "mean": 12121.340437559411,
+    "median": 12121.340437559411,
+    "p90": 12121.406753966585,
+    "p99": 12121.421675158199,
+    "min": 12121.257542050444,
+    "max": 12121.423333068378
+   },
+   "itl_ms": {
+    "n": 122,
+    "mean": 54.929493860624056,
+    "median": 52.49506246764213,
+    "p90": 64.06170799164101,
+    "p99": 67.07130631664766,
+    "min": 50.87504198309034,
+    "max": 67.40112497936934
+   },
+   "prompt_tokens": {
+    "n": 2,
+    "mean": 1041.0,
+    "median": 1041.0,
+    "p90": 1041.0,
+    "p99": 1041.0,
+    "min": 1041.0,
+    "max": 1041.0
+   },
+   "output_tokens": 128
+  },
+  "warm": {
+   "ttft_ms": {
+    "n": 4,
+    "mean": 896.6844057140406,
+    "median": 896.3834579917602,
+    "p90": 925.9286909247749,
+    "p99": 930.9218683966901,
+    "min": 862.4940409790725,
+    "max": 931.4766658935696
+   },
+   "tpot_ms": {
+    "n": 4,
+    "mean": 51.05393023058284,
+    "median": 51.04807077810937,
+    "p90": 51.24716309863808,
+    "p99": 51.27797166733737,
+    "min": 50.838184524475345,
+    "max": 51.28139484163729
+   },
+   "e2el_ms": {
+    "n": 4,
+    "mean": 4113.08201024076,
+    "median": 4113.150208024308,
+    "p90": 4132.732774771284,
+    "p99": 4139.2682149249595,
+    "min": 4086.033249972388,
+    "max": 4139.9943749420345
+   },
+   "itl_ms": {
+    "n": 244,
+    "mean": 52.71872063596794,
+    "median": 52.07406292902306,
+    "p90": 56.90905801020563,
+    "p99": 59.44210767862387,
+    "min": 29.694417025893927,
+    "max": 60.26633293367922
+   },
+   "prompt_tokens": {
+    "n": 4,
+    "mean": 1041.0,
+    "median": 1041.0,
+    "p90": 1041.0,
+    "p99": 1041.0,
+    "min": 1041.0,
+    "max": 1041.0
+   },
+   "output_tokens": 256
+  }
+ },
+ "cpu_seconds": 16.847719,
+ "wall_seconds": 9.000461338,
+ "cores_used": 1.8718728259926896,
+ "memory": {
+  "after_load": 698327040,
+  "peak_sampled": 801288192,
+  "peak_cgroup": 804188160,
+  "anon_end": 269783040,
+  "file_end": 523939840,
+  "samples": 84
+ },
+ "out_tokens_per_s_total": 42.664479694918505,
+ "cpu_seconds_per_out_token": 0.04387426822916667
+}

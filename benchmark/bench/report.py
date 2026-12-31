@@ -29,7 +29,11 @@ COLORS = {
     "llamacpp-qwen06-free": "#f5a9a9",
     "vllm-qwen06": "#2ca02c",
 }
-ORDER = list(LABELS)
+for _short in ("qwen35", "qwen06"):
+    for _variant, _text in (("none", "`none`, repack (one copy)"), ("mmap", "`mmap`, repack (production-like)"), ("mmaplock", "`mmap+mlock`, no repack (smallest)")):
+        LABELS[f"llamacpp-{_short}-{_variant}"] = f"llama.cpp {LABELS[f'llamacpp-{_short}'].split(' · ')[1]} · {_text}"
+        COLORS[f"llamacpp-{_short}-{_variant}"] = "#999999"
+ORDER = list(LABELS)[:5]
 
 
 def load(run_dir: Path) -> tuple[list[dict], list[dict]]:
@@ -48,6 +52,13 @@ def group_of(scenario: dict, request: dict) -> str:
     return "cold" if request["wave"] == 1 else "warm"
 
 
+def peak_of(s: dict) -> int | None:
+    """The larger of the sampled maximum and the cgroup's own peak; a start that died before sampling has none."""
+    m = s.get("memory") or {}
+    values = [v for v in (m.get("peak_sampled"), m.get("peak_cgroup")) if isinstance(v, (int, float))]
+    return max(values) if values else None
+
+
 def med(values) -> float | None:
     return float(np.median(values)) if values else None
 
@@ -63,7 +74,9 @@ def reused_fraction(scenario: dict, reqs: list[dict], group: str) -> float | Non
         return None
     if rs[0].get("prompt_cached") is not None:
         return float(np.median([r["prompt_cached"] / r["prompt_tokens"] for r in rs if r.get("prompt_tokens")]))
-    waves = [w for w in scenario.get("waves", []) if group != "cold" and w["wave"] >= 2] if group == "warm" else [w for w in scenario.get("waves", []) if w["wave"] == 1]
+    # vLLM counts per wave: the cold group and pass 1 are wave 1, the warm group and pass 2 the later waves
+    wave_of = {"cold": (1,), "off": (1,), "pass1": (1,), "warm": (2, 3), "pass2": (2,)}[group]
+    waves = [w for w in scenario.get("waves", []) if w["wave"] in wave_of]
     hits = sum(w.get("hits", 0) for w in waves)
     queries = sum(w.get("queries", 0) for w in waves)
     return hits / queries if queries else None
@@ -80,7 +93,7 @@ def rows_main(scenarios, requests) -> list[dict]:
         if s.get("kind") == "main" or s.get("kind") == "control":
             cells.setdefault((s["server"], s.get("kind"), s.get("length"), s["conc"]), []).append(s)
     out = []
-    for (server, kind, length, conc), ss in sorted(cells.items(), key=lambda kv: (ORDER.index(kv[0][0]), kv[0][2], kv[0][3])):
+    for (server, kind, length, conc), ss in sorted(cells.items(), key=lambda kv: (ORDER.index(kv[0][0]) if kv[0][0] in ORDER else 99, kv[0][2], kv[0][3])):
         reqs = [r for s in ss for r in scenario_requests(s, requests)]
         g = lambda name, field: med([r[field] for r in reqs if group_of(ss[0], r) == name and field in r])  # noqa: E731
         oks = [s for s in ss if "error" not in s]
@@ -99,7 +112,7 @@ def rows_main(scenarios, requests) -> list[dict]:
             "total_out_tps": med([s["out_tokens_per_s_total"] for s in oks if s.get("out_tokens_per_s_total")]),
             "cores": med([s["cores_used"] for s in oks if s.get("cores_used")]),
             "mem_after_load": med([s["memory"]["after_load"] for s in oks if s.get("memory")]),
-            "mem_peak": med([max(s["memory"]["peak_sampled"], s["memory"]["peak_cgroup"] or 0) for s in oks if s.get("memory")]),
+            "mem_peak": med([peak_of(s) for s in oks if peak_of(s) is not None]),
             "failed": len(failed), "failed_after": med([s.get("n_requests") for s in failed]) if failed else None,
             "starts": len(ss),
         })
@@ -119,7 +132,7 @@ def markdown_tables(scenarios, requests) -> str:
     lines += ["", "### Memory and CPU (medians over the starts of a cell; the pod limit is 1,024 MiB)", "",
               "| Server | Prompt | Slots | Memory after load (MiB) | Peak (MiB) | Anon at end (MiB) | Mapped file at end (MiB) | Load (s) |",
               "|---|---|---|---|---|---|---|---|"]
-    for (server, kind, length, conc), ss in sorted({(s["server"], s.get("kind"), s.get("length"), s["conc"]): [x for x in scenarios if (x["server"], x.get("kind"), x.get("length"), x["conc"]) == (s["server"], s.get("kind"), s.get("length"), s["conc"])] for s in scenarios if s.get("kind") == "main"}.items(), key=lambda kv: (ORDER.index(kv[0][0]), kv[0][2], kv[0][3])):
+    for (server, kind, length, conc), ss in sorted({(s["server"], s.get("kind"), s.get("length"), s["conc"]): [x for x in scenarios if (x["server"], x.get("kind"), x.get("length"), x["conc"]) == (s["server"], s.get("kind"), s.get("length"), s["conc"])] for s in scenarios if s.get("kind") == "main"}.items(), key=lambda kv: (ORDER.index(kv[0][0]) if kv[0][0] in ORDER else 99, kv[0][2], kv[0][3])):
         oks = [s for s in ss if "error" not in s]
         ptok = med([r.get("prompt_tokens") for s in ss for r in scenario_requests(s, requests) if r.get("prompt_tokens")])
         lines.append(f"| {LABELS.get(server, server)} | {fmt(ptok, 0, unit=' tok')} | {conc} | {fmt(med([s['memory']['after_load'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([max(s['memory']['peak_sampled'], s['memory']['peak_cgroup'] or 0) for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['anon_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['file_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['load_s'] for s in oks if s.get('load_s')]), 1)} |")
@@ -148,7 +161,7 @@ def markdown_tables(scenarios, requests) -> str:
             for kv, s in sorted(mine.items()):
                 reqs = scenario_requests(s, requests)
                 tpot = med([r["tpot_ms"] for r in reqs if group_of(s, r) == "warm" and "tpot_ms" in r])
-                peak = max(s["memory"]["peak_sampled"], s["memory"]["peak_cgroup"] or 0) if s.get("memory") else None
+                peak = peak_of(s)
                 same = sum(1 for r in reqs if r.get("tag") in base and (r.get("generated"), r.get("reasoning")) == base[r["tag"]])
                 lines.append(f"| {LABELS.get(server, server)} | {kv} | {fmt(peak, 0, 2**20)} | {fmt(tpot, 0)} | {fmt(reused_fraction(s, reqs, 'warm'), 0, scale=0.01, unit='%')} | {same} of {len(base)} |")
     ubs = [s for s in scenarios if s.get("kind") == "ubatch" and "error" not in s]
@@ -185,8 +198,9 @@ def plot_cells(scenarios, requests, run_dir: Path, field: str, ylabel: str, scal
                     ax.plot(r["prompt_tokens"], r[field] / scale, "o", ms=4.5, mfc=COLORS[server] if warm else "none", mec=COLORS[server], alpha=0.85)
             ax.set_title(f"{LABELS[server].split(' · ')[0]} · {conc} slot{'s' if conc > 1 else ''}", fontsize=10)
             ax.set_xscale("log")
-            ax.set_xticks([300, 1000, 2100])
+            ax.set_xticks([288, 1056, 2080])
             ax.set_xticklabels(["256", "1024", "2048"])
+            ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
             ax.grid(alpha=0.3)
             if i == len(servers) - 1:
                 ax.set_xlabel("prompt tokens")
@@ -207,10 +221,10 @@ def plot_memory(scenarios, run_dir: Path):
     for i, server in enumerate(servers):
         ax = axes[0][i]
         for s in scenarios:
-            if s["server"] != server or s.get("kind") != "main" or not s.get("memory"):
+            if s["server"] != server or s.get("kind") != "main" or peak_of(s) is None:
                 continue
             m = s["memory"]
-            peak = max(m["peak_sampled"], m["peak_cgroup"] or 0) / 2**20
+            peak = peak_of(s) / 2**20
             ax.plot(s["conc"], peak, marks[s["length"]], color=COLORS[server], ms=7, label=f"{s['length']}-token prompt" if s["conc"] == 1 else None)
             ax.plot(s["conc"], m["after_load"] / 2**20, marks[s["length"]], color=COLORS[server], mfc="white", ms=5)
         ax.axhline(1024, color="k", ls="--", lw=0.8)
@@ -218,13 +232,14 @@ def plot_memory(scenarios, run_dir: Path):
         ax.set_xscale("log")
         ax.set_xticks([1, 2, 4])
         ax.set_xticklabels(["1", "2", "4"])
+        ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
         ax.set_xlabel("slots (concurrent requests)")
         if i == 0:
             ax.set_ylabel("cgroup memory (MiB)")
         ax.set_title(LABELS[server], fontsize=9)
         ax.grid(alpha=0.3)
         if i == 0:
-            ax.legend(fontsize=8)
+            ax.legend(fontsize=7, loc="upper left", framealpha=0.9)
     fig.suptitle("Memory per server start: filled = peak over the scenario, hollow = right after the model loaded", fontsize=11)
     fig.tight_layout()
     (run_dir / "graphs").mkdir(exist_ok=True)

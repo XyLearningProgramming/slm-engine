@@ -4,3 +4,5 @@ results/*/mlruns/
 results/*/.mlruns/
 results/*/mlruns/
 results/*.log
+results/*/mlflow.db
+results/*/mlartifacts/
