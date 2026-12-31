@@ -1,4 +1,4 @@
-use super::formats::scale_min_k4;
+use crate::kernels::formats::scale_min_k4;
 use half::f16;
 
 pub(super) fn f16_bytes(x: f32) -> [u8; 2] {

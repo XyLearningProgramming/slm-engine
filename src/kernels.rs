@@ -1,13 +1,48 @@
+mod activation;
+mod attention;
 mod cache;
-mod scalar;
+mod delta_net;
+mod dequantize;
+mod embedding;
+mod formats;
+mod isa;
+mod matmul;
+mod norm;
+mod rotary_embedding;
 mod threads;
+pub(crate) mod timing;
 
-pub use cache::{CacheFormat, KvLayout, KvView, as_f32};
-pub(crate) use scalar::{DeltaNetLayer, delta_net};
-pub use scalar::{
-    DeltaNetState, StepPages, attention, dequantize, dot_f32, embedding, fused_add_rms_norm,
-    kv_store, l2_norm, matmul, rms_norm, rotary_embedding, sigmoid, silu, softplus,
-};
-pub use threads::{
-    ThreadPool, count, default_count, for_chunks, for_chunks_by, for_pieces, for_range, set_count,
-};
+#[cfg(test)]
+mod fixtures;
+
+pub use activation::sigmoid;
+pub use activation::silu;
+pub use activation::softplus;
+pub use attention::attention;
+pub use attention::kv_store;
+pub use cache::CacheFormat;
+pub use cache::KvLayout;
+pub use cache::KvView;
+pub use cache::as_f32;
+pub(crate) use delta_net::DeltaNetLayer;
+pub use delta_net::DeltaNetState;
+pub use delta_net::StepPages;
+pub(crate) use delta_net::delta_net;
+pub use dequantize::dequantize;
+pub use embedding::embedding;
+pub use isa::Isa;
+pub use isa::isa;
+pub use matmul::dot_f32;
+pub use matmul::matmul;
+pub use norm::fused_add_rms_norm;
+pub use norm::l2_norm;
+pub use norm::rms_norm;
+pub use rotary_embedding::rotary_embedding;
+pub use threads::ThreadPool;
+pub use threads::count;
+pub use threads::default_count;
+pub use threads::for_chunks;
+pub use threads::for_chunks_by;
+pub use threads::for_pieces;
+pub use threads::for_range;
+pub use threads::set_count;
