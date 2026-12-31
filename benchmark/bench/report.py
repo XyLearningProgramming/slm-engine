@@ -9,10 +9,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 LABELS = {
@@ -181,72 +177,6 @@ def markdown_tables(scenarios, requests) -> str:
     return "\n".join(lines) + "\n"
 
 
-def plot_cells(scenarios, requests, run_dir: Path, field: str, ylabel: str, scale: float, name: str, title: str):
-    """A row per server and a column per slot count; dots are requests, hollow cold and filled warm."""
-    servers = [s for s in ORDER if any(x["server"] == s and x.get("kind") == "main" for x in scenarios)]
-    fig, axes = plt.subplots(len(servers), 3, figsize=(13, 3.2 * len(servers)), squeeze=False, sharey="row")
-    for i, server in enumerate(servers):
-        for j, conc in enumerate((1, 2, 4)):
-            ax = axes[i][j]
-            for s in scenarios:
-                if s["server"] != server or s.get("kind") != "main" or s["conc"] != conc:
-                    continue
-                for r in scenario_requests(s, requests):
-                    if field not in r:
-                        continue
-                    warm = group_of(s, r) == "warm"
-                    ax.plot(r["prompt_tokens"], r[field] / scale, "o", ms=4.5, mfc=COLORS[server] if warm else "none", mec=COLORS[server], alpha=0.85)
-            ax.set_title(f"{LABELS[server].split(' · ')[0]} · {conc} slot{'s' if conc > 1 else ''}", fontsize=10)
-            ax.set_xscale("log")
-            ax.set_xticks([288, 1056, 2080])
-            ax.set_xticklabels(["256", "1024", "2048"])
-            ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
-            ax.grid(alpha=0.3)
-            if i == len(servers) - 1:
-                ax.set_xlabel("prompt tokens")
-            if j == 0:
-                ax.set_ylabel(ylabel)
-    fig.suptitle(f"{title}  (hollow: cold, first request on a fresh server · filled: warm, prefix reusable)", fontsize=11)
-    fig.tight_layout()
-    out = run_dir / "graphs" / name
-    out.parent.mkdir(exist_ok=True)
-    fig.savefig(out, dpi=130)
-    plt.close(fig)
-
-
-def plot_memory(scenarios, run_dir: Path):
-    servers = [s for s in ORDER if any(x["server"] == s and x.get("kind") == "main" for x in scenarios)]
-    fig, axes = plt.subplots(1, len(servers), figsize=(4.2 * len(servers), 3.6), squeeze=False)
-    marks = {256: "o", 1024: "s", 2048: "^"}
-    for i, server in enumerate(servers):
-        ax = axes[0][i]
-        for s in scenarios:
-            if s["server"] != server or s.get("kind") != "main" or peak_of(s) is None:
-                continue
-            m = s["memory"]
-            peak = peak_of(s) / 2**20
-            ax.plot(s["conc"], peak, marks[s["length"]], color=COLORS[server], ms=7, label=f"{s['length']}-token prompt" if s["conc"] == 1 else None)
-            ax.plot(s["conc"], m["after_load"] / 2**20, marks[s["length"]], color=COLORS[server], mfc="white", ms=5)
-        ax.axhline(1024, color="k", ls="--", lw=0.8)
-        ax.text(0.55, 1044, "pod limit 1 GiB", fontsize=8)
-        ax.set_xscale("log")
-        ax.set_xticks([1, 2, 4])
-        ax.set_xticklabels(["1", "2", "4"])
-        ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
-        ax.set_xlabel("slots (concurrent requests)")
-        if i == 0:
-            ax.set_ylabel("cgroup memory (MiB)")
-        ax.set_title(LABELS[server], fontsize=9)
-        ax.grid(alpha=0.3)
-        if i == 0:
-            ax.legend(fontsize=7, loc="upper left", framealpha=0.9)
-    fig.suptitle("Memory per server start: filled = peak over the scenario, hollow = right after the model loaded", fontsize=11)
-    fig.tight_layout()
-    (run_dir / "graphs").mkdir(exist_ok=True)
-    fig.savefig(run_dir / "graphs" / "memory.png", dpi=130)
-    plt.close(fig)
-
-
 def bench_serve_shape(s: dict, reqs: list[dict], group: str) -> dict:
     """The fields of vLLM's benchmark_serving result for one request group of one scenario."""
     rs = [r for r in reqs if group_of(s, r) == group and "ttft_ms" in r]
@@ -292,12 +222,10 @@ def bench_serve_files(scenarios, requests, run_dir: Path):
 
 
 def write_summary(run_dir: Path) -> Path:
+    from .plot import plot
+
     scenarios, requests = load(run_dir)
-    graphs = run_dir / "graphs"
-    plot_cells(scenarios, requests, run_dir, "ttft_ms", "TTFT (s)", 1000, "ttft.png", "Time to first token")
-    plot_cells(scenarios, requests, run_dir, "tpot_ms", "TPOT (ms)", 1, "tpot.png", "Time per output token")
-    plot_cells(scenarios, requests, run_dir, "e2el_ms", "E2E latency (s)", 1000, "e2el.png", "End-to-end latency")
-    plot_memory(scenarios, run_dir)
+    plot([run_dir], run_dir / "graphs")
     bench_serve_files(scenarios, requests, run_dir)
     rows = rows_main(scenarios, requests)
     with (run_dir / "summary.csv").open("w") as f:
@@ -307,7 +235,7 @@ def write_summary(run_dir: Path) -> Path:
         w.writerows(rows)
     text = markdown_tables(scenarios, requests)
     text += "\n### Graphs\n\n"
-    for g in ("ttft.png", "tpot.png", "e2el.png", "memory.png"):
+    for g in ("ttft.png", "tpot.png", "e2el.png", "memory.png", "reuse.png"):
         text += f"- `graphs/{g}`\n"
     (run_dir / "summary.md").write_text(text)
     return run_dir / "summary.md"

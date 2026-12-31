@@ -156,3 +156,4 @@
 - `graphs/tpot.png`
 - `graphs/e2el.png`
 - `graphs/memory.png`
+- `graphs/reuse.png`

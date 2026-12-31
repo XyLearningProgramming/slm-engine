@@ -16,7 +16,7 @@ uv run slm-bench mlflow results/<run id>     # browsable index (SQLite store), t
 uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
 ```
 
-`pilot --server <key> [--length L --conc N]` runs one cell; `fit` compares llama.cpp's ways of holding the weights; `VPS.md` has the commands for the production node.
+`pilot --server <key> [--length L --conc N]` runs one cell; `fit` compares llama.cpp's ways of holding the weights; `plot <run dir> [<run dir> ...]` redraws the graphs, with several results directories in one figure (another machine, a later run, a new server); `VPS.md` has the commands for the production node.
 
 ## Method
 
@@ -65,7 +65,7 @@ Cache reuse is read from the servers: llama.cpp reports `timings.cache_n` and `p
 
 ## Results
 
-Run `20261231T120228` (Mac M4, Docker VM, 2 CPUs): 113 server starts, 726 requests. The full tables are in `results/20261231T120228/summary.md`, the graphs in `results/20261231T120228/graphs/` (TTFT, TPOT, E2E against prompt length per slot count, memory against slot count), the raw records beside them. Medians over the starts of a cell.
+Run `20261231T120228` (Mac M4, Docker VM, 2 CPUs): 113 server starts, 726 requests. The full tables are in `results/20261231T120228/summary.md`, the raw records beside them. The graphs in `results/20261231T120228/graphs/` put every server in one figure: `ttft.png`, `tpot.png` and `e2el.png` show cold (top) and warm (bottom) requests at 1, 2 and 4 slots against prompt length, `memory.png` peak and after-load memory against slots, `reuse.png` the share of a warm request's prompt that was reused. Medians over the starts of a cell.
 
 ### Qwen3.5-0.8B on llama.cpp: the pod's limit against no limit
 
@@ -117,4 +117,4 @@ Run `20261231T120228` (Mac M4, Docker VM, 2 CPUs): 113 server starts, 726 reques
 
 ## Files
 
-`bench/runner.py` Docker and the cgroup sampler; `bench/servers.py` the servers and their launch lines; `bench/prompts.py` the fixed prompts; `bench/workload.py` the streaming client and `/metrics` counters; `bench/scenario.py` the protocol; `bench/run.py` the matrix and the results directory; `bench/report.py` tables and plots; `bench/mlflow_log.py` the MLflow index; `prompts/` the corpus and the prompts.
+`bench/runner.py` Docker and the cgroup sampler; `bench/servers.py` the servers and their launch lines (a new server is one entry there); `bench/prompts.py` the fixed prompts; `bench/workload.py` the streaming client and `/metrics` counters; `bench/scenario.py` the protocol; `bench/run.py` the matrix and the results directory; `bench/plot.py` the graphs (`LABELS` and `COLORS` name the servers; unknown keys get a color automatically); `bench/report.py` the tables; `bench/mlflow_log.py` the MLflow index; `prompts/` the corpus and the prompts.

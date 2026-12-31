@@ -17,6 +17,7 @@ from .runner import DockerRunner, copy_into_volume, docker, drop_page_cache, sh
 from .run import CAPACITY_KS, Run, kv_sweep, matrix, sha256, ubatch_sweep
 from .scenario import Scenario, measure
 from .mlflow_log import index
+from .plot import plot
 from .report import write_summary
 from .servers import Server, servers
 
@@ -174,6 +175,11 @@ def main():
     s = sub.add_parser("mlflow")
     s.add_argument("run_dir")
     s.set_defaults(fn=lambda a: print(f"{index(Path(a.run_dir))} server starts indexed"))
+
+    s = sub.add_parser("plot")
+    s.add_argument("run_dirs", nargs="+", help="one or more results directories, plotted together")
+    s.add_argument("--out", default=None, help="where the graphs go (default: graphs/ of the last directory)")
+    s.set_defaults(fn=lambda a: print("\n".join(str(p) for p in plot([Path(d) for d in a.run_dirs], Path(a.out) if a.out else Path(a.run_dirs[-1]) / "graphs"))))
 
     s = sub.add_parser("report")
     s.add_argument("run_dir")
