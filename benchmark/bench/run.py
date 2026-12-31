@@ -66,10 +66,11 @@ def matrix(server, reps: int = 2) -> list[Scenario]:
 
 
 def kv_sweep(server) -> list[Scenario]:
-    """The key/value cache type at the largest cell: what fits and what it costs."""
+    """The key/value cache types on a 2,048-token prompt with one slot, so the three can be compared without the
+    four-slot pod cells being killed; the same prompts serve every type, so the greedy answers can be compared too."""
     from dataclasses import replace
 
-    return [Scenario(replace(server, kv=kv), "kv", 2048, 4, True, 1) for kv in KV_DTYPES]
+    return [Scenario(replace(server, kv=kv), "kv", 2048, 1, True, 1) for kv in KV_DTYPES]
 
 
 UBATCHES = (512, 128, 64)

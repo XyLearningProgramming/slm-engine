@@ -2,3 +2,5 @@
 __pycache__/
 results/*/mlruns/
 results/*/.mlruns/
+results/*/mlruns/
+results/*.log

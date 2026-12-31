@@ -106,6 +106,10 @@ class DockerRunner:
         lines = [line for line in out.splitlines() if line.strip()]
         return {"cpu_max": lines[0], "memory_max": int(lines[1]), "memory_peak": int(lines[2]), "memory_current": int(lines[3])}
 
+    def logs(self, name) -> str:
+        p = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+        return p.stdout + p.stderr
+
     def running(self, name) -> bool:
         return docker("inspect", name, "--format", "{{.State.Running}}", check=False) == "true"
 

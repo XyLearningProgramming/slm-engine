@@ -32,6 +32,8 @@ class Server:
     cache_ram_mib: int = 128
     capacity_ctx: int = 8192
     dtype: str = "float16"
+    batched_tokens: int | None = None
+    eager: bool = False
     kv_space_gib: str = "1"
     memory: str | None = "1g"
     shm: str | None = None
@@ -53,6 +55,8 @@ class Server:
             f"/models/{self.model}", "--host", "0.0.0.0", "--port", str(self.port), "--dtype", self.dtype,
             "--max-model-len", str(ctx), "--max-num-seqs", str(conc),
             "--enable-prefix-caching" if cache else "--no-enable-prefix-caching",
+            *(["--max-num-batched-tokens", str(self.batched_tokens)] if self.batched_tokens else []),
+            *(["--enforce-eager"] if self.eager else []),
             "--disable-log-requests",
         ]
 
@@ -101,7 +105,7 @@ def servers(vllm_tag: str) -> dict[str, Server]:
         out[f"llamacpp-{short}-free"] = Server(key=f"llamacpp-{short}-free", model=model, **{**llama, **free})
     out["vllm-qwen06"] = Server(
         key="vllm-qwen06", framework="vllm", image=VLLM_IMAGE.format(tag=vllm_tag), port=8001,
-        model="Qwen3-0.6B", model_name="/models/Qwen3-0.6B", memory="4g", shm="2g",
+        model="Qwen3-0.6B", model_name="/models/Qwen3-0.6B", memory="6g", shm="2g",
         tags={"series": "free", "weights": "safetensors"},
     )
     return out

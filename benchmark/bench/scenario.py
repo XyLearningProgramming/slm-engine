@@ -106,8 +106,8 @@ async def wait_healthy(runner, name: str, base: str, t0: float, timeout: float =
         if not runner.running(name):
             break
         await asyncio.sleep(0.25)
-    log, oom = runner.stop(name)
-    raise RuntimeError(f"server not healthy within {timeout:.0f} s (killed for memory: {oom}); last log lines:\n" + "\n".join(log.splitlines()[-40:]))
+    log = runner.logs(name)
+    raise RuntimeError(f"server not healthy within {timeout:.0f} s; last log lines:\n" + "\n".join(log.splitlines()[-30:]))
 
 
 def group_of(scenario: Scenario) -> callable:
@@ -140,9 +140,14 @@ def summarize(scenario: Scenario, requests: list[dict], waves: list[dict], sampl
     }
     out_tokens = sum(r["output_tokens"] for r in ok)
     cpu_s = wall = None
-    if len(samples) >= 2:
-        wall = (samples[-1].t_ns - samples[0].t_ns) / 1e9
-        cpu_s = (samples[-1].cpu_usec - samples[0].cpu_usec) / 1e6
+    if len(samples) >= 2 and ok:
+        # the window is the requests themselves: first send to last answer, read from the samples bracketing it
+        first = min(r["t_start"] for r in ok) * 1e9
+        last = max((r["t_start"] + r["e2el_ms"] / 1e3) for r in ok) * 1e9
+        lo = max((s for s in samples if s.t_ns <= first), key=lambda s: s.t_ns, default=samples[0])
+        hi = min((s for s in samples if s.t_ns >= last), key=lambda s: s.t_ns, default=samples[-1])
+        wall = (hi.t_ns - lo.t_ns) / 1e9
+        cpu_s = (hi.cpu_usec - lo.cpu_usec) / 1e6
     keys = [key for key in (waves[0] if waves else {}) if key not in ("wave", "n", "errors")]
     counter_sum = {key: sum(w.get(key, 0) for w in waves) for key in keys}
     evaluated = [r["prompt_evaluated"] for r in ok if r.get("prompt_evaluated") is not None]

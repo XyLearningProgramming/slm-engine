@@ -16,6 +16,8 @@ from . import prompts
 from .runner import DockerRunner, copy_into_volume, docker, drop_page_cache, sh
 from .run import Run, kv_sweep, matrix, sha256, ubatch_sweep
 from .scenario import Scenario, measure
+from .mlflow_log import index
+from .report import write_summary
 from .servers import Server, servers
 
 HERE = Path(__file__).resolve().parent.parent
@@ -145,7 +147,7 @@ async def run_scenarios(args, scenarios: list[Scenario], run: Run):
 def main():
     p = argparse.ArgumentParser(prog="slm-bench")
     p.add_argument("--cpus", type=int, default=2)
-    p.add_argument("--vllm-tag", default="latest")
+    p.add_argument("--vllm-tag", default="v0.36.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("prepare")
@@ -162,9 +164,18 @@ def main():
     s.set_defaults(fn=cut_prompts)
 
     s = sub.add_parser("pilot")
+    s.add_argument("--server", default="llamacpp-qwen35")
+    s.add_argument("--batched-tokens", type=int, default=None, help="vLLM: cap the tokens batched in one step")
+    s.add_argument("--eager", action="store_true", help="vLLM: skip the compile warm-up")
     s.add_argument("--length", type=int, default=1024)
     s.add_argument("--conc", type=int, default=1)
-    s.set_defaults(fn=lambda a: run_scenarios(a, [Scenario(servers(a.vllm_tag)["llamacpp-qwen35"], "main", a.length, a.conc, True, 1)], Run(RESULTS, a.cpus)))
+    s.set_defaults(fn=pilot)
+
+    s = sub.add_parser("mlflow")
+    s.add_argument("run_dir")
+    s.set_defaults(fn=lambda a: print(f"{index(Path(a.run_dir))} server starts indexed"))
+
+    s = sub.add_parser("report")
 
     s = sub.add_parser("fit")
     s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen06")
@@ -173,9 +184,11 @@ def main():
     s.add_argument("--conc", type=int, default=4)
     s.set_defaults(fn=fit)
 
+
     s = sub.add_parser("run")
     s.add_argument("--servers", default="llamacpp-qwen35,llamacpp-qwen06")
     s.add_argument("--reps", type=int, default=2)
+    s.add_argument("--vllm-reps", type=int, default=1)
     s.add_argument("--skip-matrix", action="store_true")
     s.add_argument("--sweeps", action="store_true", help="key/value cache type sweep and ubatch (reuse granularity) sweep on the llama.cpp servers")
     s.set_defaults(fn=run_matrix)
@@ -206,10 +219,22 @@ def fit(args):
     return run_scenarios(args, out, Run(RESULTS, args.cpus))
 
 
+def pilot(args):
+    from dataclasses import replace
+
+    server = servers(args.vllm_tag)[args.server]
+    if args.batched_tokens:
+        server = replace(server, batched_tokens=args.batched_tokens)
+    if args.eager:
+        server = replace(server, eager=True)
+    return run_scenarios(args, [Scenario(server, "main", args.length, args.conc, True, 1)], Run(RESULTS, args.cpus))
+
+
 def run_matrix(args):
     all_servers = servers(args.vllm_tag)
     chosen = [all_servers[k] for k in args.servers.split(",")]
-    plan = [] if args.skip_matrix else [sc for s in chosen for sc in matrix(s, args.reps)]
+    reps = {**{s.key: args.reps for s in chosen}, **{s.key: args.vllm_reps for s in chosen if s.framework == "vllm"}}
+    plan = [] if args.skip_matrix else [sc for s in chosen for sc in matrix(s, reps[s.key])]
     if args.sweeps:
         for s in chosen:
             if s.framework == "llamacpp" and s.memory == "1g":
