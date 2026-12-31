@@ -1,0 +1,1 @@
+slm-bench-server: weights 497 MiB, cache pool 314 MiB (1676 blocks of 196608 B), step buffers 46 MiB; max_model_len 1152, max_num_seqs 1, step budget 425 tokens, 2 threads
