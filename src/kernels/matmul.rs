@@ -1,3 +1,6 @@
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+mod rows;
 mod scalar;
 
 use crate::kernels::timing::timed;
@@ -10,6 +13,6 @@ pub use scalar::dot_f32;
 pub fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
     timed(
         |times, spent| times.matmul += spent,
-        || scalar::matmul(out, x, tokens, weight),
+        || rows::matmul(out, x, tokens, weight),
     )
 }
