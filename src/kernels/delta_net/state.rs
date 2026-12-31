@@ -1,0 +1,172 @@
+/// One sequence's recurrent state in one layer: the layer's floats, split into the pieces
+/// that fit the pool blocks of the state page. The convolution window can span many pieces.
+pub struct DeltaNetState<'a, 'b> {
+    chunks: &'b mut [&'a mut [f32]],
+    chunk: usize,
+    n_heads: usize,
+    head_dim: usize,
+    conv_width: usize,
+    conv_kernel: usize,
+}
+
+impl<'a, 'b> DeltaNetState<'a, 'b> {
+    pub fn floats(n_heads: usize, head_dim: usize, conv_width: usize, conv_kernel: usize) -> usize {
+        n_heads * head_dim * head_dim + (conv_kernel - 1) * conv_width
+    }
+
+    pub(super) fn new(
+        chunks: &'b mut [&'a mut [f32]],
+        n_heads: usize,
+        head_dim: usize,
+        conv_width: usize,
+        conv_kernel: usize,
+    ) -> Self {
+        let chunk = chunks.first().map_or(0, |c| c.len());
+        assert!(
+            chunks.iter().all(|c| c.len() <= chunk),
+            "a state page's blocks hold equally many floats"
+        );
+        Self {
+            chunks,
+            chunk,
+            n_heads,
+            head_dim,
+            conv_width,
+            conv_kernel,
+        }
+    }
+
+    pub(super) fn conv_offset(&self) -> usize {
+        self.n_heads * self.head_dim * self.head_dim
+    }
+
+    pub(super) fn conv_len(&self) -> usize {
+        (self.conv_kernel - 1) * self.conv_width
+    }
+
+    pub(super) fn set(&mut self, offset: usize, value: f32) {
+        self.chunks[offset / self.chunk][offset % self.chunk] = value;
+    }
+
+    pub(super) fn row_mut(&mut self, offset: usize) -> (&mut [f32], &mut [f32]) {
+        let (block, at) = (offset / self.chunk, offset % self.chunk);
+        let first_len = (self.chunk - at).min(self.head_dim);
+        let (before, after) = self.chunks.split_at_mut(block + 1);
+        let first = &mut before[block][at..at + first_len];
+        let rest = if first_len < self.head_dim {
+            &mut after[0][..self.head_dim - first_len]
+        } else {
+            &mut []
+        };
+        (first, rest)
+    }
+
+    pub(super) fn at(&self, offset: usize) -> f32 {
+        self.chunks[offset / self.chunk][offset % self.chunk]
+    }
+
+    pub(super) fn row(&self, offset: usize) -> (&[f32], &[f32]) {
+        let (block, at) = (offset / self.chunk, offset % self.chunk);
+        let first = &self.chunks[block][at..];
+        if at + self.head_dim <= self.chunk {
+            (&first[..self.head_dim], &[])
+        } else {
+            (
+                first,
+                &self.chunks[block + 1][..self.head_dim - first.len()],
+            )
+        }
+    }
+}
+
+/// One sequence's state page before the step, read only: the same floats in the same pieces
+/// as `DeltaNetState` writes, so a page several sequences read is shared between them.
+pub(super) struct DeltaNetRead<'a> {
+    chunks: &'a [&'a [f32]],
+    chunk: usize,
+    head_dim: usize,
+}
+
+impl<'a> DeltaNetRead<'a> {
+    pub(super) fn new(chunks: &'a [&'a [f32]], head_dim: usize) -> Self {
+        let chunk = chunks.first().map_or(0, |c| c.len());
+        assert!(
+            chunks.iter().all(|c| c.len() <= chunk),
+            "a state page's blocks hold equally many floats"
+        );
+        Self {
+            chunks,
+            chunk,
+            head_dim,
+        }
+    }
+
+    pub(super) fn at(&self, offset: usize) -> f32 {
+        self.chunks[offset / self.chunk][offset % self.chunk]
+    }
+
+    pub(super) fn row(&self, offset: usize) -> (&[f32], &[f32]) {
+        let (block, at) = (offset / self.chunk, offset % self.chunk);
+        let first = &self.chunks[block][at..];
+        if at + self.head_dim <= self.chunk {
+            (&first[..self.head_dim], &[])
+        } else {
+            (
+                first,
+                &self.chunks[block + 1][..self.head_dim - first.len()],
+            )
+        }
+    }
+}
+
+/// One step's state pages of the layer's state group: per sequence, the pieces of the page it
+/// reads before the step and the pieces of the page it writes, `pieces` each, in the order of
+/// the layer's state. Sequences that resume one prefix read one page, so read pieces are
+/// shared; each write page is one sequence's.
+pub struct StepPages<'a> {
+    reads: Vec<&'a [f32]>,
+    writes: Vec<&'a mut [f32]>,
+    pieces: usize,
+}
+
+impl<'a> StepPages<'a> {
+    /// One step's pages from every sequence's pieces: `reads` and `writes` sequence by
+    /// sequence, `pieces` pieces per page.
+    pub fn new(reads: Vec<&'a [f32]>, writes: Vec<&'a mut [f32]>, pieces: usize) -> Self {
+        assert_eq!(
+            reads.len(),
+            writes.len(),
+            "one read page and one write page per sequence"
+        );
+        assert!(
+            pieces > 0 && reads.len().is_multiple_of(pieces),
+            "whole pages of {pieces} pieces"
+        );
+        Self {
+            reads,
+            writes,
+            pieces,
+        }
+    }
+
+    /// `sequence`'s pages for this step: the pieces it reads and the pieces it writes.
+    pub fn sequence(&mut self, sequence: usize) -> (&[&'a [f32]], &mut [&'a mut [f32]]) {
+        let at = sequence * self.pieces;
+        let end = at + self.pieces;
+        (&self.reads[at..end], &mut self.writes[at..end])
+    }
+}
+
+/// One delta-net layer's weights, shape and working buffers, as the kernel reads them; vLLM's
+/// op takes a layer name instead and looks the layer up in the forward context.
+pub(crate) struct DeltaNetLayer<'a> {
+    pub dt_bias: &'a [f32],
+    pub a: &'a [f32],
+    pub conv_weight: &'a [f32],
+    pub n_heads: usize,
+    pub n_k_heads: usize,
+    pub head_dim: usize,
+    pub conv_kernel: usize,
+    pub conv: &'a mut [f32],
+    pub eps: f32,
+}
