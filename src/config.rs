@@ -294,6 +294,7 @@ mod tests {
 
     fn info() -> ModelInfo {
         ModelInfo {
+            name: "fake".into(),
             context_length: 262_144,
             eos_token_id: 248_046,
             vocab_size: 248_320,
@@ -335,7 +336,7 @@ mod tests {
 
     impl Model for Fake {
         fn info(&self) -> ModelInfo {
-            self.0
+            self.0.clone()
         }
 
         fn cache_specs(&self) -> Vec<CacheSpec> {
@@ -395,6 +396,7 @@ mod tests {
         // A model small enough that the 64 MiB runtime allowance decides the pool.
         let tiny = Fake(
             ModelInfo {
+                name: "tiny".into(),
                 context_length: 8192,
                 eos_token_id: 3,
                 vocab_size: 16,

@@ -202,6 +202,11 @@ impl BlockPool {
         self.free.len
     }
 
+    /// How many blocks the pool holds.
+    pub(super) fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub(super) fn num_cached(&self) -> usize {
         self.hashes.len()
     }

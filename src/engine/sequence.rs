@@ -5,6 +5,7 @@ use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
 use crate::sampling::SamplingMetadata;
 use crate::sampling::SamplingParams;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
@@ -71,6 +72,15 @@ pub struct Sequence {
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
     pub(super) prefill_reported: bool,
+    /// When the request reached the engine, stamped on the caller's thread.
+    pub(super) arrival: Instant,
+    /// When the core enqueued the request.
+    pub(super) queued: Instant,
+    /// The first time the sequence was scheduled; set once, before preemptions.
+    pub(super) first_scheduled: Option<Instant>,
+    /// When the sequence's first and last tokens were booked.
+    pub(super) first_token: Option<Instant>,
+    pub(super) last_token: Option<Instant>,
     /// The request's generator: seeded by the request, or drawn from the engine's.
     pub(super) rng: Rng,
 }
@@ -97,6 +107,11 @@ impl Sequence {
             shared_prefix_boundary: 0,
             num_cached_tokens: 0,
             prefill_reported: false,
+            arrival: Instant::now(),
+            queued: Instant::now(),
+            first_scheduled: None,
+            first_token: None,
+            last_token: None,
             rng,
         }
     }

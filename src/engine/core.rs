@@ -8,11 +8,14 @@ use std::sync::mpsc::TryRecvError;
 use std::thread::JoinHandle;
 use std::thread::ThreadId;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::error::Result;
 use crate::logging::raise_level;
+use crate::metrics::Metrics;
+use crate::metrics::RequestIntervals;
 use crate::models::Model;
 use crate::sampling::Rng;
 use crate::sampling::SamplingParams;
@@ -39,6 +42,8 @@ pub struct EngineCoreRequest {
     pub request_id: u64,
     pub prompt_token_ids: Vec<u32>,
     pub params: SamplingParams,
+    /// When the request reached the engine; the front end stamps it on the caller's thread.
+    pub arrival: Instant,
 }
 
 #[derive(Clone)]
@@ -119,6 +124,7 @@ pub struct EngineCoreOutputs {
 pub struct EngineCoreClient {
     input: Sender<EngineCoreMessage>,
     admission: Admission,
+    metrics: Arc<Metrics>,
     thread: ThreadId,
 }
 
@@ -147,6 +153,11 @@ impl EngineCoreClient {
     /// The id of the thread the core runs on.
     pub fn thread(&self) -> ThreadId {
         self.thread
+    }
+
+    /// The engine's metrics, which the core records on its own thread.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
     }
 }
 
@@ -212,6 +223,7 @@ pub struct EngineCore {
     cache: KVCacheManager,
     scheduler: Scheduler,
     config: EngineConfig,
+    metrics: Arc<Metrics>,
     sequences: Vec<Sequence>,
     /// Indices of finished sequences whose slot the next request takes.
     free_slots: Vec<usize>,
@@ -220,8 +232,8 @@ pub struct EngineCore {
     input_closed: bool,
     admission: Admission,
     next_batch_id: u64,
-    /// The entries of each batch in flight, oldest first, matched by batch id.
-    in_flight: VecDeque<(u64, Vec<BatchEntry>)>,
+    /// The entries and scheduling duration of each batch in flight, oldest first, matched by batch id.
+    in_flight: VecDeque<(u64, Vec<BatchEntry>, Duration)>,
     connector: Box<dyn SchedulerConnector>,
 }
 
@@ -248,6 +260,7 @@ impl EngineCore {
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (_input, receiver) = std::sync::mpsc::channel();
+        let metrics = Arc::new(Metrics::new(model.info().name));
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
         let admission = Admission::new(&runner);
         let mut connector = scheduler_side;
@@ -264,6 +277,7 @@ impl EngineCore {
             cache,
             scheduler,
             config,
+            metrics,
             sequences: Vec::new(),
             free_slots: Vec::new(),
             rng: Rng::new(0),
@@ -304,6 +318,7 @@ impl EngineCore {
         let scheduler = Scheduler::new(config.scheduler);
         let (scheduler_side, worker) = build(&config)?;
         let (input, receiver) = std::sync::mpsc::channel();
+        let metrics = Arc::new(Metrics::new(model.info().name));
         let (cache, runner) = ModelRunner::new(model, config.clone(), Some(worker))?;
         let admission = Admission::new(&runner);
         let bytes = runner.bytes();
@@ -336,6 +351,7 @@ impl EngineCore {
             cache,
             scheduler,
             config,
+            metrics: metrics.clone(),
             sequences: Vec::new(),
             free_slots: Vec::new(),
             rng: Rng::new(0),
@@ -361,6 +377,7 @@ impl EngineCore {
         let client = EngineCoreClient {
             input,
             admission,
+            metrics,
             thread: thread.thread().id(),
         };
         Ok((client, thread))
@@ -368,6 +385,11 @@ impl EngineCore {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// The engine's metrics, which this core records.
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     pub fn cache_bytes(&self) -> usize {
@@ -390,11 +412,15 @@ impl EngineCore {
 
     pub fn add_request(&mut self, request: EngineCoreRequest) -> Result<()> {
         self.admission.reserve(&request)?;
+        let mut request = request;
+        // A direct caller has no front end to stamp the arrival, so the core does.
+        request.arrival = Instant::now();
         self.enqueue(request);
         Ok(())
     }
 
     fn enqueue(&mut self, request: EngineCoreRequest) {
+        let queued = Instant::now();
         let rng = self.next_rng(&request);
         let mut sequence = Sequence::new(
             request.request_id,
@@ -402,6 +428,8 @@ impl EngineCore {
             request.params,
             rng,
         );
+        sequence.arrival = request.arrival;
+        sequence.queued = queued;
         sequence.set_block_size(self.cache.block_size());
         let index = match self.free_slots.pop() {
             Some(index) => {
@@ -418,6 +446,13 @@ impl EngineCore {
 
     /// Requests taken out keep their blocks until no step in flight reads them.
     pub fn abort_requests(&mut self, request_ids: &[u64]) {
+        self.end_requests(request_ids, FinishReason::Aborted);
+    }
+
+    /// Ends requests before their own length: a user abort or a front-end finish, which the
+    /// front end books as `Stop`, as vLLM's front end records its stop strings.
+    fn end_requests(&mut self, request_ids: &[u64], reason: FinishReason) {
+        let finish = Instant::now();
         for index in 0..self.sequences.len() {
             if !request_ids.contains(&self.sequences[index].request_id) {
                 continue;
@@ -426,7 +461,9 @@ impl EngineCore {
             if sequence.is_finished() {
                 continue;
             }
-            sequence.status = SequenceStatus::Finished(FinishReason::Aborted);
+            self.metrics
+                .record_finish(reason, &request_intervals(sequence, finish));
+            sequence.status = SequenceStatus::Finished(reason);
             self.scheduler.remove(index);
             self.release_if_idle(index);
         }
@@ -449,12 +486,19 @@ impl EngineCore {
 
     /// Submit one batch if there is work, including a final connector save.
     fn schedule_batch(&mut self) -> Result<bool> {
+        let started = Instant::now();
         let output = self.scheduler.schedule(
             &mut self.sequences,
             &mut self.cache,
             self.in_flight.is_empty(),
             self.connector.as_mut(),
         )?;
+        if output.prefix_cache_queries > 0 || output.prefix_cache_hits > 0 {
+            self.metrics.record_prefix_cache(
+                output.prefix_cache_queries as u64,
+                output.prefix_cache_hits as u64,
+            );
+        }
         if output.num_scheduled_tokens.is_empty() {
             if !self.in_flight.is_empty() {
                 return Ok(false);
@@ -471,11 +515,11 @@ impl EngineCore {
                 return Err(Error::Engine(NO_REQUEST_FITS.into()));
             }
         }
-        self.submit_batch(&output.num_scheduled_tokens)?;
+        self.submit_batch(&output.num_scheduled_tokens, started)?;
         Ok(true)
     }
 
-    fn submit_batch(&mut self, scheduled: &[(usize, usize)]) -> Result<()> {
+    fn submit_batch(&mut self, scheduled: &[(usize, usize)], started: Instant) -> Result<()> {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
         let mut batch = Batch::prepare(&self.cache, &self.sequences, scheduled, &self.config, id)?;
@@ -484,7 +528,8 @@ impl EngineCore {
         let entries = batch.entries().to_vec();
         self.execute.submit(batch)?;
         Scheduler::update_after_schedule(&mut self.sequences, &entries);
-        self.in_flight.push_back((id, entries));
+        let schedule = started.elapsed();
+        self.in_flight.push_back((id, entries, schedule));
         Ok(())
     }
 
@@ -540,9 +585,10 @@ impl EngineCore {
         while !self.input_closed || self.has_requests() {
             let produced = self.step_with_batch_queue()?;
             if !produced.outputs.is_empty() {
-                let aborts = handle(produced)?;
-                if !aborts.is_empty() {
-                    self.abort_requests(&aborts);
+                // The ids a front-end handler returns are its stop-string finishes.
+                let finished = handle(produced)?;
+                if !finished.is_empty() {
+                    self.end_requests(&finished, FinishReason::Stop);
                 }
             }
         }
@@ -553,17 +599,23 @@ impl EngineCore {
         &mut self,
         entries: Vec<BatchEntry>,
         output: ExecutorOutput,
+        schedule: Duration,
     ) -> Result<EngineCoreOutputs> {
         if self.config.log_level >= log::LevelFilter::Debug {
             debug!(
-                "step: {} sequences, {} tokens, {} saves",
-                entries.len() - output.dropped.len(),
-                entries
-                    .iter()
-                    .filter(|e| !output.dropped.contains(&e.index))
-                    .map(|e| e.count)
-                    .sum::<usize>(),
-                output.stored.len(),
+                "{}",
+                step_line(
+                    entries.len() - output.dropped.len(),
+                    entries
+                        .iter()
+                        .filter(|e| !output.dropped.contains(&e.index))
+                        .map(|e| e.count)
+                        .sum::<usize>(),
+                    output.stored.len(),
+                    schedule,
+                    output.forward,
+                    output.sample,
+                )
             );
         }
         let drained = Scheduler::update_from_output(
@@ -577,6 +629,12 @@ impl EngineCore {
                 self.release_if_idle(index);
             }
         }
+        let now = Instant::now();
+        let mut prompt_tokens = 0;
+        let mut cached_tokens = 0;
+        let mut generated_tokens = 0;
+        let mut first_tokens = Vec::new();
+        let mut finished = Vec::new();
         let mut outputs = EngineCoreOutputs::default();
         for sample in output.samples {
             let sequence = &mut self.sequences[sample.index];
@@ -588,9 +646,19 @@ impl EngineCore {
             let stop_token = sample.stop_token;
             if !sample.eos {
                 sequence.push(token);
+                if sequence.first_token.is_none() {
+                    sequence.first_token = Some(now);
+                    first_tokens.push(now.duration_since(sequence.arrival).as_secs_f64());
+                }
+                sequence.last_token = Some(now);
+                generated_tokens += 1;
             }
             let reason = sample.finish_reason;
             let is_prefilling = !sequence.prefill_reported;
+            if is_prefilling {
+                prompt_tokens += sequence.num_prompt_tokens() - sequence.num_cached_tokens;
+                cached_tokens += sequence.num_cached_tokens;
+            }
             sequence.prefill_reported = true;
             outputs.outputs.push(EngineCoreOutput {
                 request_id: sequence.request_id,
@@ -604,6 +672,7 @@ impl EngineCore {
                 },
             });
             if let Some(finish_reason) = reason {
+                finished.push((finish_reason, request_intervals(sequence, now)));
                 sequence.status = SequenceStatus::Finished(finish_reason);
                 self.scheduler.remove(sample.index);
                 self.offer_to_store(sample.index);
@@ -613,6 +682,22 @@ impl EngineCore {
         for index in drained {
             self.release_if_idle(index);
         }
+        self.metrics.record_tokens(
+            prompt_tokens as u64,
+            cached_tokens as u64,
+            generated_tokens as u64,
+        );
+        for seconds in first_tokens {
+            self.metrics.record_time_to_first_token(seconds);
+        }
+        for (reason, intervals) in finished {
+            self.metrics.record_finish(reason, &intervals);
+        }
+        self.metrics.record_scheduler(
+            self.scheduler.num_running(),
+            self.scheduler.num_waiting(),
+            self.cache.usage(),
+        );
         Ok(outputs)
     }
 
@@ -632,7 +717,7 @@ impl EngineCore {
     }
 
     fn update_from_output(&mut self, output: ExecutorOutput) -> Result<EngineCoreOutputs> {
-        let Some((id, entries)) = self.in_flight.pop_front() else {
+        let Some((id, entries, schedule)) = self.in_flight.pop_front() else {
             return Err(Error::Engine(
                 "a batch came back that was not submitted".into(),
             ));
@@ -644,7 +729,7 @@ impl EngineCore {
         {
             return Err(Error::Engine("unexpected executor completion".into()));
         }
-        self.book(entries, output)
+        self.book(entries, output, schedule)
     }
 
     fn process_input_queue(&mut self, mut block: bool) {
@@ -662,5 +747,71 @@ impl EngineCore {
                 Err(TryRecvError::Empty) => break,
             }
         }
+    }
+}
+
+/// A finished request's intervals, as vLLM's `FinishedRequestStats`; an interval is `None`
+/// when the request never reached its start, as one aborted before its first token.
+fn request_intervals(sequence: &Sequence, finish: Instant) -> RequestIntervals {
+    let between = |start: Instant, end: Instant| end.duration_since(start).as_secs_f64();
+    let prefill = sequence
+        .first_token
+        .zip(sequence.first_scheduled)
+        .map(|(token, scheduled)| between(scheduled, token));
+    let decode = sequence
+        .first_token
+        .zip(sequence.last_token)
+        .map(|(first, last)| between(first, last));
+    RequestIntervals {
+        e2e: between(sequence.arrival, finish),
+        queue: sequence
+            .first_scheduled
+            .map(|scheduled| between(sequence.queued, scheduled)),
+        prefill,
+        time_per_output_token: match (decode, sequence.output_len()) {
+            (Some(decode), generated) if generated > 1 => decode / (generated as f64 - 1.0),
+            _ => 0.0,
+        },
+        decode,
+    }
+}
+
+/// The per-step debug line: what ran and how long each part of the step took.
+fn step_line(
+    sequences: usize,
+    tokens: usize,
+    saves: usize,
+    schedule: Duration,
+    forward: Duration,
+    sample: Duration,
+) -> String {
+    format!(
+        "step: {sequences} sequences, {tokens} tokens, {saves} saves, \
+         schedule {:.1} ms, forward {:.1} ms, sample {:.1} ms",
+        schedule.as_secs_f64() * 1e3,
+        forward.as_secs_f64() * 1e3,
+        sample.as_secs_f64() * 1e3
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_step_line_names_its_work_and_its_three_durations() {
+        let line = step_line(
+            3,
+            42,
+            0,
+            Duration::from_micros(100),
+            Duration::from_millis(12),
+            Duration::from_micros(400),
+        );
+        assert_eq!(
+            line,
+            "step: 3 sequences, 42 tokens, 0 saves, \
+             schedule 0.1 ms, forward 12.0 ms, sample 0.4 ms"
+        );
     }
 }

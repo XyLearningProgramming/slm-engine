@@ -19,6 +19,7 @@ slm-engine/
 │   ├── logging.rs              # the log level, and a logger for command-line programs
 │   ├── error.rs                # Error, Result
 │   ├── config.rs               # Config (client settings), EngineConfig, CacheConfig, SchedulerConfig
+│   ├── metrics.rs              # vLLM v1's metrics, defined and recorded; the Prometheus text render
 │   ├── sampling.rs             # SamplingParams, Rng
 │   ├── gguf.rs                 # GGUF metadata and tensor headers
 │   ├── hub.rs                  # Hugging Face cache and download
@@ -60,6 +61,7 @@ slm-engine/
     ├── batching.rs             # chunked and mixed steps equal one-token steps
     ├── engine.rs               # requests share steps and match running alone
     ├── lifecycle.rs            # the request lifecycle over a mock model: early EOS, aborts in flight, dropped rows, seeded sampling, admission
+    ├── metrics.rs              # the metrics and the step line over a mock model, without the real model
     ├── scheduler.rs            # the scheduler's unit rules
     ├── model.rs                # an unknown architecture is refused
     └── connector.rs            # the cache, the shared-prefix checkpoint and the KV connector over a mock model, without the real model
@@ -118,11 +120,15 @@ Conventions:
 - Rules: a sequence never has a step past its length, nor more than two steps in flight; while a batch is in flight, the scheduler takes no blocks from another sequence and releases a finished sequence's blocks only once no step in flight reads them; the runner drops a step scheduled for a sequence that the previous step ended.
 - `AsyncLLM` owns the tokenizer, `OutputProcessor` and `EngineCoreClient`. Its output handler runs on the core thread at step completion, so collectors and string stops progress independently of readers without adding another thread. Direct `EngineCore::start` callers still receive the raw output queue. `add_request` returns a collector, `get` waits for it and `process_outputs` reports how many output steps ran since the previous poll. `generate` streams results and `generate_all` returns the final one. `abort` ends each reader with an abort output. Dropping the engine waits for its last request. `AsyncLLM::memory` reports the model, cache and step bytes.
 - Direct core construction checks the resolved context against the pool again. Terminal release drops the request buffers once all batches and saves have drained. Preemption retains the request for replay.
-- A request is validated and admitted on the caller's thread before anything is queued (`Admission`): an empty or overlong prompt, a token outside the vocabulary, an invalid sampling setting or a duplicate live request id is refused without stopping the engine, and the prompt must fit what one sequence holds alone — its key/value blocks and two live state pages per group. A stop string that ends a request at the front end still reaches the core as an abort (`reqs_to_abort`, as vLLM's `OutputProcessorOutput`), and a dropped `generate` stream aborts its request; `max_num_queued_reqs` and `max_num_queued_tokens` optionally cap the waiting room.
+- A request is validated and admitted on the caller's thread before anything is queued (`Admission`): an empty or overlong prompt, a token outside the vocabulary, an invalid sampling setting or a duplicate live request id is refused without stopping the engine, and the prompt must fit what one sequence holds alone — its key/value blocks and two live state pages per group. A stop string that ends a request at the front end reaches the core through the abort path (`reqs_to_abort`, as vLLM's `OutputProcessorOutput`) but is booked as a stop, and a dropped `generate` stream aborts its request; `max_num_queued_reqs` and `max_num_queued_tokens` optionally cap the waiting room.
 - `OutputProcessor::process_outputs`, the only loop over a step's outputs, decodes new tokens as they arrive (as vLLM's `IncrementalDetokenizer`) and builds `RequestOutput { request_id, prompt_token_ids, outputs: [CompletionOutput { index, text, token_ids, finish_reason, stop_reason }], finished, num_cached_tokens }`.
 - A sequence keeps only `SamplingMetadata` for the worker. Sampled rows share the immutable stop-token IDs across batches and carry their own RNG state and length decision. The front end owns text stops.
 - `SamplingParams`: `output_kind` is cumulative (default), delta or final only; temperature sampling takes an optional per-request seed. `stop` strings end the request once its text contains one (text cut before the string unless `include_stop_str_in_output`), and `stop_token_ids` ends it when one is sampled; `stop_reason` names what stopped it.
-- Logging follows vLLM: `Config::log_level` (none by default) is applied once when an engine starts and only raises the level the process logs at. The program decides where lines go by installing a logger, and `logging::init` is the one offered for command-line programs, which prints the engine's lines only. The engine's one line, a `debug!` per step naming its sequences and tokens, is gated on the engine's own level, so a default engine stays silent even under a host that logs debug.
+
+### Metrics and logging
+- `metrics.rs` records the 16 metrics of vLLM v1's list with vLLM's names, labels, types and meanings: the running, waiting and cache-usage gauges; the prompt, cached-prompt, generation and prefix-cache token counters; `request_success` by `finished_reason` (`stop`, `length`, `abort`); and the per-request histograms — time to first token, and the queue, prefill, decode, inference, end-to-end and time-per-output-token intervals — over vLLM's bucket lists. Every metric carries `model_name` (the GGUF `general.name`) and `engine` (the engine's ordinal in the process). One monotonic clock stamps arrival (on the caller's thread), queued, first scheduled, first and last token; preemptions stay inside the intervals, and `EngineCore` records on its own thread, handing the metrics out through the client and the front end. A request the front end stops with a stop string the core books as `stop`, as vLLM's front end records its own reason. `Metrics::render` writes the Prometheus text format itself.
+- Differences from vLLM v1: no GPU, speculative-decoding or connector metrics and no "skipped waiting" requests; no HTTP endpoint in the engine; the text format is rendered by the engine instead of a Prometheus client library; one monotonic clock for all timestamps, where vLLM mixes a wall-clock arrival with core timestamps; and the blocks only checkpoints hold count as free in `kv_cache_usage_perc`, as vLLM's free queue holds its cached blocks.
+- Logging follows vLLM: `Config::log_level` (none by default) is applied once when an engine starts and only raises the level the process logs at. The program decides where lines go by installing a logger, and `logging::init` is the one offered for command-line programs, which prints the engine's lines only. The engine's one line, a `debug!` per step naming its sequences, tokens and the time of each part (scheduling, forward, sampling), is gated on the engine's own level, so a default engine stays silent even under a host that logs debug.
 
 ### KV connector
 - A KV connector moves cache blocks between the pool and a store outside the engine, as vLLM v1's `KVConnectorBase_V1` does. The local cache is never a connector: every request goes through the pool and the managers, and a connector is a second store reached through them.
@@ -163,7 +169,7 @@ Conventions:
 
 ## Phases
 
-Progress on 2026-12-29: Phases 0 to 3 are built and their gates pass. Phases 4 to 7 are pending and build in this order. Review #1 (2026-12-29) reopened Phase 3 for request isolation, cache ownership and the kernel boundary; its fixes are on `fix/phase-3-request-isolation`.
+Progress on 2026-12-31: Phases 0 to 4 are built and their gates pass. Phases 5 to 7 are pending and build in this order. Review #1 (2026-12-29) reopened Phase 3 for request isolation, cache ownership and the kernel boundary; its fixes are on `fix/phase-3-request-isolation`.
 
 | Done | Date | What it left behind |
 |---|---|---|
@@ -171,10 +177,10 @@ Progress on 2026-12-29: Phases 0 to 3 are built and their gates pass. Phases 4 t
 | 1 | 2026-12-28 | The GGUF reader and the tokenizer, which matches llama.cpp; Qwen3.5-0.8B is the first model |
 | 2 | 2026-12-28 | The scalar Qwen3.5 forward, greedy sampling and `slm-cli`; the generation parity was met. Mac, release mode, one thread: 2.2 tokens/s and 670 MB peak resident memory for 16 tokens |
 | 3 | 2026-12-29 | The engine under Design; then the cache split into pool, bytes, managers and `KVCacheManager`, and the KV connector seam with `memory_store`. Not built: a connector for a store outside the process; metrics (Phase 4) |
+| 4 | 2026-12-31 | The metrics module and the per-step debug line's timings, under Design's "Metrics and logging" |
 
 | # | Builds | Gate | Status | Decisions |
 |---|---|---|---|---|
-| 4 | Metrics and log settings | Metric names and labels match the vLLM v1 list; no request or step logs by default | pending | A new `metrics` module defines and records metrics only; no HTTP endpoint. Built ahead of this phase: `Config::log_level` and one `debug!` line per step; the time of each part is still to add to that line |
 | 5 | Speed: AVX2 kernels, threading, 4-bit KV cache | Within 20% of llama.cpp generation speed on the node; 4-bit and 16-bit answers compared | pending | Iterate on the Mac container first, then benchmark on the node. The attention kernel takes the key/value cache and its length, so one function serves both prompt reading and generation. Built in Phase 3: the cache format (16-bit only) and the single attention kernel; the 4-bit format and the AVX2 versions plug into them. Built ahead of this phase on the review's branch: the kernel boundary (every kernel takes the whole step and plain data, and the delta-net kernel has a model-free reference test), a thread pool per engine, the vocabulary projection once per step, and a lone prompt crossing several blocks per forward. Also measured here: the shared-step prefill threshold and chunk sizes, the delta-net split over sequences and heads, the attention piece split and its scratch, packed-activation sharing, and whether a state page must be zeroed before it is written |
 | 6 | Python binding for slm_server and release pipeline | slm_server runs on the engine; the crate release is published | pending | The release credential stays outside the repository; how it reaches CI is decided in this phase. Also here: bounded core↔front-end channels and the public-surface trim |
 | 7 | Qwen3-0.6B | Compared against llama.cpp | pending | |

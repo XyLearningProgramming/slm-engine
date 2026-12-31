@@ -65,8 +65,10 @@ impl Tokenizer {
         Self::from_parts(pattern, &tokens, &token_types, &merges)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_vocab() -> Self {
+    /// A three-token vocabulary (`a`, `b`, `c`) for tests that need a tokenizer without a
+    /// model file.
+    #[doc(hidden)]
+    pub fn test_vocab() -> Self {
         Self::from_parts(SPLIT_RULES[0].1, &["a", "b", "c"], &[NORMAL; 3], &[]).unwrap()
     }
 

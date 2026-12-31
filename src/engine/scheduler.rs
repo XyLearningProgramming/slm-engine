@@ -7,6 +7,7 @@ use crate::engine::sequence::SequenceStatus;
 use crate::error::Error;
 use crate::error::Result;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 /// One scheduled sequence in a batch. A position at or past `known` reads the token the step
 /// before samples.
@@ -48,6 +49,10 @@ pub struct SchedulerOutput {
     pub preempted: Vec<usize>,
     /// A connector lookup needs another poll, even if no batch can run yet.
     pub waiting_for_connector: bool,
+    /// Tokens the prefix cache was queried for at admission, and the tokens it was holding, as
+    /// vLLM's `PrefixCacheStats` records them.
+    pub prefix_cache_queries: usize,
+    pub prefix_cache_hits: usize,
 }
 
 /// Orders sequences over steps, as the vLLM v1 scheduler does: running sequences come first in
@@ -78,6 +83,14 @@ impl Scheduler {
 
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.running.is_empty()
+    }
+
+    pub fn num_running(&self) -> usize {
+        self.running.len()
+    }
+
+    pub fn num_waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// Running sequences come first in arrival order, then waiting ones are admitted, all within
@@ -158,6 +171,12 @@ impl Scheduler {
             if !cache.admit(seq, hits, external) {
                 break;
             }
+            // As vLLM records at admission, so unscheduled lookups are not counted; a
+            // preempted request's re-admission is left out, as vLLM's own counters leave it.
+            if seq.status != SequenceStatus::Preempted {
+                output.prefix_cache_queries += seq.tokens();
+                output.prefix_cache_hits += local;
+            }
             seq.shared_prefix_boundary = junction;
             if external > 0 {
                 connector.schedule_load(seq.request_id, cache.blocks_for_load(seq, local));
@@ -197,6 +216,9 @@ impl Scheduler {
             let seq = &mut sequences[entry.index];
             debug_assert_eq!(seq.request_id, entry.request_id);
             debug_assert_eq!(seq.steps, entry.step);
+            if seq.first_scheduled.is_none() {
+                seq.first_scheduled = Some(Instant::now());
+            }
             seq.in_flight += 1;
             seq.tokens_ahead += entry.count;
             seq.sampling_in_flight += usize::from(entry.samples());
