@@ -45,6 +45,8 @@ pub struct Sequence {
     pub num_computed_tokens: usize,
     /// First external KV block awaiting local publication on successful completion.
     pub(super) loading_from: Option<usize>,
+    /// After a failed import, replay from the local cache or the prompt.
+    pub(super) load_failed: bool,
     /// Steps prepared but not finished, as one scheduled ahead of the other; their blocks stay allocated.
     pub(super) in_flight: usize,
     /// Tokens those steps read beyond the ones computed, which is where the next step starts.
@@ -92,6 +94,7 @@ impl Sequence {
             params: params.into(),
             num_computed_tokens: 0,
             loading_from: None,
+            load_failed: false,
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,

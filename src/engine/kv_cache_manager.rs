@@ -120,6 +120,13 @@ impl KVCacheManager {
         self.saves.contains_key(&request_id)
     }
 
+    /// The checkpoint has a separate hold. Once the last forward drains,
+    /// neither live state page nor the partial KV tail is a transfer source.
+    pub(super) fn keep_save_sources(&mut self, sequence: &mut Sequence) {
+        let keep = sequence.num_computed_tokens / self.block_size();
+        self.coordinator.release_except_prefix(sequence, keep);
+    }
+
     /// A declined or acknowledged save drops the extra holds exactly once.
     pub(super) fn release_save(&mut self, request_id: u64) -> Option<usize> {
         let save = self.saves.remove(&request_id)?;
