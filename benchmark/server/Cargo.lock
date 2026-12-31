@@ -1416,7 +1416,6 @@ dependencies = [
  "half",
  "log",
  "memmap2",
- "rayon",
  "sha2",
  "tempfile",
  "tokenizers",

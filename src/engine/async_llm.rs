@@ -75,6 +75,10 @@ impl AsyncLLM {
             model_bytes: model.info().model_bytes,
             cache_bytes: (engine_config.cache.num_blocks * engine_config.cache.bytes_per_block)
                 as u64,
+            connector_bytes: engine_config.local_ssd.as_ref().map_or(0, |_| {
+                crate::config::LocalSsdConfig::buffer_bytes(engine_config.cache.bytes_per_block)
+                    .expect("validated transfer buffer size") as u64
+            }),
             step_bytes: (engine_config.scheduler.max_num_batched_tokens
                 * model.info().step_bytes_per_token
                 + engine_config.scheduler.max_num_seqs * model.info().vocab_size as usize * 4)
@@ -299,11 +303,13 @@ pub struct MemoryUsage {
     pub model_bytes: u64,
     pub cache_bytes: u64,
     pub step_bytes: u64,
+    /// The connector's reserved transfer buffers, excluding its disk file.
+    pub connector_bytes: u64,
 }
 
 impl MemoryUsage {
     pub fn total_bytes(&self) -> u64 {
-        self.model_bytes + self.cache_bytes + self.step_bytes
+        self.model_bytes + self.cache_bytes + self.step_bytes + self.connector_bytes
     }
 }
 
