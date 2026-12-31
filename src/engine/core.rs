@@ -13,6 +13,7 @@ use std::time::Instant;
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::error::Result;
+use crate::kernels::timing::KernelTimes;
 use crate::logging::raise_level;
 use crate::metrics::FinishedRequestStats;
 use crate::metrics::IterationStats;
@@ -654,6 +655,7 @@ impl EngineCore {
                     schedule,
                     output.forward,
                     output.sample,
+                    &output.kernels,
                 )
             );
         }
@@ -870,7 +872,8 @@ fn request_timings(sequence: &Sequence, now: Instant) -> RequestTimings {
     }
 }
 
-/// The per-step debug line: what ran and how long each part of the step took.
+/// The per-step debug line: what ran and how long each part of the step took, the kernels that
+/// took time named after the forward's own duration.
 fn step_line(
     sequences: usize,
     tokens: usize,
@@ -878,14 +881,35 @@ fn step_line(
     schedule: Duration,
     forward: Duration,
     sample: Duration,
+    kernels: &KernelTimes,
 ) -> String {
-    format!(
+    let mut line = format!(
         "step: {sequences} sequences, {tokens} tokens, {saves} saves, \
          schedule {:.1} ms, forward {:.1} ms, sample {:.1} ms",
         schedule.as_secs_f64() * 1e3,
         forward.as_secs_f64() * 1e3,
         sample.as_secs_f64() * 1e3
-    )
+    );
+    let families = [
+        ("matmul", kernels.matmul),
+        ("kv_store", kernels.kv_store),
+        ("attention", kernels.attention),
+        ("delta_net", kernels.delta_net),
+        ("norm", kernels.norm),
+        ("rotary_embedding", kernels.rotary_embedding),
+        ("embedding", kernels.embedding),
+        ("dequantize", kernels.dequantize),
+    ];
+    let spent: Vec<String> = families
+        .iter()
+        .filter(|(_, time)| !time.is_zero())
+        .map(|(name, time)| format!("{name} {:.1} ms", time.as_secs_f64() * 1e3))
+        .collect();
+    if !spent.is_empty() {
+        line.push_str(" kernels ");
+        line.push_str(&spent.join(" "));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -893,7 +917,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_step_line_names_its_work_and_its_three_durations() {
+    fn the_step_line_names_its_work_and_its_durations() {
         let line = step_line(
             3,
             42,
@@ -901,11 +925,37 @@ mod tests {
             Duration::from_micros(100),
             Duration::from_millis(12),
             Duration::from_micros(400),
+            &KernelTimes::default(),
         );
         assert_eq!(
             line,
             "step: 3 sequences, 42 tokens, 0 saves, \
              schedule 0.1 ms, forward 12.0 ms, sample 0.4 ms"
+        );
+    }
+
+    #[test]
+    fn the_step_line_names_only_the_kernels_that_took_time() {
+        let kernels = KernelTimes {
+            matmul: Duration::from_micros(12_300),
+            attention: Duration::from_micros(400),
+            norm: Duration::from_micros(200),
+            ..KernelTimes::default()
+        };
+        let line = step_line(
+            1,
+            8,
+            0,
+            Duration::from_micros(100),
+            Duration::from_millis(12),
+            Duration::from_micros(400),
+            &kernels,
+        );
+        assert_eq!(
+            line,
+            "step: 1 sequences, 8 tokens, 0 saves, \
+             schedule 0.1 ms, forward 12.0 ms, sample 0.4 ms \
+             kernels matmul 12.3 ms attention 0.4 ms norm 0.2 ms"
         );
     }
 }

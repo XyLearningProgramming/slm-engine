@@ -173,13 +173,6 @@ pub(crate) struct DeltaNetLayer<'a> {
     pub eps: f32,
 }
 
-/// The recurrent step of a gated delta net over the whole step, one sequence at a time and in
-/// token order: the short causal convolution, the L2-normalized q and k, the decay of the
-/// recurrent state by the token's gate with the token written into it, then the output read from
-/// the state. `mixed_qkv`, `b` and `a` hold one row per token and `core_attn_out` receives one
-/// row of `n_heads * head_dim` per token. `queries` is the per-sequence offset table `[B+1]`;
-/// `pages` holds, per sequence, the pieces of the state page it reads before the step and the
-/// page it writes. The shape of vLLM's `cpu_gdn_attention_core`.
 pub(crate) fn delta_net(
     mixed_qkv: &[f32],
     b: &[f32],

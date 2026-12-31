@@ -1,8 +1,6 @@
-use super::dequantize;
+use crate::kernels::dequantize::dequantize;
 use crate::weights::Tensor;
 
-/// vLLM's `VocabParallelEmbedding.forward` for one CPU shard. Only the rows
-/// selected by this step's token IDs are dequantized.
 pub fn embedding(out: &mut [f32], tokens: &[u32], weight: &Tensor) {
     let width = weight.in_dim();
     assert_eq!(out.len(), tokens.len() * width);
@@ -14,7 +12,7 @@ pub fn embedding(out: &mut [f32], tokens: &[u32], weight: &Tensor) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::scalar::fixtures::f16_bytes;
+    use crate::kernels::fixtures::f16_bytes;
     use crate::weights::Quant;
 
     #[test]

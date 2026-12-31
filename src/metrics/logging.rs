@@ -8,6 +8,8 @@ use log::debug;
 use super::IterationStats;
 use super::SchedulerStats;
 use super::StatLogger;
+use crate::kernels::Isa;
+use crate::kernels::isa;
 
 /// How often the summary line falls due, vLLM's default `log_interval`.
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -104,6 +106,7 @@ impl StatLogger for LoggingStatLogger {
                 self.block_size,
                 self.num_blocks,
                 self.prefix_caching,
+                isa(),
             )
         );
     }
@@ -144,18 +147,25 @@ fn summary_line(
     )
 }
 
-/// The startup line, which names the engine the way vLLM's startup line names its config.
+/// The startup line, which names the engine the way vLLM's startup line names its config, and
+/// the kernels it runs.
 fn startup_line(
     model_name: &str,
     max_model_len: u32,
     block_size: usize,
     num_blocks: usize,
     prefix_caching: bool,
+    isa: Isa,
 ) -> String {
+    let caching = if prefix_caching { "on" } else { "off" };
+    let kernels = match isa {
+        Isa::Scalar => "scalar",
+        Isa::Avx2 => "avx2",
+    };
     format!(
         "engine started: model {model_name}, max_model_len {max_model_len}, \
-         block_size {block_size}, {num_blocks} cache blocks, prefix caching {}",
-        if prefix_caching { "on" } else { "off" }
+         block_size {block_size}, {num_blocks} cache blocks, prefix caching {caching}, \
+         kernels {kernels}"
     )
 }
 
@@ -184,14 +194,14 @@ mod tests {
     #[test]
     fn the_startup_line_names_the_engine() {
         assert_eq!(
-            startup_line("echo", 1024, 16, 100, true),
+            startup_line("echo", 1024, 16, 100, true, Isa::Scalar),
             "engine started: model echo, max_model_len 1024, block_size 16, \
-             100 cache blocks, prefix caching on"
+             100 cache blocks, prefix caching on, kernels scalar"
         );
         assert_eq!(
-            startup_line("echo", 8, 4, 10, false),
+            startup_line("echo", 8, 4, 10, false, Isa::Avx2),
             "engine started: model echo, max_model_len 8, block_size 4, \
-             10 cache blocks, prefix caching off"
+             10 cache blocks, prefix caching off, kernels avx2"
         );
     }
 

@@ -1,12 +1,12 @@
-use super::formats::Q4K;
-use super::formats::Q5K;
-use super::formats::Q6K;
-use super::formats::Q8_0;
-use super::formats::f16_at;
-use super::formats::q6_int;
-use super::formats::scale_min_k4;
 use crate::kernels::count;
 use crate::kernels::for_pieces;
+use crate::kernels::formats::Q4K;
+use crate::kernels::formats::Q5K;
+use crate::kernels::formats::Q6K;
+use crate::kernels::formats::Q8_0;
+use crate::kernels::formats::f16_at;
+use crate::kernels::formats::q6_int;
+use crate::kernels::formats::scale_min_k4;
 use crate::weights::Quant;
 use crate::weights::Tensor;
 use half::f16;
@@ -14,8 +14,6 @@ use half::f16;
 const QK_K: usize = 256;
 const QK8_0: usize = 32;
 
-/// `out[tokens][out_dim]` is `x[tokens][in_dim]` times the weight rows: each token's activations are
-/// rounded once, and every weight row is read once for all the tokens.
 pub fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
     let in_dim = weight.in_dim();
     let out_dim = weight.out_dim();
@@ -370,10 +368,10 @@ impl RowDot for Q6K {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::scalar::fixtures::f16_bytes;
-    use crate::kernels::scalar::fixtures::q4_k_block;
-    use crate::kernels::scalar::fixtures::q5_k_block;
-    use crate::kernels::scalar::fixtures::q6_k_block;
+    use crate::kernels::fixtures::f16_bytes;
+    use crate::kernels::fixtures::q4_k_block;
+    use crate::kernels::fixtures::q5_k_block;
+    use crate::kernels::fixtures::q6_k_block;
 
     #[test]
     fn quantizes_activations_per_256_values() {
