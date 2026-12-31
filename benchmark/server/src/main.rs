@@ -44,6 +44,9 @@ struct Args {
     max_num_seqs: usize,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     prefix_caching: bool,
+    /// Names the kernel build under test (scalar, avx2, ...); only recorded, for the log line and /metrics.
+    #[arg(long, default_value = "unspecified")]
+    kernels: String,
 }
 
 #[derive(Default)]
@@ -58,6 +61,7 @@ struct App {
     engine: Mutex<AsyncLLM>,
     counters: Counters,
     memory: slm_engine::engine::MemoryUsage,
+    kernels: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resolved = engine.config();
     let memory = engine.memory();
     eprintln!(
+        "slm-bench-server: kernels {kernels}",
+        kernels = args.kernels
+    );
+    eprintln!(
         "slm-bench-server: weights {:.0} MiB, cache pool {:.0} MiB ({} blocks of {} B), step buffers {:.0} MiB; max_model_len {}, max_num_seqs {}, step budget {} tokens, {} threads",
         memory.model_bytes as f64 / 1048576.0,
         memory.cache_bytes as f64 / 1048576.0,
@@ -133,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved.scheduler.max_num_batched_tokens,
         resolved.num_threads
     );
-    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory });
+    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory, kernels: Box::leak(args.kernels.into_boxed_str()) });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/health", get(health))
@@ -157,7 +165,7 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     let c = &app.counters;
     let m = &app.memory;
     format!(
-        "# HELP slm_bench_requests_total Requests the adapter admitted.\n# TYPE slm_bench_requests_total counter\nslm_bench_requests_total {}\n# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.\n# TYPE slm_bench_prompt_tokens_total counter\nslm_bench_prompt_tokens_total {}\n# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.\n# TYPE slm_bench_cached_tokens_total counter\nslm_bench_cached_tokens_total {}\n# HELP slm_bench_output_tokens_total Tokens generated.\n# TYPE slm_bench_output_tokens_total counter\nslm_bench_output_tokens_total {}\n# HELP slm_bench_model_bytes Model weights as the engine accounts them.\n# TYPE slm_bench_model_bytes gauge\nslm_bench_model_bytes {}\n# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.\n# TYPE slm_bench_cache_bytes gauge\nslm_bench_cache_bytes {}\n# HELP slm_bench_step_bytes Step buffers as the engine accounts them.\n# TYPE slm_bench_step_bytes gauge\nslm_bench_step_bytes {}\n",
+        "# HELP slm_bench_requests_total Requests the adapter admitted.\n# TYPE slm_bench_requests_total counter\nslm_bench_requests_total {}\n# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.\n# TYPE slm_bench_prompt_tokens_total counter\nslm_bench_prompt_tokens_total {}\n# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.\n# TYPE slm_bench_cached_tokens_total counter\nslm_bench_cached_tokens_total {}\n# HELP slm_bench_output_tokens_total Tokens generated.\n# TYPE slm_bench_output_tokens_total counter\nslm_bench_output_tokens_total {}\n# HELP slm_bench_model_bytes Model weights as the engine accounts them.\n# TYPE slm_bench_model_bytes gauge\nslm_bench_model_bytes {}\n# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.\n# TYPE slm_bench_cache_bytes gauge\nslm_bench_cache_bytes {}\n# HELP slm_bench_step_bytes Step buffers as the engine accounts them.\n# TYPE slm_bench_step_bytes gauge\nslm_bench_step_bytes {}\n# HELP slm_bench_kernels_info The kernel build under test, as given at launch.\n# TYPE slm_bench_kernels_info gauge\nslm_bench_kernels_info{{name=\"{}\"}} 1\n",
         c.requests.load(Ordering::Relaxed),
         c.prompt_tokens.load(Ordering::Relaxed),
         c.cached_tokens.load(Ordering::Relaxed),
@@ -165,6 +173,7 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
         m.model_bytes,
         m.cache_bytes,
         m.step_bytes,
+        app.kernels
     )
 }
 

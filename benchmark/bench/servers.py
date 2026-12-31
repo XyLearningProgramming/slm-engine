@@ -32,6 +32,7 @@ class Server:
     ubatch: int = 512
     cache_ram_mib: int = 128
     capacity_ctx: int = 8192
+    kernels: str = "scalar"
     dtype: str = "float16"
     batched_tokens: int | None = None
     eager: bool = False
@@ -52,6 +53,7 @@ class Server:
                 "--model", f"/models/{self.model}", "--port", str(self.port), "--threads", str(THREADS),
                 "--max-model-len", str(per_sequence), "--max-num-seqs", str(conc),
                 *(["--prefix-caching", "true"] if cache else ["--prefix-caching", "false"]),
+                "--kernels", self.kernels,
             ]
         if self.framework == "llamacpp":
             return [
@@ -120,9 +122,10 @@ def servers(vllm_tag: str) -> dict[str, Server]:
         free.update(capacity_ctx=capacity_ctx, tags={"series": "free", **weights})
         out[f"llamacpp-{short}"] = Server(key=f"llamacpp-{short}", model=model, **{**llama, **pod})
         out[f"llamacpp-{short}-free"] = Server(key=f"llamacpp-{short}-free", model=model, **{**llama, **free})
-    out["slm-qwen35"] = Server(
-        key="slm-qwen35", framework="slm", image=SLM_IMAGE, port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
-        memory="1g", tags={"series": "pod", "weights": "Q4_K_M"},
+    # One key per kernel build: the scalar reference kernels today, an AVX2 build next (its own image tag).
+    out["slm-qwen35-scalar"] = Server(
+        key="slm-qwen35-scalar", framework="slm", image=SLM_IMAGE, port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
+        memory="1g", kernels="scalar", tags={"series": "pod", "weights": "Q4_K_M", "kernels": "scalar"},
     )
     out["vllm-qwen06"] = Server(
         key="vllm-qwen06", framework="vllm", image=VLLM_IMAGE.format(tag=vllm_tag), port=8001,

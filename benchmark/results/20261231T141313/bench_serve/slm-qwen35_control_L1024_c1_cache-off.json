@@ -1,0 +1,72 @@
+{
+ "date": 1798699637.305985,
+ "backend": "slm",
+ "model_id": "Qwen3.5-0.8B-Q4_K_M.gguf",
+ "num_prompts": 3,
+ "max_concurrency": 1,
+ "duration": 912.712010964,
+ "completed": 3,
+ "total_input_tokens": 3162,
+ "total_output_tokens": 192,
+ "request_throughput": 0.0032869075502046053,
+ "output_throughput": 0.21036208321309474,
+ "scenario": "slm-qwen35_control_L1024_c1_cache-off",
+ "flags": [
+  "--model",
+  "/models/Qwen3.5-0.8B-Q4_K_M.gguf",
+  "--port",
+  "8091",
+  "--threads",
+  "2",
+  "--max-model-len",
+  "1152",
+  "--max-num-seqs",
+  "1",
+  "--prefix-caching",
+  "false"
+ ],
+ "limits": {
+  "cpu_max": "200000 100000",
+  "memory_max": 1073741824,
+  "memory_peak": 135385088,
+  "memory_current": 91881472
+ },
+ "memory_limit": null,
+ "memory": {
+  "after_load": 92246016,
+  "peak_sampled": 304738304,
+  "peak_cgroup": 306176000,
+  "anon_end": 292671488,
+  "file_end": 8134656,
+  "samples": 3977
+ },
+ "cpu_seconds": 1463.012055,
+ "cores_used": 1.6029284565399515,
+ "load_s": 0.8744132090359926,
+ "error": null,
+ "by_group": {
+  "off": {
+   "completed": 3,
+   "total_input_tokens": 3162,
+   "total_output_tokens": 192,
+   "output_throughput": 0.17078108400909287,
+   "mean_ttft_ms": 330903.2150696342,
+   "median_ttft_ms": 299503.55183391366,
+   "std_ttft_ms": 130549.51663031017,
+   "p90_ttft_ms": 463231.54553317,
+   "p99_ttft_ms": 500070.34411550267,
+   "mean_tpot_ms": 695.9610804712162,
+   "median_tpot_ms": 638.2247619053703,
+   "p90_tpot_ms": 991.9079211692045,
+   "p99_tpot_ms": 1071.4866320035671,
+   "mean_itl_ms": 695.936439593357,
+   "median_itl_ms": 609.842041041702,
+   "p90_itl_ms": 1153.3402333967388,
+   "p99_itl_ms": 1326.4003170421347,
+   "mean_e2el_ms": 374748.7631393208,
+   "median_e2el_ms": 339711.711833952,
+   "p90_e2el_ms": 525721.7445668299,
+   "p99_e2el_ms": 567574.0019317274
+  }
+ }
+}
