@@ -1,10 +1,10 @@
-//! The AVX2 variant of the 16-bit key/value cache operations. The scalar module's `CacheValues`
-//! implementation chooses these when `isa()` reports avx2, fma and f16c. Every value the scalar
-//! variant rounds is rounded the same way here, and the arithmetic runs in the same order; the
-//! one difference is the score dot product's `f64` partial sums, which are accumulated eight
-//! lanes at a time and folded once in a fixed order.
+//! The AVX2 variant of the key/value cache operations. The scalar module's `CacheValues`
+//! implementations choose these when `isa()` reports avx2, fma and f16c. Every value the
+//! scalar variant rounds is rounded the same way here, and the arithmetic runs in the same
+//! order; the one difference is the score dot product's `f64` partial sums, which are
+//! accumulated eight lanes at a time and folded once in a fixed order.
 
-use super::scalar::value;
+use super::scalar;
 use crate::kernels::KvView;
 use crate::kernels::sigmoid;
 use half::f16;
@@ -35,6 +35,70 @@ pub(super) unsafe fn pack_f16(dst: &mut [u8], src: &[f32]) {
     }
 }
 
+/// Packs `src` in llama.cpp's `q4_0` layout, byte-identical to the scalar packing: the same
+/// scale, the same truncation toward zero of `x * id + 8.5`, and the same clamp at 15. The
+/// maximum keeps the earliest of equal values, as the reference's strict comparison does.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn pack_q4(dst: &mut [u8], src: &[f32]) {
+    let blocks = src.len() / 16;
+    assert!(
+        dst.len() >= blocks * 10,
+        "the destination holds the packed blocks"
+    );
+    let magnitude = _mm256_set1_epi32(0x7FFF_FFFF);
+    let eight = _mm256_set1_ps(8.5);
+    let limit = _mm256_set1_ps(15.0);
+    for b in 0..blocks {
+        let values = &src[b * 16..][..16];
+        let first = unsafe { _mm256_loadu_ps(values.as_ptr()) };
+        let second = unsafe { _mm256_loadu_ps(values[8..].as_ptr()) };
+        let abs = |packed: __m256| _mm256_and_ps(packed, _mm256_castsi256_ps(magnitude));
+        let abs_first = abs(first);
+        let abs_second = abs(second);
+        let both = _mm256_max_ps(abs_first, abs_second);
+        let halved = _mm256_max_ps(both, _mm256_permute2f128_ps(both, both, 1));
+        let quarter = _mm256_max_ps(halved, _mm256_permute_ps(halved, 0b01_00_11_10));
+        let amax = _mm256_max_ps(quarter, _mm256_permute_ps(quarter, 0b10_01_00_11));
+        let mut lanes = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), amax) };
+        let max = if lanes[0] == 0.0 {
+            0.0
+        } else {
+            let find = |half: __m256, values: &[f32]| {
+                let bits =
+                    _mm256_movemask_ps(_mm256_cmp_ps(half, _mm256_set1_ps(lanes[0]), _CMP_EQ_OQ));
+                (bits != 0).then(|| values[bits.trailing_zeros() as usize])
+            };
+            find(abs_first, &values[..8])
+                .or_else(|| find(abs_second, &values[8..]))
+                .expect("the maximum's magnitude is in the block")
+        };
+        let d = max / -8.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let by_id = _mm256_set1_ps(id);
+
+        // The nibbles: `x * id + 8.5` truncated toward zero and clamped at 15.
+        let nibbles = |packed: __m256| -> [u8; 8] {
+            let shifted = _mm256_add_ps(_mm256_mul_ps(packed, by_id), eight);
+            let rounded = _mm256_min_ps(_mm256_round_ps(shifted, _MM_FROUND_TO_ZERO), limit);
+            let mut lanes = [0i32; 8];
+            unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), _mm256_cvtps_epi32(rounded)) };
+            let mut bytes = [0u8; 8];
+            for (byte, lane) in bytes.iter_mut().zip(lanes) {
+                *byte = lane as u8;
+            }
+            bytes
+        };
+        let low = nibbles(first);
+        let high = nibbles(second);
+        let block = &mut dst[b * 10..][..10];
+        block[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for j in 0..8 {
+            block[2 + j] = low[j] | (high[j] << 4);
+        }
+    }
+}
+
 /// `rounded` receives the query rounded to 16-bit and back, as the scalar variant does.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn round_query(rounded: &mut [f32], query: &[f32]) {
@@ -54,8 +118,8 @@ unsafe fn round_query(rounded: &mut [f32], query: &[f32]) {
     }
 }
 
-/// The score dot product of one cached position: `f32` products of the 16-bit key and the
-/// rounded query, widened to `f64` and accumulated in eight lanes — four from each half of
+/// The score dot product of one cached 16-bit position: `f32` products of the stored value and
+/// the rounded query, widened to `f64` and accumulated in eight lanes — four from each half of
 /// every eight-value chunk — folded once in a fixed order, with the tail in sequence after them.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot(keys: &[u8], rounded: &[f32]) -> f64 {
@@ -76,7 +140,7 @@ unsafe fn dot(keys: &[u8], rounded: &[f32]) -> f64 {
     let mut dot = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
         + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
     for (j, &r) in rounded[i..].iter().enumerate() {
-        dot += f64::from(value(keys, i + j) * r);
+        dot += f64::from(scalar::value(keys, i + j) * r);
     }
     dot
 }
@@ -114,7 +178,7 @@ unsafe fn accumulate(acc: &mut [f32], values: &[u8], weight: f32) {
         i += 8;
     }
     for (j, acc) in acc[i..].iter_mut().enumerate() {
-        *acc += value(values, i + j) * weight;
+        *acc += scalar::value(values, i + j) * weight;
     }
 }
 
@@ -165,9 +229,121 @@ pub(super) unsafe fn attend_f16(
     }
 }
 
+/// One 16-value block of the 4-bit cache, dequantized as two eight-value chunks in block order:
+/// the low nibbles then the high nibbles, each `(nibble - 8) * d` — the subtraction exact, the
+/// multiplication rounded once, exactly as the scalar dequantization does.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dequant_block(bytes: &[u8]) -> (__m256, __m256) {
+    unsafe {
+        let d = _mm256_set1_ps(f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32());
+        let nibbles = _mm256_cvtepu8_epi32(_mm_loadl_epi64(bytes[2..].as_ptr().cast()));
+        let low = _mm256_cvtepi32_ps(_mm256_and_si256(nibbles, _mm256_set1_epi32(0x0F)));
+        let high = _mm256_cvtepi32_ps(_mm256_srli_epi32(nibbles, 4));
+        let eight = _mm256_set1_ps(8.0);
+        (
+            _mm256_mul_ps(_mm256_sub_ps(low, eight), d),
+            _mm256_mul_ps(_mm256_sub_ps(high, eight), d),
+        )
+    }
+}
+
+/// The score dot product over the 4-bit keys: each block's two chunks of dequantized values are
+/// multiplied by the rounded query in `f32`, widened to `f64` and accumulated as `dot`
+/// accumulates its chunks.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q4(keys: &[u8], rounded: &[f32]) -> f64 {
+    let mut low = _mm256_setzero_pd();
+    let mut high = _mm256_setzero_pd();
+    for b in 0..rounded.len() / 16 {
+        let (first, second) = unsafe { dequant_block(&keys[b * 10..][..10]) };
+        let products = unsafe {
+            [
+                _mm256_mul_ps(first, _mm256_loadu_ps(rounded[b * 16..].as_ptr())),
+                _mm256_mul_ps(second, _mm256_loadu_ps(rounded[b * 16 + 8..].as_ptr())),
+            ]
+        };
+        for products in products {
+            low = _mm256_add_pd(low, _mm256_cvtps_pd(_mm256_castps256_ps128(products)));
+            high = _mm256_add_pd(high, _mm256_cvtps_pd(_mm256_extractf128_ps(products, 1)));
+        }
+    }
+    let mut lanes = [0.0f64; 8];
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), low) };
+    unsafe { _mm256_storeu_pd(lanes[4..].as_mut_ptr(), high) };
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+}
+
+/// Adds `weight` times the 4-bit values of one position to the accumulator, block by block,
+/// with the scalar variant's two operations per value.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn accumulate_q4(acc: &mut [f32], values: &[u8], weight: f32) {
+    let by = _mm256_set1_ps(weight);
+    for b in 0..acc.len() / 16 {
+        let (first, second) = unsafe { dequant_block(&values[b * 10..][..10]) };
+        for (packed, at) in [
+            (first, acc[b * 16..].as_mut_ptr()),
+            (second, acc[b * 16 + 8..].as_mut_ptr()),
+        ] {
+            unsafe {
+                _mm256_storeu_ps(
+                    at,
+                    _mm256_add_ps(_mm256_loadu_ps(at), _mm256_mul_ps(packed, by)),
+                )
+            };
+        }
+    }
+}
+
+/// Attention of one query token and head over the 4-bit cache: the scalar variant's arithmetic
+/// in the scalar variant's order, except the score dot product's `f64` partial sums.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn attend_q4(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    kv: usize,
+    block_table: &[u32],
+    end: usize,
+    scale: f32,
+    work: &mut [f32],
+) {
+    let hd = cache.layout.head_dim;
+    let (query, gate) = q.split_at(hd);
+    let (vkq, rounded) = work.split_at_mut(hd);
+    unsafe { round_query(rounded, query) };
+    vkq.fill(0.0);
+    let head_bytes = cache.layout.format.head_bytes(hd);
+    let mut m = f32::NEG_INFINITY;
+    let mut sum = 0.0f32;
+    for t in 0..=end {
+        let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
+        let keys = &cache.k[offset..][..head_bytes];
+        let score = unsafe { dot_q4(keys, rounded) } as f32 * scale;
+        let (ms, vs);
+        if score > m {
+            let old = m;
+            m = score;
+            ms = (old - m).exp();
+            vs = 1.0;
+            unsafe { rescale(vkq, ms) };
+        } else {
+            ms = 1.0;
+            vs = (score - m).exp();
+        }
+        let values = &cache.v[offset..][..head_bytes];
+        unsafe { accumulate_q4(vkq, values, vs) };
+        sum = sum * ms + vs;
+    }
+    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+    for i in 0..hd {
+        out[i] = vkq[i] * inv * sigmoid(gate[i]);
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::super::scalar;
     use super::super::scenarios;
     use super::*;
     use crate::kernels::CacheFormat;
@@ -176,26 +352,10 @@ mod tests {
     use crate::kernels::isa;
 
     /// Which variant a comparison runs.
+    #[derive(Clone, Copy)]
     enum Variant {
         Scalar,
         Avx2,
-    }
-
-    /// A deterministic pseudo-random stream, so a scenario repeats exactly.
-    struct Random(u32);
-
-    impl Random {
-        fn new(seed: u32) -> Self {
-            Self(seed | 1)
-        }
-
-        /// The next value in `[-1, 1)`.
-        fn next_f32(&mut self) -> f32 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 17;
-            self.0 ^= self.0 << 5;
-            (self.0 >> 8) as f32 / 8_388_608.0 - 1.0
-        }
     }
 
     fn avx2_here() -> bool {
@@ -209,7 +369,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn attend_as(
         variant: Variant,
-        layout: &KvLayout,
+        layout: KvLayout,
         heads: usize,
         q: &[f32],
         k: &[u8],
@@ -221,11 +381,7 @@ mod tests {
         let rows = q.len() / (heads * 2 * hd);
         let group = heads / layout.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
-        let cache = KvView {
-            k,
-            v,
-            layout: *layout,
-        };
+        let cache = KvView { k, v, layout };
         let mut out = vec![0.0f32; rows * heads * hd];
         let mut work = vec![0.0f32; 2 * hd];
         for r in 0..rows {
@@ -234,8 +390,8 @@ mod tests {
                 let row = (r * heads + h) * hd;
                 let output = &mut out[row..][..hd];
                 let query = &q[row * 2..][..2 * hd];
-                match variant {
-                    Variant::Scalar => scalar::attend_f16(
+                match (variant, layout.format) {
+                    (Variant::Scalar, CacheFormat::F16) => scalar::attend_f16(
                         output,
                         query,
                         &cache,
@@ -245,9 +401,30 @@ mod tests {
                         scale,
                         &mut work,
                     ),
-                    // SAFETY: the tests run only after `avx2_here()` reported the features.
-                    Variant::Avx2 => unsafe {
+                    (Variant::Avx2, CacheFormat::F16) => unsafe {
                         attend_f16(
+                            output,
+                            query,
+                            &cache,
+                            h / group,
+                            table,
+                            end,
+                            scale,
+                            &mut work,
+                        )
+                    },
+                    (Variant::Scalar, CacheFormat::Q4) => scalar::attend_q4(
+                        output,
+                        query,
+                        &cache,
+                        h / group,
+                        table,
+                        end,
+                        scale,
+                        &mut work,
+                    ),
+                    (Variant::Avx2, CacheFormat::Q4) => unsafe {
+                        attend_q4(
                             output,
                             query,
                             &cache,
@@ -266,21 +443,13 @@ mod tests {
 
     fn attend_scenario(
         variant: Variant,
+        s: &scenarios::Scenario,
         q: &[f32],
         k: &[u8],
         v: &[u8],
         seq_len: usize,
     ) -> Vec<f32> {
-        attend_as(
-            variant,
-            &scenarios::layout(),
-            scenarios::HEADS,
-            q,
-            k,
-            v,
-            &scenarios::table(),
-            seq_len,
-        )
+        attend_as(variant, s.layout(), s.heads(), q, k, v, &s.table(), seq_len)
     }
 
     fn assert_same_bits(got: &[f32], expected: &[f32]) {
@@ -293,17 +462,135 @@ mod tests {
         }
     }
 
-    #[test]
-    fn packs_rows_as_f16() {
+    /// One scenario: the AVX2 attention against the scalar one, the AVX2 chunk forms against
+    /// the one-token-at-a-time form, and a chunk's blindness to positions after its own.
+    fn scenario_matches_scalar(
+        s: &scenarios::Scenario,
+        store_tokens: usize,
+        attend_seq_len: usize,
+    ) {
         if !avx2_here() {
             skipped();
             return;
         }
-        let fixed = vec![0.5, -0.25, 2.0, 1.0];
-        let mut random = Random::new(1);
-        let odd: Vec<f32> = (0..13).map(|_| random.next_f32()).collect();
-        let wide: Vec<f32> = (0..512).map(|_| random.next_f32()).collect();
-        for row in [fixed, odd, wide] {
+        let mut k = s.slab(4);
+        let mut v = s.slab(4);
+        s.store(&mut k, &mut v, store_tokens);
+        let mut chunk = s.query(store_tokens - 2);
+        chunk.extend(s.query(store_tokens - 1));
+        let together = attend_scenario(Variant::Avx2, s, &chunk, &k, &v, attend_seq_len);
+        let expected = attend_scenario(Variant::Scalar, s, &chunk, &k, &v, attend_seq_len);
+        assert_same_bits(&together, &expected);
+        let mut apart = attend_scenario(
+            Variant::Avx2,
+            s,
+            &s.query(store_tokens - 2),
+            &k,
+            &v,
+            attend_seq_len - 1,
+        );
+        apart.extend(attend_scenario(
+            Variant::Avx2,
+            s,
+            &s.query(store_tokens - 1),
+            &k,
+            &v,
+            attend_seq_len,
+        ));
+        assert_same_bits(&together, &apart);
+
+        let mut read_ahead = s.query(attend_seq_len - 2);
+        read_ahead.extend(s.query(attend_seq_len - 1));
+        let before = attend_scenario(Variant::Avx2, s, &read_ahead, &k, &v, attend_seq_len);
+        let expected = attend_scenario(Variant::Scalar, s, &read_ahead, &k, &v, attend_seq_len);
+        assert_same_bits(&before, &expected);
+        let mut k_rows = Vec::new();
+        let mut v_rows = Vec::new();
+        for pos in attend_seq_len..store_tokens {
+            k_rows.extend(s.keys(pos + 7));
+            v_rows.extend(s.keys(pos + 70));
+        }
+        if !k_rows.is_empty() {
+            s.store_at(&mut k, &mut v, &s.table(), attend_seq_len, &k_rows, &v_rows);
+        }
+        assert_same_bits(
+            &attend_scenario(Variant::Avx2, s, &read_ahead, &k, &v, attend_seq_len),
+            &before,
+        );
+    }
+
+    #[test]
+    fn the_small_scenarios_match_the_scalar_variant() {
+        scenario_matches_scalar(&scenarios::Scenario::f16(), 6, 4);
+        scenario_matches_scalar(&scenarios::Scenario::q4(), 6, 4);
+    }
+
+    #[test]
+    fn softmax_scenarios_match_the_scalar_variant() {
+        scenario_matches_scalar(&scenarios::Scenario::f16(), 4, 4);
+        scenario_matches_scalar(&scenarios::Scenario::q4(), 4, 4);
+    }
+
+    #[test]
+    fn shared_prefixes_with_distinct_tails_match_the_scalar_variant() {
+        if !avx2_here() {
+            skipped();
+            return;
+        }
+        for s in [scenarios::Scenario::f16(), scenarios::Scenario::q4()] {
+            let heads = s.heads();
+            let hd = s.layout().head_dim;
+            let mut k = s.slab(4);
+            let mut v = s.slab(4);
+            s.store(&mut k, &mut v, 6);
+            let tail = [2, 3, 0];
+            s.store_at(&mut k, &mut v, &tail, 2, &s.keys(40), &s.keys(80));
+            let table = s.table();
+            let mut queries = s.query(4);
+            queries.extend(s.query(5));
+            queries.extend(s.query(2));
+            let first = 2 * heads * 2 * hd;
+            for (q, its_table, seq_len) in [
+                (&queries[..first], table.as_slice(), 6usize),
+                (&queries[first..], tail.as_slice(), 3usize),
+            ] {
+                let got = attend_as(
+                    Variant::Avx2,
+                    s.layout(),
+                    heads,
+                    q,
+                    &k,
+                    &v,
+                    its_table,
+                    seq_len,
+                );
+                let expected = attend_as(
+                    Variant::Scalar,
+                    s.layout(),
+                    heads,
+                    q,
+                    &k,
+                    &v,
+                    its_table,
+                    seq_len,
+                );
+                assert_same_bits(&got, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn f16_packs_rows_as_the_scalar_variant_does() {
+        if !avx2_here() {
+            skipped();
+            return;
+        }
+        let mut random = scenarios::Random::new(1);
+        for row in [
+            vec![0.5, -0.25, 2.0, 1.0],
+            (0..13).map(|_| random.next_f32()).collect::<Vec<_>>(),
+            (0..512).map(|_| random.next_f32()).collect::<Vec<_>>(),
+        ] {
             let mut scalar_bytes = vec![0u8; 2 * row.len()];
             let mut avx2_bytes = vec![0u8; 2 * row.len()];
             scalar::pack_f16(&mut scalar_bytes, &row);
@@ -314,126 +601,18 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_equals_the_same_tokens_one_at_a_time() {
+    fn q4_packs_rows_as_the_scalar_variant_does() {
         if !avx2_here() {
             skipped();
             return;
         }
-        let mut k = scenarios::slab(3);
-        let mut v = scenarios::slab(3);
-        scenarios::store(&mut k, &mut v, 6);
-        let mut chunk = scenarios::query(4);
-        chunk.extend(scenarios::query(5));
-        let together = attend_scenario(Variant::Avx2, &chunk, &k, &v, 6);
-        let expected = attend_scenario(Variant::Scalar, &chunk, &k, &v, 6);
-        assert_same_bits(&together, &expected);
-        let mut apart = attend_scenario(Variant::Avx2, &scenarios::query(4), &k, &v, 5);
-        apart.extend(attend_scenario(
-            Variant::Avx2,
-            &scenarios::query(5),
-            &k,
-            &v,
-            6,
-        ));
-        assert_same_bits(&together, &apart);
-    }
-
-    #[test]
-    fn a_chunk_reads_no_position_after_its_own() {
-        if !avx2_here() {
-            skipped();
-            return;
-        }
-        let mut k = scenarios::slab(3);
-        let mut v = scenarios::slab(3);
-        scenarios::store(&mut k, &mut v, 6);
-        let mut chunk = scenarios::query(2);
-        chunk.extend(scenarios::query(3));
-        let before = attend_scenario(Variant::Avx2, &chunk, &k, &v, 4);
-        let expected = attend_scenario(Variant::Scalar, &chunk, &k, &v, 4);
-        assert_same_bits(&before, &expected);
-        let mut k_rows = Vec::new();
-        let mut v_rows = Vec::new();
-        for pos in 4..6 {
-            k_rows.extend(scenarios::keys(pos + 7));
-            v_rows.extend(scenarios::keys(pos + 70));
-        }
-        scenarios::store_at(
-            &scenarios::layout(),
-            &mut k,
-            &mut v,
-            &scenarios::table(),
-            4,
-            &k_rows,
-            &v_rows,
-        );
-        assert_same_bits(&attend_scenario(Variant::Avx2, &chunk, &k, &v, 4), &before);
-    }
-
-    #[test]
-    fn softmax_matches_the_scalar_variant() {
-        if !avx2_here() {
-            skipped();
-            return;
-        }
-        let mut k = scenarios::slab(3);
-        let mut v = scenarios::slab(3);
-        scenarios::store(&mut k, &mut v, 4);
-        let q = scenarios::query(3);
-        let got = attend_scenario(Variant::Avx2, &q, &k, &v, 4);
-        let expected = attend_scenario(Variant::Scalar, &q, &k, &v, 4);
-        assert_same_bits(&got, &expected);
-    }
-
-    #[test]
-    fn packed_queries_with_shared_prefix_and_distinct_tails_match_scalar() {
-        if !avx2_here() {
-            skipped();
-            return;
-        }
-        let mut k = scenarios::slab(4);
-        let mut v = scenarios::slab(4);
-        scenarios::store(&mut k, &mut v, 6);
-        let tail = [2, 3, 0];
-        scenarios::store_at(
-            &scenarios::layout(),
-            &mut k,
-            &mut v,
-            &tail,
-            2,
-            &scenarios::keys(40),
-            &scenarios::keys(80),
-        );
-        let table = scenarios::table();
-        let mut queries = scenarios::query(4);
-        queries.extend(scenarios::query(5));
-        queries.extend(scenarios::query(2));
-        let first = 2 * scenarios::HEADS * 2 * scenarios::HD;
-        for (q, its_table, seq_len) in [
-            (&queries[..first], table.as_slice(), 6usize),
-            (&queries[first..], tail.as_slice(), 3usize),
-        ] {
-            let got = attend_as(
-                Variant::Avx2,
-                &scenarios::layout(),
-                scenarios::HEADS,
-                q,
-                &k,
-                &v,
-                its_table,
-                seq_len,
-            );
-            let expected = attend_as(
-                Variant::Scalar,
-                &scenarios::layout(),
-                scenarios::HEADS,
-                q,
-                &k,
-                &v,
-                its_table,
-                seq_len,
-            );
-            assert_same_bits(&got, &expected);
+        for row in scenarios::q4_pack_rows() {
+            let mut scalar_bytes = vec![0u8; row.len() / 16 * 10];
+            let mut avx2_bytes = vec![0u8; row.len() / 16 * 10];
+            scalar::pack_q4(&mut scalar_bytes, &row);
+            // SAFETY: this test runs only after `avx2_here()` reported the features.
+            unsafe { pack_q4(&mut avx2_bytes, &row) };
+            assert_eq!(scalar_bytes, avx2_bytes, "row of {} values", row.len());
         }
     }
 
@@ -443,42 +622,47 @@ mod tests {
             skipped();
             return;
         }
-        let layout = KvLayout {
-            n_kv_heads: 4,
-            head_dim: 128,
-            block_tokens: 16,
-            pages_per_block: 1,
-            format: CacheFormat::F16,
-        };
-        let table = [7, 2, 11, 0, 5, 9, 1, 6];
-        let mut k = vec![0u8; 12 * layout.block_bytes()];
-        let mut v = vec![0u8; 12 * layout.block_bytes()];
-        let mut random = Random::new(0x5eed);
-        let tokens = 100;
-        let row = layout.n_kv_heads * layout.head_dim;
-        let mut k_rows = Vec::with_capacity(tokens * row);
-        let mut v_rows = Vec::with_capacity(tokens * row);
-        for _ in 0..tokens {
-            k_rows.extend((0..row).map(|_| random.next_f32()));
-            v_rows.extend((0..row).map(|_| random.next_f32()));
-        }
-        scenarios::store_at(&layout, &mut k, &mut v, &table, 0, &k_rows, &v_rows);
-        for (t, chunk) in k_rows.chunks(row).enumerate() {
-            let mut scalar_bytes = vec![0u8; 2 * row];
-            let mut avx2_bytes = vec![0u8; 2 * row];
-            scalar::pack_f16(&mut scalar_bytes, chunk);
-            // SAFETY: this test runs only after `avx2_here()` reported the features.
-            unsafe { pack_f16(&mut avx2_bytes, chunk) };
-            assert_eq!(scalar_bytes, avx2_bytes, "token {t}");
-        }
-        let heads = 16;
-        for rows in [1, 40] {
-            let q: Vec<f32> = (0..rows * heads * 2 * layout.head_dim)
-                .map(|_| random.next_f32())
-                .collect();
-            let got = attend_as(Variant::Avx2, &layout, heads, &q, &k, &v, &table, tokens);
-            let expected = attend_as(Variant::Scalar, &layout, heads, &q, &k, &v, &table, tokens);
-            assert_same_bits(&got, &expected);
+        for format in [CacheFormat::F16, CacheFormat::Q4] {
+            let layout = KvLayout {
+                n_kv_heads: 4,
+                head_dim: 128,
+                block_tokens: 16,
+                pages_per_block: 1,
+                format,
+            };
+            let table = [7, 2, 11, 0, 5, 9, 1, 6];
+            let mut k = vec![0u8; 12 * layout.block_bytes()];
+            let mut v = vec![0u8; 12 * layout.block_bytes()];
+            let mut random = scenarios::Random::new(0x5eed);
+            let tokens = 100;
+            let row = layout.n_kv_heads * layout.head_dim;
+            let mut k_rows = Vec::with_capacity(tokens * row);
+            let mut v_rows = Vec::with_capacity(tokens * row);
+            for _ in 0..tokens {
+                k_rows.extend((0..row).map(|_| random.next_f32()));
+                v_rows.extend((0..row).map(|_| random.next_f32()));
+            }
+            scenarios::store_with(&layout, &table, &mut k, &mut v, &k_rows, &v_rows);
+            if format == CacheFormat::Q4 {
+                for (t, chunk) in k_rows.chunks(row).enumerate() {
+                    let mut scalar_bytes = vec![0u8; chunk.len() / 16 * 10];
+                    let mut avx2_bytes = vec![0u8; chunk.len() / 16 * 10];
+                    scalar::pack_q4(&mut scalar_bytes, chunk);
+                    // SAFETY: this test runs only after `avx2_here()` reported the features.
+                    unsafe { pack_q4(&mut avx2_bytes, chunk) };
+                    assert_eq!(scalar_bytes, avx2_bytes, "token {t}");
+                }
+            }
+            let heads = 16;
+            for rows in [1, 40] {
+                let q: Vec<f32> = (0..rows * heads * 2 * layout.head_dim)
+                    .map(|_| random.next_f32())
+                    .collect();
+                let got = attend_as(Variant::Avx2, layout, heads, &q, &k, &v, &table, tokens);
+                let expected =
+                    attend_as(Variant::Scalar, layout, heads, &q, &k, &v, &table, tokens);
+                assert_same_bits(&got, &expected);
+            }
         }
     }
 }

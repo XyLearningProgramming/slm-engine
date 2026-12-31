@@ -61,6 +61,50 @@ impl CacheValues for F16 {
     }
 }
 
+struct Q4;
+
+impl CacheValues for Q4 {
+    fn pack(dst: &mut [u8], src: &[f32]) {
+        assert!(
+            src.len().is_multiple_of(16),
+            "the 4-bit format packs whole blocks of 16 values"
+        );
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::pack_q4(dst, src) }
+            }
+            _ => pack_q4(dst, src),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        out: &mut [f32],
+        q: &[f32],
+        cache: &KvView,
+        kv: usize,
+        block_table: &[u32],
+        end: usize,
+        scale: f32,
+        work: &mut [f32],
+    ) {
+        assert!(
+            cache.layout.head_dim.is_multiple_of(16),
+            "the 4-bit format needs a head dimension that is a multiple of 16"
+        );
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::attend_q4(out, q, cache, kv, block_table, end, scale, work) }
+            }
+            _ => attend_q4(out, q, cache, kv, block_table, end, scale, work),
+        }
+    }
+}
+
 pub(super) fn pack_f16(dst: &mut [u8], src: &[f32]) {
     for (bytes, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
         bytes.copy_from_slice(&f16::from_f32(value).to_le_bytes());
@@ -125,6 +169,104 @@ pub(super) fn attend_f16(
     }
 }
 
+/// The 4-bit packing, llama.cpp's `quantize_row_q4_0_ref`: per 16 values, the scale is the
+/// signed maximum over -8, and value `j` and value `j + 8` share byte `j`.
+pub(super) fn pack_q4(dst: &mut [u8], src: &[f32]) {
+    let blocks = src.len() / 16;
+    for b in 0..blocks.min(dst.len() / 10) {
+        let values = &src[b * 16..][..16];
+        let block = &mut dst[b * 10..][..10];
+        let mut amax = 0.0f32;
+        let mut max = 0.0f32;
+        for &value in values {
+            if amax < value.abs() {
+                amax = value.abs();
+                max = value;
+            }
+        }
+        let d = max / -8.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        block[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for j in 0..8 {
+            let x0 = values[j] * id + 8.5;
+            let x1 = values[j + 8] * id + 8.5;
+            let low = x0.trunc().min(15.0) as u8;
+            let high = x1.trunc().min(15.0) as u8;
+            block[2 + j] = low | (high << 4);
+        }
+    }
+}
+
+fn dequant_block(bytes: &[u8], values: &mut [f32]) {
+    let d = f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32();
+    for j in 0..8 {
+        let byte = bytes[2 + j];
+        values[j] = ((byte & 0x0F) as f32 - 8.0) * d;
+        values[j + 8] = ((byte >> 4) as f32 - 8.0) * d;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attend_q4(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    kv: usize,
+    block_table: &[u32],
+    end: usize,
+    scale: f32,
+    work: &mut [f32],
+) {
+    let hd = cache.layout.head_dim;
+    let (query, gate) = q.split_at(hd);
+    let (vkq, rounded) = work.split_at_mut(hd);
+    for (r, &value) in rounded.iter_mut().zip(query) {
+        *r = f16::from_f32(value).to_f32();
+    }
+    vkq.fill(0.0);
+    let head_bytes = cache.layout.format.head_bytes(hd);
+    let mut m = f32::NEG_INFINITY;
+    let mut sum = 0.0f32;
+    let mut block = [0.0f32; 16];
+    for t in 0..=end {
+        let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
+        let keys = &cache.k[offset..][..head_bytes];
+        let mut dot = 0.0f64;
+        for b in 0..hd / 16 {
+            dequant_block(&keys[b * 10..][..10], &mut block);
+            for (key, &r) in block.iter().zip(&rounded[b * 16..]) {
+                dot += f64::from(key * r);
+            }
+        }
+        let score = dot as f32 * scale;
+        let (ms, vs);
+        if score > m {
+            let old = m;
+            m = score;
+            ms = (old - m).exp();
+            vs = 1.0;
+            for value in vkq.iter_mut() {
+                *value *= ms;
+            }
+        } else {
+            ms = 1.0;
+            vs = (score - m).exp();
+        }
+        let values = &cache.v[offset..][..head_bytes];
+        for b in 0..hd / 16 {
+            dequant_block(&values[b * 10..][..10], &mut block);
+            for (value, acc) in block.iter().zip(&mut vkq[b * 16..]) {
+                *acc += value * vs;
+            }
+        }
+        sum = sum * ms + vs;
+    }
+    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+    for i in 0..hd {
+        out[i] = vkq[i] * inv * sigmoid(gate[i]);
+    }
+}
+
 pub fn kv_store(
     k: &mut [u8],
     v: &mut [u8],
@@ -145,6 +287,10 @@ pub fn kv_store(
             CacheFormat::F16 => {
                 F16::pack(&mut k[offset..][..bytes], &k_rows[t * row..][..row]);
                 F16::pack(&mut v[offset..][..bytes], &v_rows[t * row..][..row]);
+            }
+            CacheFormat::Q4 => {
+                Q4::pack(&mut k[offset..][..bytes], &k_rows[t * row..][..row]);
+                Q4::pack(&mut v[offset..][..bytes], &v_rows[t * row..][..row]);
             }
         }
     }
@@ -199,6 +345,16 @@ pub fn attention(
                     scale,
                     &mut work,
                 ),
+                CacheFormat::Q4 => Q4::attend(
+                    output,
+                    &q[row * 2..row * 2 + 2 * hd],
+                    cache,
+                    h / group,
+                    block_table,
+                    end,
+                    scale,
+                    &mut work,
+                ),
             }
         }
     });
@@ -206,70 +362,76 @@ pub fn attention(
 
 #[cfg(test)]
 mod tests {
-    use super::super::scenarios::*;
+    use super::super::scenarios;
     use super::*;
 
     #[test]
     fn packs_rows_as_f16() {
-        let mut k = slab(3);
-        let mut v = slab(3);
+        let s = scenarios::Scenario::f16();
+        let mut k = s.slab(3);
+        let mut v = s.slab(3);
         let row = vec![0.5, -0.25, 2.0, 1.0];
-        store_at(&layout(), &mut k, &mut v, &table(), 3, &row, &row);
+        s.store_at(&mut k, &mut v, &s.table(), 3, &row, &row);
         let expected: Vec<u8> = row
             .iter()
             .flat_map(|&x| f16::from_f32(x).to_le_bytes())
             .collect();
-        let offset = layout().row_offset(&table(), 3);
+        let offset = s.layout().row_offset(&s.table(), 3);
         assert_eq!(&k[offset..][..8], &expected[..]);
         assert_eq!(&v[offset..][..8], &expected[..]);
     }
 
     #[test]
     fn a_chunk_equals_the_same_tokens_one_at_a_time() {
-        let mut k = slab(3);
-        let mut v = slab(3);
-        store(&mut k, &mut v, 6);
-        let mut chunk = query(4);
-        chunk.extend(query(5));
-        let together = attend(&chunk, &k, &v, 6);
-        let mut apart = attend(&query(4), &k, &v, 5);
-        apart.extend(attend(&query(5), &k, &v, 6));
+        let s = scenarios::Scenario::f16();
+        let mut k = s.slab(3);
+        let mut v = s.slab(3);
+        s.store(&mut k, &mut v, 6);
+        let mut chunk = s.query(4);
+        chunk.extend(s.query(5));
+        let together = s.attend(&chunk, &k, &v, 6);
+        let mut apart = s.attend(&s.query(4), &k, &v, 5);
+        apart.extend(s.attend(&s.query(5), &k, &v, 6));
         assert_eq!(together, apart);
     }
 
     #[test]
     fn a_chunk_reads_no_position_after_its_own() {
-        let mut k = slab(3);
-        let mut v = slab(3);
-        store(&mut k, &mut v, 6);
-        let mut chunk = query(2);
-        chunk.extend(query(3));
-        let before = attend(&chunk, &k, &v, 4);
+        let s = scenarios::Scenario::f16();
+        let mut k = s.slab(3);
+        let mut v = s.slab(3);
+        s.store(&mut k, &mut v, 6);
+        let mut chunk = s.query(2);
+        chunk.extend(s.query(3));
+        let before = s.attend(&chunk, &k, &v, 4);
         let mut k_rows = Vec::new();
         let mut v_rows = Vec::new();
         for pos in 4..6 {
-            k_rows.extend(keys(pos + 7));
-            v_rows.extend(keys(pos + 70));
+            k_rows.extend(s.keys(pos + 7));
+            v_rows.extend(s.keys(pos + 70));
         }
-        store_at(&layout(), &mut k, &mut v, &table(), 4, &k_rows, &v_rows);
-        assert_eq!(before, attend(&chunk, &k, &v, 4));
+        s.store_at(&mut k, &mut v, &s.table(), 4, &k_rows, &v_rows);
+        assert_eq!(before, s.attend(&chunk, &k, &v, 4));
     }
 
     #[test]
     fn matches_a_hand_computed_softmax() {
-        let mut k = slab(3);
-        let mut v = slab(3);
-        store(&mut k, &mut v, 4);
-        let q = query(3);
-        let got = attend(&q, &k, &v, 4);
-        let scale = 1.0 / (HD as f64).sqrt();
-        for h in 0..HEADS {
-            let query: Vec<f64> = (0..HD)
-                .map(|i| f16::from_f32(q[h * 2 * HD + i]).to_f32() as f64)
+        let s = scenarios::Scenario::f16();
+        let hd = s.layout().head_dim;
+        let heads = s.heads();
+        let mut k = s.slab(3);
+        let mut v = s.slab(3);
+        s.store(&mut k, &mut v, 4);
+        let q = s.query(3);
+        let got = s.attend(&q, &k, &v, 4);
+        let scale = 1.0 / (hd as f64).sqrt();
+        for h in 0..heads {
+            let query: Vec<f64> = (0..hd)
+                .map(|i| f16::from_f32(q[h * 2 * hd + i]).to_f32() as f64)
                 .collect();
             let scores: Vec<f64> = (0..4)
                 .map(|pos| {
-                    keys(pos)
+                    s.keys(pos)
                         .iter()
                         .zip(&query)
                         .map(|(&k, &q)| f64::from(k * q as f32))
@@ -280,17 +442,17 @@ mod tests {
             let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
             let total: f64 = weights.iter().sum();
-            let gate: Vec<f64> = (0..HD)
-                .map(|i| 1.0 / (1.0 + (-(q[h * 2 * HD + HD + i] as f64)).exp()))
+            let gate: Vec<f64> = (0..hd)
+                .map(|i| 1.0 / (1.0 + (-(q[h * 2 * hd + hd + i] as f64)).exp()))
                 .collect();
-            for i in 0..HD {
+            for i in 0..hd {
                 let mut expected = 0.0;
                 for (pos, &weight) in weights.iter().enumerate() {
-                    let v = f16::from_f32(keys(pos + 100)[i]).to_f32() as f64;
+                    let v = f16::from_f32(s.keys(pos + 100)[i]).to_f32() as f64;
                     expected += weight / total * v;
                 }
                 expected *= gate[i];
-                let delta = (expected - got[h * HD + i] as f64).abs();
+                let delta = (expected - got[h * hd + i] as f64).abs();
                 assert!(delta < 1e-5, "head {h}, value {i}: {delta}");
             }
         }
@@ -298,24 +460,27 @@ mod tests {
 
     #[test]
     fn packed_queries_with_shared_prefix_and_distinct_tails_match_separate_calls() {
-        let mut k = slab(4);
-        let mut v = slab(4);
-        store(&mut k, &mut v, 6);
+        let s = scenarios::Scenario::f16();
+        let heads = s.heads();
+        let hd = s.layout().head_dim;
+        let mut k = s.slab(4);
+        let mut v = s.slab(4);
+        s.store(&mut k, &mut v, 6);
         let tail = [2, 3, 0];
-        store_at(&layout(), &mut k, &mut v, &tail, 2, &keys(40), &keys(80));
+        s.store_at(&mut k, &mut v, &tail, 2, &s.keys(40), &s.keys(80));
         let cache = KvView {
             k: &k,
             v: &v,
-            layout: layout(),
+            layout: s.layout(),
         };
-        let mut queries = query(4);
-        queries.extend(query(5));
-        queries.extend(query(2));
-        let mut separate = attend(&queries[..2 * HEADS * 2 * HD], &k, &v, 6);
-        let mut last = vec![0.0; HEADS * HD];
-        attention(&mut last, &query(2), &cache, HEADS, &[0, 1], &[3], &tail);
+        let mut queries = s.query(4);
+        queries.extend(s.query(5));
+        queries.extend(s.query(2));
+        let mut separate = s.attend(&queries[..2 * heads * 2 * hd], &k, &v, 6);
+        let mut last = vec![0.0; heads * hd];
+        attention(&mut last, &s.query(2), &cache, heads, &[0, 1], &[3], &tail);
         separate.extend(last);
-        let mut tables = table();
+        let mut tables = s.table();
         tables.extend(tail);
         let mut packed = vec![0.0; separate.len()];
         for threads in [1, 2] {
@@ -326,13 +491,104 @@ mod tests {
                         &mut packed,
                         &queries,
                         &cache,
-                        HEADS,
+                        heads,
                         &[0, 2, 3],
                         &[6, 3],
                         &tables,
                     );
                 });
             assert_eq!(packed, separate);
+        }
+    }
+
+    #[test]
+    fn q4_packs_rows_as_the_reference_does() {
+        for row in scenarios::q4_pack_rows() {
+            let mut packed = vec![0u8; row.len() / 16 * 10];
+            pack_q4(&mut packed, &row);
+            let mut expected = vec![0u8; packed.len()];
+            for (b, values) in row.chunks(16).enumerate() {
+                let mut amax = 0.0f32;
+                let mut max = 0.0f32;
+                for &value in values {
+                    let magnitude = value.abs();
+                    if amax < magnitude {
+                        amax = magnitude;
+                        max = value;
+                    }
+                }
+                let d = max / -8.0;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                expected[b * 10..][..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                for j in 0..8 {
+                    let x0 = values[j] * id + 8.5;
+                    let x1 = values[j + 8] * id + 8.5;
+                    let low = x0.trunc().min(15.0) as u8;
+                    let high = x1.trunc().min(15.0) as u8;
+                    expected[b * 10 + 2 + j] = low | (high << 4);
+                }
+            }
+            assert_eq!(packed, expected, "row of {} values", row.len());
+        }
+    }
+
+    #[test]
+    fn q4_attention_matches_a_reference() {
+        let s = scenarios::Scenario::q4();
+        let hd = s.layout().head_dim;
+        let heads = s.heads();
+        let mut k = s.slab(3);
+        let mut v = s.slab(3);
+        s.store(&mut k, &mut v, 6);
+        let q = s.query(3);
+        let got = s.attend(&q, &k, &v, 6);
+
+        // The reference: dequantize every cached position with the packing text, then a plain
+        // softmax over the rounded query.
+        let dequant = |rows: &[u8], pos: usize| -> Vec<f32> {
+            let offset = s.layout().row_offset(&s.table(), pos);
+            let bytes = &rows[offset..][..s.layout().row_bytes()];
+            let mut values = Vec::with_capacity(hd);
+            for block in bytes.chunks(10) {
+                let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                for j in 0..8 {
+                    values.push(((block[2 + j] & 0x0F) as f32 - 8.0) * d);
+                    values.push(((block[2 + j] >> 4) as f32 - 8.0) * d);
+                }
+            }
+            values
+        };
+        let scale = 1.0 / (hd as f64).sqrt();
+        for h in 0..heads {
+            let query: Vec<f64> = (0..hd)
+                .map(|i| f16::from_f32(q[h * 2 * hd + i]).to_f32() as f64)
+                .collect();
+            let scores: Vec<f64> = (0..6)
+                .map(|pos| {
+                    dequant(&k, pos)
+                        .iter()
+                        .zip(&query)
+                        .map(|(&key, &r)| f64::from(key * r as f32))
+                        .sum::<f64>()
+                        * scale
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            let gate: Vec<f64> = (0..hd)
+                .map(|i| 1.0 / (1.0 + (-(q[h * 2 * hd + hd + i] as f64)).exp()))
+                .collect();
+            for i in 0..hd {
+                let mut expected = 0.0;
+                for (pos, &weight) in weights.iter().enumerate() {
+                    let value = dequant(&v, pos)[i] as f64;
+                    expected += weight / total * value;
+                }
+                expected *= gate[i];
+                let delta = (expected - got[h * hd + i] as f64).abs();
+                assert!(delta < 1e-4, "head {h}, value {i}: {delta}");
+            }
         }
     }
 }
