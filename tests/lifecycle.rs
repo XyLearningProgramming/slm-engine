@@ -36,6 +36,7 @@ struct Script {
 impl Model for Script {
     fn info(&self) -> ModelInfo {
         ModelInfo {
+            name: "script".into(),
             context_length: 1024,
             eos_token_id: 3,
             vocab_size: 4,
@@ -103,6 +104,7 @@ fn request(id: u64, token: u32, length: u32) -> EngineCoreRequest {
             temperature: 0.0,
             ..SamplingParams::default()
         },
+        arrival: std::time::Instant::now(),
     }
 }
 

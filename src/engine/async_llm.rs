@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::config::EngineConfig;
 use crate::error::Error;
 use crate::error::Result;
+use crate::metrics::Metrics;
 use crate::models::Model;
 use crate::sampling::RequestOutputKind;
 use crate::sampling::SamplingParams;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 #[derive(Default)]
 struct OutputState {
@@ -59,6 +61,7 @@ pub struct AsyncLLM {
     outputs: Arc<OutputHandler>,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
     config: EngineConfig,
+    metrics: Arc<Metrics>,
     memory: MemoryUsage,
     next_request_id: u64,
     max_num_queued_reqs: Option<usize>,
@@ -72,6 +75,10 @@ impl AsyncLLM {
             model_bytes: model.info().model_bytes,
             cache_bytes: (engine_config.cache.num_blocks * engine_config.cache.bytes_per_block)
                 as u64,
+            connector_bytes: engine_config.local_ssd.as_ref().map_or(0, |_| {
+                crate::config::LocalSsdConfig::buffer_bytes(engine_config.cache.bytes_per_block)
+                    .expect("validated transfer buffer size") as u64
+            }),
             step_bytes: (engine_config.scheduler.max_num_batched_tokens
                 * model.info().step_bytes_per_token
                 + engine_config.scheduler.max_num_seqs * model.info().vocab_size as usize * 4)
@@ -88,11 +95,13 @@ impl AsyncLLM {
             EngineCore::start_with_output(model, engine_config.clone(), move |step| {
                 handler.dispatch(step)
             })?;
+        let metrics = core.metrics();
         Ok(Self {
             core: Some(core),
             outputs,
             thread: Some(thread),
             config: engine_config,
+            metrics,
             memory,
             next_request_id: 0,
             max_num_queued_reqs: config.max_num_queued_reqs,
@@ -102,6 +111,11 @@ impl AsyncLLM {
 
     pub fn memory(&self) -> MemoryUsage {
         self.memory
+    }
+
+    /// The engine's metrics, which the core records on its own thread.
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -167,6 +181,7 @@ impl AsyncLLM {
             request_id,
             prompt_token_ids: prompt_token_ids.clone(),
             params: params.clone(),
+            arrival: Instant::now(),
         })?;
         let collector = RequestOutputCollector::new(request_id);
         state.processor.add_request(
@@ -288,11 +303,13 @@ pub struct MemoryUsage {
     pub model_bytes: u64,
     pub cache_bytes: u64,
     pub step_bytes: u64,
+    /// The connector's reserved transfer buffers, excluding its disk file.
+    pub connector_bytes: u64,
 }
 
 impl MemoryUsage {
     pub fn total_bytes(&self) -> u64 {
-        self.model_bytes + self.cache_bytes + self.step_bytes
+        self.model_bytes + self.cache_bytes + self.step_bytes + self.connector_bytes
     }
 }
 
@@ -322,6 +339,7 @@ mod tests {
     impl Model for Mock {
         fn info(&self) -> ModelInfo {
             ModelInfo {
+                name: "mock".into(),
                 context_length: 16,
                 eos_token_id: 2,
                 vocab_size: 3,

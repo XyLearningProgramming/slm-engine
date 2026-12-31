@@ -69,13 +69,16 @@ class Sample:
 
 
 class DockerRunner:
-    def __init__(self, cpus: int, memory: str | None = None):
+    def __init__(self, cpus: int, memory: str | None = None, platform: str | None = None):
         self.cpus = cpus
         self.memory = memory
+        self.platform = platform
 
     def start(self, name, image, args, env, port, shm=None):
         docker("rm", "-f", name, check=False)
         cmd = ["run", "-d", "--name", name, "--cpus", str(self.cpus)]
+        if self.platform:
+            cmd += ["--platform", self.platform]
         if self.memory:
             cmd += ["--memory", self.memory, "--memory-swap", self.memory]
         cmd += ["-v", f"{VOLUME}:{MODELS}:ro", "-p", f"127.0.0.1:{port}:{port}"]
@@ -104,7 +107,7 @@ class DockerRunner:
     def cgroup(self, name) -> dict:
         out = self.exec(name, "cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.current")
         lines = [line for line in out.splitlines() if line.strip()]
-        return {"cpu_max": lines[0], "memory_max": int(lines[1]), "memory_peak": int(lines[2]), "memory_current": int(lines[3])}
+        return {"cpu_max": lines[0], "memory_max": None if lines[1] == "max" else int(lines[1]), "memory_peak": int(lines[2]), "memory_current": int(lines[3])}
 
     def logs(self, name) -> str:
         p = subprocess.run(["docker", "logs", name], capture_output=True, text=True)

@@ -5,6 +5,7 @@ use crate::engine::hash_block_tokens;
 use crate::sampling::Rng;
 use crate::sampling::SamplingMetadata;
 use crate::sampling::SamplingParams;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
@@ -44,6 +45,8 @@ pub struct Sequence {
     pub num_computed_tokens: usize,
     /// First external KV block awaiting local publication on successful completion.
     pub(super) loading_from: Option<usize>,
+    /// After a failed import, replay from the local cache or the prompt.
+    pub(super) load_failed: bool,
     /// Steps prepared but not finished, as one scheduled ahead of the other; their blocks stay allocated.
     pub(super) in_flight: usize,
     /// Tokens those steps read beyond the ones computed, which is where the next step starts.
@@ -71,6 +74,15 @@ pub struct Sequence {
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,
     pub(super) prefill_reported: bool,
+    /// When the request reached the engine, stamped on the caller's thread.
+    pub(super) arrival: Instant,
+    /// When the core enqueued the request.
+    pub(super) queued: Instant,
+    /// The first time the sequence was scheduled; set once, before preemptions.
+    pub(super) first_scheduled: Option<Instant>,
+    /// When the sequence's first and last tokens were booked.
+    pub(super) first_token: Option<Instant>,
+    pub(super) last_token: Option<Instant>,
     /// The request's generator: seeded by the request, or drawn from the engine's.
     pub(super) rng: Rng,
 }
@@ -82,6 +94,7 @@ impl Sequence {
             params: params.into(),
             num_computed_tokens: 0,
             loading_from: None,
+            load_failed: false,
             in_flight: 0,
             tokens_ahead: 0,
             sampling_in_flight: 0,
@@ -97,6 +110,11 @@ impl Sequence {
             shared_prefix_boundary: 0,
             num_cached_tokens: 0,
             prefill_reported: false,
+            arrival: Instant::now(),
+            queued: Instant::now(),
+            first_scheduled: None,
+            first_token: None,
+            last_token: None,
             rng,
         }
     }

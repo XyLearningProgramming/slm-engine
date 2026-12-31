@@ -11,6 +11,7 @@ mod output_processor;
 mod scheduler;
 mod sequence;
 
+pub use crate::metrics::RequestTimings;
 pub use async_llm::{AsyncLLM, Generate, MemoryUsage};
 pub use block_pool::{BlockHash, BlockTable, StatePage, hash_block_tokens};
 pub use context::ForwardContext;

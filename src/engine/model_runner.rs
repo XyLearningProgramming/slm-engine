@@ -4,6 +4,9 @@ use crate::engine::KVBytes;
 use crate::engine::KVCacheManager;
 use crate::engine::StatePage;
 use crate::kernels::ThreadPool;
+use crate::kernels::timing::KernelTimes;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::engine::context::ForwardContext;
 use crate::engine::kv_connector::ConnectorMeta;
@@ -192,8 +195,13 @@ pub struct ExecutorOutput {
     pub id: u64,
     pub samples: Vec<Sample>,
     pub dropped: Vec<usize>,
-    /// The finished requests whose blocks the connector stored in this batch.
+    /// Finished requests whose save sources the connector no longer needs.
     pub stored: Vec<u64>,
+    /// How long the model's forward and the sampling each took.
+    pub forward: Duration,
+    pub sample: Duration,
+    /// How long each kernel family took inside the forward.
+    pub kernels: KernelTimes,
 }
 
 /// One copy of the model and the cache bytes it runs on, as vLLM v1's model runner on the
@@ -294,7 +302,7 @@ impl ModelRunner {
     }
 
     pub fn info(&self) -> ModelInfo {
-        self.info
+        self.info.clone()
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -325,6 +333,9 @@ impl ModelRunner {
             samples: Vec::with_capacity(batch.rules.len()),
             dropped: Vec::new(),
             stored: Vec::new(),
+            forward: Duration::ZERO,
+            sample: Duration::ZERO,
+            kernels: KernelTimes::default(),
         };
         let mut rules = batch.rules.iter();
         let mut rows = Vec::with_capacity(batch.rules.len());
@@ -383,7 +394,8 @@ impl ModelRunner {
         let vocab = self.info.vocab_size as usize;
         self.logits.clear();
         self.logits.resize(step.logits_indices.len() * vocab, 0.0);
-        self.pool.install(|| {
+        let forward_started = Instant::now();
+        let kernels = self.pool.install(|| {
             self.model.forward(
                 &ForwardContext {
                     tokens: &step.tokens,
@@ -399,11 +411,17 @@ impl ModelRunner {
                 },
                 &mut self.bytes.store(),
                 &mut self.logits,
-            )
+            );
+            // The forward runs on a pool thread, so its kernel times are read where it ran.
+            crate::kernels::timing::take()
         });
+        output.forward = forward_started.elapsed();
+        output.kernels = kernels;
         if let Some(worker) = &mut self.worker {
+            worker.poll_loads(&mut self.bytes)?;
             output.stored = worker.wait_for_save(&self.bytes)?;
         }
+        let sample_started = Instant::now();
         for (row, (entry, rule, mut rng)) in rows.into_iter().enumerate() {
             let token =
                 sample_with_temperature(self.logits(row), rule.params.temperature, &mut rng)?;
@@ -426,6 +444,7 @@ impl ModelRunner {
                 rng,
             });
         }
+        output.sample = sample_started.elapsed();
         self.previous.clone_from(&output.samples);
         Ok(output)
     }

@@ -19,6 +19,9 @@ LABELS = {
     "vllm-qwen06": "vLLM 0.36 CPU · Qwen3-0.6B FP16 · 6 GiB",
     "slm-qwen35-scalar": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",
     "slm-qwen35": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",  # the key before the kernel tag existed
+    "llamacpp-qwen35-x86": "llama.cpp amd64 · Qwen3.5-0.8B Q4_K_M · 1 GiB",
+    "slm-qwen35-x86": "slm-engine amd64 · Qwen3.5-0.8B Q4_K_M · 1 GiB",
+    "slm-qwen35-x86-default": "slm-engine amd64 · defaults · no limit, 10 CPUs",
 }
 COLORS = {
     "llamacpp-qwen35": "#1f77b4",

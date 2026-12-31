@@ -158,6 +158,14 @@ impl KVCacheCoordinator {
         (self.pool.num_cached(), self.recurrent.num_checkpoints())
     }
 
+    /// Blocks in use over all blocks, as vLLM's `KVCacheManager.usage`: only what live
+    /// requests hold. Blocks that only checkpoints hold count as free, as vLLM's free queue
+    /// holds its cached blocks while their hashes keep them reusable.
+    pub(crate) fn usage(&self) -> f64 {
+        let free = self.pool.num_free() + self.recurrent.num_checkpoint_blocks(&self.pool);
+        1.0 - free as f64 / self.pool.num_blocks() as f64
+    }
+
     #[cfg(test)]
     fn free_order(&self) -> Vec<u32> {
         self.pool.free_order()
@@ -300,13 +308,17 @@ impl KVCacheCoordinator {
             .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, shared);
     }
 
-    pub(crate) fn free_sequence(&mut self, sequence: &mut Sequence) {
+    pub(crate) fn release_except_prefix(&mut self, sequence: &mut Sequence, keep: usize) {
         debug_assert_eq!(sequence.in_flight, 0);
         // Evict the tail first: every reusable prefix depends on the earliest blocks.
-        for id in sequence.blocks.drain(..).rev() {
+        for id in sequence.blocks.drain(keep..).rev() {
             self.pool.release(id as usize);
         }
         self.free_states(&mut sequence.state);
+    }
+
+    pub(crate) fn free_sequence(&mut self, sequence: &mut Sequence) {
+        self.release_except_prefix(sequence, 0);
         sequence.num_computed_tokens = 0;
         sequence.loading_from = None;
         sequence.num_cached_tokens = 0;
@@ -666,6 +678,24 @@ mod tests {
         assert_eq!(fresh, [2]);
         assert_eq!(cache.num_cached(), (2, 0));
         assert_eq!(cache.get_computed_blocks(&first), (vec![0, 1], 8, 0));
+    }
+
+    #[test]
+    fn kept_checkpoints_do_not_count_as_usage() {
+        let (_, mut cache) = KVCacheCoordinator::new(&[kv(), state()], &caching(5), false).unwrap();
+        let mut seq = with_pages(&mut cache, 1);
+        assert_eq!(cache.num_free_blocks(), 1);
+        assert!(cache.usage() > 0.0);
+        let hash = seq.block_hashes()[0];
+        seq.num_computed_tokens = 4;
+        cache.cache_blocks(&mut seq, 0..4, 1);
+        assert_eq!(cache.num_cached(), (0, 1));
+        // The request finished, leaving a checkpoint. Its blocks count as free, as vLLM's
+        // cached blocks do, so an idle engine reports no usage.
+        cache.free_sequence(&mut seq);
+        assert_eq!(cache.num_free_blocks(), 3);
+        assert_eq!(cache.usage(), 0.0);
+        assert!(cache.find_checkpoint(hash).is_some());
     }
 
     #[test]

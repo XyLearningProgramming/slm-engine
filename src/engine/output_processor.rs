@@ -6,6 +6,7 @@ use crate::engine::sequence::FinishReason;
 use crate::engine::sequence::StopReason;
 use crate::error::Error;
 use crate::error::Result;
+use crate::metrics::RequestTimings;
 use crate::sampling::RequestOutputKind;
 use crate::sampling::SamplingParams;
 use crate::tokenizer::Tokenizer;
@@ -33,6 +34,8 @@ pub struct RequestOutput {
     pub finished: bool,
     /// Prompt tokens a prefix cache hit spared the request.
     pub num_cached_tokens: usize,
+    /// The request's timings so far, as vLLM's `RequestOutput.metrics` carries them.
+    pub metrics: RequestTimings,
 }
 
 impl RequestOutput {
@@ -51,6 +54,7 @@ impl RequestOutput {
             self.outputs = later.outputs;
         }
         self.finished |= later.finished;
+        self.metrics = later.metrics;
     }
 }
 
@@ -321,6 +325,7 @@ impl OutputProcessor {
                             }],
                             finished: true,
                             num_cached_tokens: state.num_cached_tokens,
+                            metrics: RequestTimings::default(),
                         },
                         delta,
                     );
@@ -390,6 +395,7 @@ impl OutputProcessor {
                 }],
                 finished,
                 num_cached_tokens: state.num_cached_tokens,
+                metrics: output.timings,
             };
             if let Some(queue) = &state.queue {
                 queue.put(request_output, delta);
@@ -408,6 +414,7 @@ impl OutputProcessor {
 mod tests {
     use super::*;
     use crate::engine::EngineCoreOutput;
+    use crate::metrics::RequestTimings;
 
     #[test]
     fn a_slow_reader_never_sees_an_excluded_stop_or_loses_its_reason() {
@@ -436,6 +443,7 @@ mod tests {
                                 finish_reason: None,
                                 stop_reason: None,
                                 num_cached_tokens: if i == 0 { 4 } else { 0 },
+                                timings: RequestTimings::default(),
                             }],
                         };
                         let result = processor.process_outputs(&outputs, &tokenizer).unwrap();

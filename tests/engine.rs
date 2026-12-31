@@ -296,6 +296,7 @@ fn the_core_runs_on_its_own_thread_waits_when_idle_and_steps_while_requests_run(
                     request_id: id,
                     prompt_token_ids: tokens,
                     params: greedy(3),
+                    arrival: std::time::Instant::now(),
                 })
                 .unwrap();
         }
@@ -524,6 +525,7 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
             request_id: id,
             prompt_token_ids: prompt.clone(),
             params: greedy(5),
+            arrival: std::time::Instant::now(),
         })
         .unwrap();
         let mut tokens = Vec::new();
@@ -551,6 +553,7 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
                 request_id: id,
                 prompt_token_ids: prompt.clone(),
                 params: greedy(5),
+                arrival: std::time::Instant::now(),
             })
             .unwrap();
     }
@@ -577,4 +580,31 @@ fn steps_scheduled_ahead_give_what_the_in_process_core_gives() {
         ahead,
         [(0, in_process[0].clone()), (1, in_process[1].clone())]
     );
+}
+
+#[test]
+fn qwen35_reuses_disk_state_with_the_ram_prefix_cache_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let model =
+        models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let cfg = Config {
+        enable_prefix_caching: Some(false),
+        local_ssd: Some(slm_engine::LocalSsdConfig {
+            directory: dir.path().into(),
+            capacity_bytes: 64 << 20,
+        }),
+        ..config(Some(16))
+    };
+    let mut engine = AsyncLLM::new(model, tokenizer, &cfg).unwrap();
+    let prompt = "1 + 1 = 2, 2 + 2 = 4, 4 + 4 =";
+    let cold = engine.generate_all(prompt, greedy(3)).unwrap();
+    assert_eq!(cold.num_cached_tokens, 0);
+    let warm = engine.generate_all(prompt, greedy(3)).unwrap();
+    assert_eq!(warm.num_cached_tokens, 16);
+    assert_eq!(tokens(&warm), tokens(&cold));
+    assert_eq!(engine.memory().connector_bytes, 6 << 20);
+    assert!(engine.memory().total_bytes() < 1 << 30);
 }

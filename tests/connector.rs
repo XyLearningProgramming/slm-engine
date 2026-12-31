@@ -29,6 +29,7 @@ struct MockModel;
 impl Model for MockModel {
     fn info(&self) -> ModelInfo {
         ModelInfo {
+            name: "mock".into(),
             context_length: 1024,
             eos_token_id: u32::MAX,
             vocab_size: VOCAB as u32,
@@ -134,6 +135,7 @@ fn request(id: u64, prompt: Vec<u32>) -> EngineCoreRequest {
             max_tokens: 2,
             ..SamplingParams::default()
         },
+        arrival: std::time::Instant::now(),
     }
 }
 
@@ -532,12 +534,24 @@ fn a_step_is_logged_only_at_the_debug_level() {
     to_the_end(&mut core, 1);
     assert_eq!(log::max_level(), LevelFilter::Debug);
     let lines = lines.lock().unwrap().clone();
-    let steps = lines
+    let steps: Vec<&String> = lines
         .iter()
         .filter(|line| line.starts_with("step: "))
+        .collect();
+    assert!(steps.len() >= 2, "{} step lines: {lines:?}", steps.len());
+    assert!(
+        steps.iter().all(|line| line.contains(", schedule ")
+            && line.contains(" ms, forward ")
+            && line.contains(" ms, sample ")),
+        "{lines:?}"
+    );
+    // The summary stat logger adds its startup line at debug level.
+    let startup = lines
+        .iter()
+        .filter(|line| line.starts_with("engine started: "))
         .count();
-    assert!(steps >= 2, "{steps} step lines: {lines:?}");
-    assert_eq!(steps, lines.len());
+    assert_eq!(startup, 1, "{lines:?}");
+    assert_eq!(steps.len() + startup, lines.len());
 }
 
 #[test]
@@ -702,4 +716,317 @@ fn replay_after_odd_and_even_steps_matches_running_alone() {
             assert_eq!(to_the_end(&mut together, 1).0, expected);
         }
     }
+}
+
+/// Keep a load in flight across two executor steps, then report a failed read.
+#[derive(Default)]
+struct DelayedLoad {
+    polls: usize,
+}
+
+impl kv_connector::SchedulerConnector for DelayedLoad {
+    fn get_num_new_matched_tokens(
+        &mut self,
+        id: u64,
+        hashes: &[slm_engine::engine::BlockHash],
+        _: usize,
+    ) -> kv_connector::Matched {
+        if matches!(id, 1 | 3) && !hashes.is_empty() {
+            kv_connector::Matched::Tokens(4)
+        } else {
+            kv_connector::Matched::None
+        }
+    }
+
+    fn load_async(&self) -> bool {
+        true
+    }
+
+    fn schedule_load(&mut self, id: u64, blocks: Vec<kv_connector::BlockRef>) {
+        assert_eq!(id, 1);
+        assert_eq!(blocks.len(), 3);
+        self.polls = 3;
+    }
+
+    fn get_finished(&mut self) -> Vec<kv_connector::LoadResult> {
+        if self.polls == 0 {
+            return Vec::new();
+        }
+        self.polls -= 1;
+        if self.polls == 0 {
+            vec![kv_connector::LoadResult {
+                request_id: 1,
+                success: false,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn request_finished(&mut self, _: u64, _: &[kv_connector::BlockRef]) -> bool {
+        false
+    }
+    fn build_connector_meta(&mut self) -> kv_connector::ConnectorMeta {
+        Default::default()
+    }
+    fn saves_done(&mut self, _: &[u64]) -> Vec<u64> {
+        Vec::new()
+    }
+    fn has_pending_saves(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_async_load_yields_the_forward_slot_and_holds_its_blocks_even_on_abort() {
+    kv_connector::register("delayed_load", |_| {
+        Ok((
+            Box::<DelayedLoad>::default(),
+            Box::new(kv_connector::NoopConnector),
+        ))
+    });
+    for abort in [false, true] {
+        let mut cfg = config(16, Some("delayed_load"), true);
+        cfg.max_num_seqs = Some(1);
+        let mut engine =
+            EngineCore::new(Box::new(MockModel), cfg.resolve(&MockModel).unwrap()).unwrap();
+        engine.add_request(request(1, vec![1; 5])).unwrap();
+        engine.add_request(request(2, vec![2])).unwrap();
+        for step in 0..2 {
+            let out = engine.step().unwrap().outputs;
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].request_id, 2);
+            if step == 0 && abort {
+                engine.abort_requests(&[1]);
+            }
+            assert!(engine.add_request(request(1, vec![3])).is_err());
+            let waiting = if abort { " 0" } else { " 1" };
+            assert!(engine.metrics().render().lines().any(|line| {
+                line.starts_with("slm:num_requests_waiting{") && line.ends_with(waiting)
+            }));
+        }
+        assert!(engine.has_requests());
+        assert!(engine.step().unwrap().outputs.is_empty());
+        if abort {
+            assert!(!engine.has_requests());
+            engine.add_request(request(1, vec![3])).unwrap();
+            assert_eq!(to_the_end(&mut engine, 1).1, 0);
+        } else {
+            let mut cold = core(16, None, false);
+            cold.add_request(request(1, vec![1; 5])).unwrap();
+            assert_eq!(to_the_end(&mut engine, 1), to_the_end(&mut cold, 1));
+            // Five queried tokens plus one, even after the failed read and retry.
+            assert!(engine.metrics().render().lines().any(|line| {
+                line.starts_with("slm:prefix_cache_queries{") && line.ends_with(" 6")
+            }));
+        }
+        assert!(!engine.has_requests());
+    }
+}
+
+fn ssd_config(dir: &tempfile::TempDir, ram: usize, disk: usize, local: bool) -> Config {
+    let mut cfg = config(ram + 32, None, local);
+    cfg.local_ssd = Some(slm_engine::LocalSsdConfig {
+        directory: dir.path().into(),
+        capacity_bytes: (disk * BLOCK_BYTES) as u64,
+    });
+    cfg
+}
+
+fn drain(core: &mut EngineCore) {
+    let start = std::time::Instant::now();
+    while core.has_requests() {
+        assert!(start.elapsed().as_secs() < 5, "connector did not drain");
+        assert!(core.step().unwrap().outputs.is_empty());
+    }
+}
+
+#[test]
+fn ssd_replays_a_prefix_larger_than_the_transfer_window_and_starts_cold_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ssd_config(&dir, 64, 40, false).resolve(&MockModel).unwrap();
+    assert_eq!(config.cache.num_blocks, 64);
+    assert_eq!(config.kv_connector.as_deref(), Some("local_ssd"));
+    let mut cold = core(64, None, false);
+    cold.add_request(request(0, vec![7; 125])).unwrap();
+    let expected = to_the_end(&mut cold, 0).0;
+    for _ in 0..2 {
+        let mut engine = EngineCore::new(Box::new(MockModel), config.clone()).unwrap();
+        engine.add_request(request(1, vec![7; 124])).unwrap();
+        assert_eq!(to_the_end(&mut engine, 1).1, 0);
+        assert!(engine.has_requests());
+        engine.add_request(request(2, vec![7; 125])).unwrap();
+        let (tokens, hits) = to_the_end(&mut engine, 2);
+        assert_eq!(tokens, expected);
+        assert_eq!(hits, 124);
+        drain(&mut engine);
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn ssd_recovers_a_prefix_after_ram_eviction_and_skips_an_oversized_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 16, 5, true).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    engine.add_request(request(1, vec![3; 12])).unwrap();
+    to_the_end(&mut engine, 1);
+    drain(&mut engine);
+    engine.add_request(request(2, vec![9; 44])).unwrap();
+    to_the_end(&mut engine, 2);
+    assert!(!engine.has_requests());
+    engine.add_request(request(3, vec![3; 13])).unwrap();
+    let (tokens, hits) = to_the_end(&mut engine, 3);
+    assert_eq!(hits, 12);
+    let mut cold = core(16, None, false);
+    cold.add_request(request(4, vec![3; 13])).unwrap();
+    assert_eq!(tokens, to_the_end(&mut cold, 4).0);
+    drain(&mut engine);
+}
+
+#[test]
+fn ssd_requires_a_directory_a_complete_boundary_and_room_for_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    for capacity in [0, 2 * BLOCK_BYTES as u64, u64::MAX] {
+        let mut cfg = ssd_config(&dir, 16, 5, false);
+        cfg.local_ssd.as_mut().unwrap().capacity_bytes = capacity;
+        assert!(cfg.resolve(&MockModel).is_err());
+    }
+    let mut cfg = ssd_config(&dir, 16, 5, false);
+    cfg.kv_connector = Some("memory_store".into());
+    assert!(cfg.resolve(&MockModel).is_err());
+    assert!(
+        config(32, Some("local_ssd"), true)
+            .resolve(&MockModel)
+            .is_err()
+    );
+    assert!(ssd_config(&dir, 1, 5, false).resolve(&MockModel).is_err());
+    cfg.kv_connector = None;
+    cfg.local_ssd.as_mut().unwrap().directory.push("absent");
+    assert!(EngineCore::new(Box::new(MockModel), cfg.resolve(&MockModel).unwrap()).is_err());
+}
+
+#[test]
+fn threaded_ssd_reuse_and_shutdown_under_pool_pressure() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 28, 22, false).resolve(&MockModel).unwrap();
+    let (client, outputs, thread) = EngineCore::start(Box::new(MockModel), cfg).unwrap();
+    let mut expected = HashMap::new();
+    let mut cold = core(28, None, false);
+    let receive = |outstanding: &mut HashMap<u64, Vec<u32>>| {
+        let mut hits = 0;
+        while !outstanding.is_empty() {
+            let step = outputs
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            for out in step.outputs {
+                hits += out.num_cached_tokens;
+                let tokens = outstanding.get_mut(&out.request_id).unwrap();
+                for token in &out.new_token_ids {
+                    assert_eq!(tokens.remove(0), *token);
+                }
+                if out.finished() {
+                    assert!(tokens.is_empty());
+                    outstanding.remove(&out.request_id);
+                }
+            }
+        }
+        hits
+    };
+    for round in 0..8 {
+        for seed in 1..=4 {
+            let id = round * 4 + seed - 1;
+            let prompt = vec![seed as u32; 13];
+            cold.add_request(request(id, prompt.clone())).unwrap();
+            expected.insert(id, to_the_end(&mut cold, id).0);
+            client.add_request(request(id, prompt)).unwrap();
+        }
+        let hits = receive(&mut expected);
+        assert_eq!(hits, if round == 0 { 0 } else { 48 });
+    }
+    client.add_request(request(1000, vec![9; 20])).unwrap();
+    drop(client);
+    assert!(thread.join().unwrap().is_ok());
+    assert!(outputs.try_iter().any(|o| {
+        o.unwrap()
+            .outputs
+            .iter()
+            .any(|o| o.request_id == 1000 && o.finished())
+    }));
+}
+
+#[test]
+fn concurrent_follow_ups_wait_for_one_import_and_leave_other_rows_runnable() {
+    use slm_engine::Rng;
+    use slm_engine::engine::{Scheduler, Sequence};
+
+    let cfg = config(32, None, true).resolve(&MockModel).unwrap();
+    let (mut cache, _) = KVCacheManager::new(&MockModel.cache_specs(), &cfg.cache, true).unwrap();
+    let mut scheduler = Scheduler::new(cfg.scheduler);
+    let mut connector = DelayedLoad::default();
+    let mut sequences =
+        [1, 3, 2].map(|id| Sequence::new(id, vec![1; 5], SamplingParams::default(), Rng::new(0)));
+    for i in 0..3 {
+        scheduler.add(i);
+    }
+    let step = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut connector)
+        .unwrap();
+    assert_eq!(step.num_scheduled_tokens, [(2, 4)]);
+    assert_eq!(sequences[0].num_computed_tokens, 4);
+    assert_eq!(sequences[1].num_computed_tokens, 0);
+}
+
+#[test]
+fn ssd_saves_only_at_normal_finish_and_counts_only_confirmed_decoded_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 16, 12, false).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    engine.add_request(request(1, vec![6; 4])).unwrap();
+    assert!(!engine.step().unwrap().outputs[0].finished());
+    engine.abort_requests(&[1]);
+    assert!(!engine.has_requests());
+
+    // The first sample completes the second block and the next forward reads it.
+    let mut prompt = vec![6; 7];
+    engine.add_request(request(2, prompt.clone())).unwrap();
+    let (tokens, hit) = to_the_end(&mut engine, 2);
+    assert_eq!(hit, 0);
+    assert!(engine.has_requests());
+    prompt.extend(tokens);
+    engine.add_request(request(3, prompt.clone())).unwrap();
+    let (generated, hit) = to_the_end(&mut engine, 3);
+    assert_eq!(hit, 8);
+    let mut cold = core(16, None, false);
+    cold.add_request(request(3, prompt)).unwrap();
+    assert_eq!(generated, to_the_end(&mut cold, 3).0);
+    drain(&mut engine);
+
+    // A sample that terminates generation has no KV yet.
+    let mut last = request(4, vec![5; 3]);
+    last.params.max_tokens = 1;
+    engine.add_request(last).unwrap();
+    assert!(engine.step().unwrap().outputs[0].finished());
+    assert!(!engine.has_requests());
+}
+
+#[test]
+fn a_pending_save_releases_both_live_pages_and_the_partial_tail_before_the_next_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ssd_config(&dir, 14, 12, false).resolve(&MockModel).unwrap();
+    let mut engine = EngineCore::new(Box::new(MockModel), cfg).unwrap();
+    // Seven KV blocks and the two-block checkpoint stay pinned for the save.
+    engine.add_request(request(1, vec![1; 29])).unwrap();
+    to_the_end(&mut engine, 1);
+    assert!(engine.has_requests());
+    // Four blocks of live state and a new KV block fit only after release.
+    engine.add_request(request(2, vec![2])).unwrap();
+    let step = engine.step().unwrap();
+    assert_eq!(step.outputs[0].request_id, 2);
+    assert!(engine.step().unwrap().outputs[0].finished());
+    drain(&mut engine);
 }

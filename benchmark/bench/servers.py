@@ -7,10 +7,10 @@ key/value space it accepts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 LLAMA_CPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
-SLM_IMAGE = "slm-bench/slm-engine:local"  # built from this worktree: slm-bench build
+SLM_IMAGE = "slm-bench/slm-engine:phase5"  # built from this worktree for linux/amd64: slm-bench build
 VLLM_IMAGE = "vllm/vllm-openai-cpu:{tag}-arm64"
 THREADS = 2
 CTX_PER_SEQ = 2304  # the default context per sequence when a workload does not size it
@@ -39,6 +39,9 @@ class Server:
     kv_space_gib: str = "1"
     memory: str | None = "1g"
     shm: str | None = None
+    platform: str | None = None
+    threads: int | None = THREADS
+    cpus: int | None = None
     tags: dict = field(default_factory=dict)
 
     def command(self, conc: int, cache: bool = True, ctx: int | None = None) -> list[str]:
@@ -50,7 +53,8 @@ class Server:
             # the other slots' private parts).
             per_sequence = ctx - (conc - 1) * PRIVATE
             return [
-                "--model", f"/models/{self.model}", "--port", str(self.port), "--threads", str(THREADS),
+                "--model", f"/models/{self.model}", "--port", str(self.port),
+                *(["--threads", str(self.threads)] if self.threads is not None else []),
                 "--max-model-len", str(per_sequence), "--max-num-seqs", str(conc),
                 *(["--prefix-caching", "true"] if cache else ["--prefix-caching", "false"]),
                 "--kernels", self.kernels,
@@ -122,10 +126,26 @@ def servers(vllm_tag: str) -> dict[str, Server]:
         free.update(capacity_ctx=capacity_ctx, tags={"series": "free", **weights})
         out[f"llamacpp-{short}"] = Server(key=f"llamacpp-{short}", model=model, **{**llama, **pod})
         out[f"llamacpp-{short}-free"] = Server(key=f"llamacpp-{short}-free", model=model, **{**llama, **free})
-    # One key per kernel build: the scalar reference kernels today, an AVX2 build next (its own image tag).
+    # The fairness control: llama.cpp's own AVX2 build under the same Rosetta translation the engine's
+    # x86_64 image runs under, so the gate's ratios are like for like.
+    out["llamacpp-qwen35-x86"] = replace(out["llamacpp-qwen35"], key="llamacpp-qwen35-x86", platform="linux/amd64", port=8082)
+    # Separate tags keep the native scalar image on the Mac distinct from the amd64 build.
     out["slm-qwen35-scalar"] = Server(
-        key="slm-qwen35-scalar", framework="slm", image=SLM_IMAGE, port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
+        key="slm-qwen35-scalar", framework="slm", image="slm-bench/slm-engine:scalar", port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
         memory="1g", kernels="scalar", tags={"series": "pod", "weights": "Q4_K_M", "kernels": "scalar"},
+    )
+    # The engine's fast kernels are x86_64 only, so it runs as a linux/amd64 image under Rosetta; the second
+    # server leaves everything at the engine's defaults: its own thread count (the cgroup's CPU quota) and no
+    # memory limit, with every CPU of this Mac.
+    out["slm-qwen35-x86"] = Server(
+        key="slm-qwen35-x86", framework="slm", image=SLM_IMAGE, platform="linux/amd64", port=8092,
+        model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench", memory="1g",
+        kernels="avx2", tags={"series": "pod", "weights": "Q4_K_M", "kernels": "avx2"},
+    )
+    out["slm-qwen35-x86-default"] = Server(
+        key="slm-qwen35-x86-default", framework="slm", image=SLM_IMAGE, platform="linux/amd64", port=8093,
+        model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench", memory=None, threads=None, cpus=10,
+        kernels="avx2", tags={"series": "default", "weights": "Q4_K_M", "kernels": "avx2"},
     )
     out["vllm-qwen06"] = Server(
         key="vllm-qwen06", framework="vllm", image=VLLM_IMAGE.format(tag=vllm_tag), port=8001,
