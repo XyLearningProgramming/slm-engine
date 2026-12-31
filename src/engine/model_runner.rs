@@ -4,6 +4,7 @@ use crate::engine::KVBytes;
 use crate::engine::KVCacheManager;
 use crate::engine::StatePage;
 use crate::kernels::ThreadPool;
+use crate::kernels::timing::KernelTimes;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -199,6 +200,8 @@ pub struct ExecutorOutput {
     /// How long the model's forward and the sampling each took.
     pub forward: Duration,
     pub sample: Duration,
+    /// How long each kernel family took inside the forward.
+    pub kernels: KernelTimes,
 }
 
 /// One copy of the model and the cache bytes it runs on, as vLLM v1's model runner on the
@@ -332,6 +335,7 @@ impl ModelRunner {
             stored: Vec::new(),
             forward: Duration::ZERO,
             sample: Duration::ZERO,
+            kernels: KernelTimes::default(),
         };
         let mut rules = batch.rules.iter();
         let mut rows = Vec::with_capacity(batch.rules.len());
@@ -391,7 +395,7 @@ impl ModelRunner {
         self.logits.clear();
         self.logits.resize(step.logits_indices.len() * vocab, 0.0);
         let forward_started = Instant::now();
-        self.pool.install(|| {
+        let kernels = self.pool.install(|| {
             self.model.forward(
                 &ForwardContext {
                     tokens: &step.tokens,
@@ -407,9 +411,12 @@ impl ModelRunner {
                 },
                 &mut self.bytes.store(),
                 &mut self.logits,
-            )
+            );
+            // The forward runs on a pool thread, so its kernel times are read where it ran.
+            crate::kernels::timing::take()
         });
         output.forward = forward_started.elapsed();
+        output.kernels = kernels;
         if let Some(worker) = &mut self.worker {
             worker.poll_loads(&mut self.bytes)?;
             output.stored = worker.wait_for_save(&self.bytes)?;

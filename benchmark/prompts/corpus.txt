@@ -1,0 +1,877 @@
+Benchmark corpus: prose from the slm-engine AGENTS.md and README, then the llama.cpp server README (MIT license).
+
+AGENTS.md
+Requirements, limits and design of slm-engine , a CPU-only inference engine library in Rust for small language models.
+It replaces the llama.cpp-based engine behind slm server. Like nano-vllm, it is a library only, without a web server. The current Python server is its first user; chatty is later rewritten as a Rust web server that uses the library directly.
+Sources: slm-server 19 (CPU facts), slm-server 20 (requirements and limits), slm-server 22 (performance baseline).
+Repository layout
+Two packages in one workspace: the library slm-engine at the root and the command-line tool slm-cli in slm-cli/ . The library stays dependency-light; clap is used by slm-cli only.
+Conventions:
+- Rust 2024 edition, rustfmt defaults, clippy -D warnings . A module is name.rs with a name/ directory beside it (no mod.rs ); module root files such as kernels.rs and lib.rs hold only declarations and re-exports.
+- new takes configuration arguments; from gguf builds a value from a parsed Gguf ; Gguf::open is the only function that opens a file.
+- AsyncLLM is the single public entry type, named and shaped as vLLM v1's front end; EngineCore is public beside it for a caller that runs the core loop itself. A mechanism shared with vLLM v1 keeps vLLM v1's names. A kernel takes its operation's name ( attention , kv store , delta net ) and names the vLLM op it mirrors in its doc comment; the implementation (scalar, AVX2) shows in the module, not in the name.
+- A module holds only its own area, and a generic module knows no specific model: hub.rs only downloads and caches, and the Qwen3.5 model and its default file live in models/qwen35.rs .
+- ![deny(unsafe code)] stays at the crate root; only weights and kernels allow unsafe code, locally.
+- No component reads an environment variable to decide what it does; a setting enters through Config . The Hugging Face cache folder and endpoint in hub.rs are the one exception, as they follow Hugging Face's own variables.
+- Unit tests are colocated and integration tests live in tests/ . What does not depend on the model's output is tested without the model: tests/connector.rs runs the core over a mock model in milliseconds.
+Design
+Models and weights
+- Model ( info , cache specs , forward ) is implemented by a model file; it never reads the file, holds no tokenizer and owns no cache. ModelConfig (one variant per architecture) comes from ModelConfig::from gguf , the config named by general.architecture , or from the caller by hand; models::from config(config, weights) returns Box<dyn Model through Qwen35::new(config, weights) . A model declares its cache needs with CacheSpec : FullAttention or RecurrentState ; Qwen3.5 declares one state group per delta layer.
+- forward runs one step over a ForwardContext ( tokens , positions , per-sequence queries , seq lens , block tables , state blocks , logits indices ). Every projection takes a token count ( matmul(out, x, tokens, weight) ), so each weight row is read once per step; every kernel takes the whole step: attention over all sequences in one call, the delta state one sequence at a time in token order; logits are computed only for logits indices ; a token's result never depends on how tokens are grouped into steps.
+- The weights stay in one read-only memory map, never copied; a Tensor shares it with its own range, so Model is Send with no lifetime. The Gguf header is dropped once the model and tokenizer are built (32 MiB of tokenizer strings for Qwen3.5-0.8B).
+Kernels
+- Quant names a weight format and its block sizes; each format is one type behind RowDot (drives matmul ) and Dequantize (drives dequantize ). Dot products follow llama.cpp's CPU path: activations are rounded to 8-bit integers per 256 values and multiplied with integer arithmetic.
+- The scalar kernels are the reference path; AVX2 with FMA is chosen at runtime, with no target-cpu=native or AVX2 compile flag.
+- kernels::embedding takes all token IDs for the step, as vLLM's VocabParallelEmbedding.forward does. The scalar path dequantizes the selected rows of the mapped weight in token order.
+- kernels::attention is one call per step over every sequence, the packed form of vLLM's cpu attention with kv cache : query token i of a chunk attends to positions 0..=seq len - q len + i . kernels::kv store (vLLM's reshape and cache ) writes the step's key and value rows at the slots the runner computes once per step ( ForwardContext.slot mapping ). Query and key/value cache are 16-bit; only the kernels pack and read the cache ( CacheFormat , layout in kernels/cache.rs ).
+- kernels::delta net (the shape of vLLM's cpu gdn attention core ) takes the step's token rows, the per-sequence offsets [B+1] and every sequence's state pages for its group, lent by one method ( CacheStore::state pages ): the pieces a sequence reads are shared and read-only, the pieces it writes are its own. No kernel takes an engine type, so each can be tested on plain buffers without a model; the delta-net kernel is checked against a plainly written per-token reference, as its AVX2 version will be.
+- The operations on single tokens also take the whole step, as vLLM's operations do: rms norm (rows of one length at one stride), fused add rms norm (vLLM's operation of that name: the residual receives the sum, which is then normalized in place) and rotary embedding (vLLM's ops.rotary embedding : every token at its own position, the cosine and sine computed once per position). The model and the layers hold no loop over tokens.
+- Config::num threads (default: the cgroup's CPU quota, else the CPUs available) sets the size of the thread pool the model runner owns ( kernels::threads ), and the model's forward runs inside it. matmul splits output rows and attention splits (token, head) pairs, each piece computed whole on one thread, so every thread count gives the same logits (tested). Tuning the splits is Phase 5.
+Config
+- Config holds only what the client sets, every field optional: scheduling ( max model len , max num batched tokens , max num seqs , long prefill token threshold ), the cache ( block size , kv cache dtype , enable prefix caching , enable mamba shared prefix checkpoint , memory limit bytes , memory utilization ), num threads , kv connector , log level , and the waiting room ( max num queued reqs , max num queued tokens , both unset by default). Config::resolve turns it, with the model's ModelInfo , into an EngineConfig : a CacheConfig ( bytes per block , block size , kv cache dtype , num blocks , enable prefix caching , enable mamba shared prefix checkpoint ) and a SchedulerConfig (the four scheduling settings).
+- Defaults: max model len is the smaller of the model's context length and what one sequence holds alone in the pool — its key/value blocks and two live state pages per group, (num blocks − 2 live pages) × block size tokens; the page kept at a boundary is reclaimed under pressure and never decides serviceability. A set value above either is refused; max num seqs 4; long prefill token threshold 8; block size 16; memory utilization 0.9; enable mamba shared prefix checkpoint on, and refused without enable prefix caching .
+- The pool takes what is left of the memory limit (the cgroup's, or memory limit bytes ) times memory utilization after the weights, the logits rows, a 64 MiB runtime allowance and the step buffers, in whole blocks; the step budget is the tokens that fit in an eighth of the memory left after the model, and at least max num seqs . Settings are refused unless the pool holds three state pages per group and one key/value block for each of max num seqs sequences.
+Cache
+- Paged key/value cache: one block table per sequence; one block id for a block in every attention layer; block size tokens of rows per block. Every pool block has the same bytes (196,608 for Qwen3.5-0.8B) and every cache group reads its own pages from the same bytes; a state page (1,122,304 bytes) spans six blocks that need not be adjacent. vLLM v1 instead grows the key/value page until it matches a state page (1,680 tokens for this model).
+- BlockPool : the blocks' reference counts, the free queue in release order (least recently used first, as vLLM v1's FreeKVCacheBlockQueue ) and the key/value blocks kept under their hashes. KVBytes : the bytes, owned by the model runner alone; nothing else reads or writes the cache.
+- One manager per kind of cache group under a KVCacheCoordinator , as vLLM v1's SingleTypeKVCacheManager s: FullAttentionManager grows key/value tables and keeps full blocks reusable by hash; RecurrentStateManager hands out two state pages per sequence and keeps the pages written at a block boundary under the boundary's hash.
+- A sequence's BlockTable is indexed by token block. Each StatePage lists pool blocks in state layout order. Keeping the two distinct lets us use small KV blocks without gaps for missing states in a position-indexed table. The sequence's step number selects one live page to read and the other to write. A write to a page still held elsewhere gets a private replacement.
+- KVCacheManager::admit and prepare step share one allocate slots reservation across cache groups. The scheduler needs only success or failure because the sequence already holds the allocation that the runner reads. The recurrent manager records the pages it takes from the pool. As with vLLM v1's take new block ids , submit batch drains that list separately via take zero pages . The runner clears those pages before connector loads and leaves borrowed state intact. vLLM's MambaManager skips allocation-time zeroing because its kernels know whether a sequence has initial state. Our scalar kernel still reads the initial page on a cold start.
+- Prefix cache, as in vLLM v1: each full block is hashed together with the hash of the blocks before it ( hash block tokens ), so a chain of hashes names a prefix; after a step, full key/value blocks stay reusable under their hashes, and a new block takes the least recently released one. A prefix lookup is a probe that holds nothing ( get computed blocks ); admission commits it with one reservation covering the borrowed blocks, the rest of the prompt and the state pages, and each further step reserves its pages before the runner sees them ( prepare step ).
+- Config::enable prefix caching switches the whole local prefix cache, key/value blocks and boundary state together. A configured connector adds boundary state for its store, and prompt steps then end at block boundaries too: the prefix probe runs only while the local prefix cache is on, and the scheduler asks keeps boundary state() before ending a prompt step at a block boundary.
+- Key/value blocks alone are not reusable, because the delta layers need the state at the boundary. A waiting sequence resumes only at a block boundary where both the key/value blocks of its prefix and that boundary's state pages are held, starting with that many tokens read. A prompt chunk ends at a block boundary when boundary state is kept, so the state at its end exists; a step ending at a boundary keeps its state pages under the same hash, one boundary per sequence, the previous dropped when the next is kept. A request's last token is never restored: it is read again for its logits.
+- Shared-prefix checkpoint, as vLLM's enable mamba shared prefix checkpoint : the prefix probe ( get computed blocks ) also reports the shared-prefix junction, the key/value blocks a request found beyond what it can resume from, because the state at that boundary does not exist yet; an earlier request with the same tokens stopped there. A prompt chunk that would cross its sequence's junction ( Sequence.shared prefix boundary ) ends there, and the state that step writes is kept under the boundary's hash as a shared-prefix checkpoint, which the sequence's next boundary does not retire and only the pool's need removes, least recently used first. The scheduler stops at a junction and the manager keeps one under one rule ( shared prefix checkpoint() ), so a stop is never made where nothing will be kept. In a pool too small to hold the checkpoint and the cached blocks, a later request resumes from nothing, as without the setting, and answers the same.
+Scheduler
+- Scheduler::schedule follows vLLM v1. Running sequences come first in arrival order, each reading its remaining prompt or one new token within max num batched tokens ; a prompt still being read takes at most long prefill token threshold tokens in a shared step and any number alone. Waiting sequences are admitted in arrival order while max num seqs allows and the pool can hold the whole prompt, which the sequence reserves. When a running sequence cannot get a block, the newest running sequence is preempted: its blocks are freed and it returns to the head of the waiting queue.
+- Batch::prepare reads the reservations without changing progress. After submission, Scheduler::update after schedule records the tokens and samples in flight. Scheduler::update from output retires each row once, even on abort or an early stop. Only confirmed token ranges and completed step counts go to the cache. As in vLLM v1 the scheduler handles lookahead. Here the computed count advances on completion, so the cache cannot publish a speculative token.
+- A request that needs more blocks than the pool holds fails EngineCore::step ; the front end reports it on every request in flight.
+Engine core, executor and front end
+- EngineCore owns the scheduler, the sequences and KVCacheManager : EngineCore::new runs it in process ( step on the calling thread), and EngineCore::start on its own thread and returns EngineCoreClient . Requests and aborts arrive as EngineCoreMessage on its input queue, from any thread.
+- The executor thread owns the ModelRunner , the model and KVBytes . The core hands it a Batch (tokens grouped by sequence, block tables, state pages, how each row is sampled); the executor runs the model and samples each row, so logits never cross threads.
+- The core schedules ahead, as vLLM v1's async scheduling does: step with batch queue prepares the next step while the model runs the previous one, with at most two batches in flight ( MAX CONCURRENT BATCHES , vLLM's default max concurrent batches ); a decoding step's token is a placeholder ( model runner::PLACEHOLDER ) that the runner fills from the previous step's sample.
+- Rules: a sequence never has a step past its length, nor more than two steps in flight; while a batch is in flight, the scheduler takes no blocks from another sequence and releases a finished sequence's blocks only once no step in flight reads them; the runner drops a step scheduled for a sequence that the previous step ended.
+- AsyncLLM owns the tokenizer, OutputProcessor and EngineCoreClient . Its output handler runs on the core thread at step completion, so collectors and string stops progress independently of readers without adding another thread. Direct EngineCore::start callers still receive the raw output queue. add request returns a collector, get waits for it and process outputs reports how many output steps ran since the previous poll. generate streams results and generate all returns the final one. abort ends each reader with an abort output. Dropping the engine waits for its last request. AsyncLLM::memory reports the model, cache and step bytes.
+- Direct core construction checks the resolved context against the pool again. Terminal release drops the request buffers once all batches and saves have drained. Preemption retains the request for replay.
+- A request is validated and admitted on the caller's thread before anything is queued ( Admission ): an empty or overlong prompt, a token outside the vocabulary, an invalid sampling setting or a duplicate live request id is refused without stopping the engine, and the prompt must fit what one sequence holds alone — its key/value blocks and two live state pages per group. A stop string that ends a request at the front end still reaches the core as an abort ( reqs to abort , as vLLM's OutputProcessorOutput ), and a dropped generate stream aborts its request; max num queued reqs and max num queued tokens optionally cap the waiting room.
+- OutputProcessor::process outputs , the only loop over a step's outputs, decodes new tokens as they arrive (as vLLM's IncrementalDetokenizer ) and builds RequestOutput { request id, prompt token ids, outputs: [CompletionOutput { index, text, token ids, finish reason, stop reason }], finished, num cached tokens } .
+- A sequence keeps only SamplingMetadata for the worker. Sampled rows share the immutable stop-token IDs across batches and carry their own RNG state and length decision. The front end owns text stops.
+- SamplingParams : output kind is cumulative (default), delta or final only; temperature sampling takes an optional per-request seed. stop strings end the request once its text contains one (text cut before the string unless include stop str in output ), and stop token ids ends it when one is sampled; stop reason names what stopped it.
+- Logging follows vLLM: Config::log level (none by default) is applied once when an engine starts and only raises the level the process logs at. The program decides where lines go by installing a logger, and logging::init is the one offered for command-line programs, which prints the engine's lines only. The engine's one line, a debug! per step naming its sequences and tokens, is gated on the engine's own level, so a default engine stays silent even under a host that logs debug.
+KV connector
+- A KV connector moves cache blocks between the pool and a store outside the engine, as vLLM v1's KVConnectorBase V1 does. The local cache is never a connector: every request goes through the pool and the managers, and a connector is a second store reached through them.
+- On the core's thread, SchedulerConnector::get num new matched tokens reports whole blocks beyond the local hit, excluding the last token. A pending save for those tokens makes the request wait. Only after admit succeeds does schedule load receive the external KV suffix and private state destinations. build connector meta yields the next batch's work.
+- A pending lookup defers only its own request. The core polls after 1 ms if it has nothing else to run. With local caching on, an imported prefix becomes locally reusable only after the first batch succeeds. Lookahead for that request waits so it cannot overwrite the loaded state before publication. The pool indexes duplicate physical KV copies until each is evicted, as in vLLM's BlockHashToBlockMap .
+- As in vLLM v1's get block ids for computed tokens , request finished receives only completed blocks. KVCacheManager::reserve save pins the state at the last full boundary, even when that boundary is a shared junction. The cache tracks the sequence slot and extra holds by request id until the connector declines the save or acknowledges it via saves done .
+- WorkerConnector (the executor's thread): bind connector meta , start load kv (fills the blocks before the model reads them) and wait for save (stores after the model wrote them). Both halves return only when done: a load when the model runs, a save when the next batch ends; a pending save with nothing else to run goes out in an empty batch.
+- BlockRef::from groups flattens the groups for both transfer directions. Each BlockRef pairs a pool id with a token hash and a kind, either KeyValue or State { group, fragment } . The fragment index preserves state layout across nonadjacent blocks. A store hit requires the KV prefix and every fragment of every group at its final hash. A connector keeps boundary state even with the local prefix cache off.
+- Like vLLM's UMBP connector, memory store checks residency before taking a save. It skips stored and pending keys, including individual state fragments, and declines an empty save. A pending state fragment counts for lookup even when the KV is already stored.
+- Config::kv connector names a connector from the registry that kv connector::register fills; no name is the no-op connector. memory store , a store in this process, is built in; a connector for a store outside the process is not built.
+Files and tokenizer
+- A model file is a local GGUF path, used as it is, or owner/repo:file.gguf or owner/repo@commit:file.gguf , downloaded once into the Hugging Face cache and reused. Tests use models::qwen35::MODEL QWEN3 5 0 8B , pinned to one commit.
+- Tokenizer::from gguf builds a byte-level BPE tokenizer ( encode , decode ) from the file's tokenizer metadata and the splitting rule named in tokenizer.ggml.pre ; tokenizer.rs keeps the table of rules ( qwen35 only), because the GGUF stores the rule's name and not the rule. Chat templates are rendered by the caller.
+Working process
+- Build one phase at a time, in the table's order: a short design discussion, implementation, then the gate passes before the next phase.
+- vLLM v1 source is the reference for every shared mechanism; read it before designing and record where this engine differs and why.
+- Interfaces change only when a later phase needs it; each change is discussed first.
+- Idiomatic Rust with few comments (only where the code cannot say why); an option not built yet carries a TODO naming its phase; command-line output is one short line per result.
+- The owner reviews every change before it is pushed; no push to main without explicit confirmation. Local commits are fine.
+- A phase's decisions sit in its row while it is open; when it is done, what still holds moves into Design and the row shrinks to a line.
+Testing
+- Speed numbers come from short runs on the target node only; CI and local runs check correctness.
+- A change is committed after cargo fmt --check , cargo clippy --workspace --all-targets -- -D warnings and cargo test --release pass.
+Phases
+Progress on 2026-12-29: Phases 0 to 3 are built and their gates pass. Phases 4 to 7 are pending and build in this order. Review 1 (2026-12-29) reopened Phase 3 for request isolation, cache ownership and the kernel boundary; its fixes are on fix/phase-3-request-isolation .
+Requirements
+Limits
+Target node
+Recorded read-only inside the running model server pod on 2026-12-25.
+- The CPU is an AMD EPYC-Genoa with 3 cores on the node and 2 for the pod. avx2 and fma are present; avx vnni , avx512f and avx512 vnni are absent, because the virtual machine does not expose the 512-bit instructions that the processor family supports. A plain version and a 256-bit AVX2 version are planned; no 512-bit version is needed.
+- The cluster's other node reports no CPU model, and the model server does not run there.
+Performance baseline
+Measured on 2026-12-25 on the production node: llama.cpp with Qwen3-0.6B (484 MB, the file in production) and a prompt of about 1,260 tokens. The production server runs llama.cpp behind the Python server with 2 threads and cuts the answer at 96 tokens. The second server is llama.cpp's own server under the pod limits (2 cores, 1 GiB), with the answer cut at 128 tokens; its numbers are lower bounds, because it took 450 to 510 MiB that the node did not have.
+- The model file does not stay in node memory: two requests with fresh prompts read 10.4 GB from disk to generate 192 tokens, about 54 MiB per generated token. The node has 545 MiB of swap, 210 to 272 MiB of it in use.
+- A second thread improved prompt reading by less than a fifth and made generating slower. Three requests together produced about three times as many tokens per second, with each request keeping most of its speed.
+- What the engine can gain: less memory of its own (a 4-bit cache of 63 MiB instead of 224 MiB, small work buffers, no Python runtime), while the model file stays in memory. Memory is the bottleneck, not compute; the speed gain is not measured yet.
+Out of scope
+- A web server inside the engine
+- GPUs, and tensor or pipeline parallelism
+- Other model families
+- Image input
+- Serving many users at once
+
+slm-engine
+CPU-only Rust inference library for small language models, structured like vLLM v1 and targeting llama.cpp speed on Qwen3.5-0.8B first, followed by Qwen3-0.6B within a 1 GiB pod.
+- Requirements : vLLM v1 engine (step loop, scheduler, model runner, block manager), continuous batching on by default, prefix caching, streaming, multi-threading, library only, vLLM-compatible metrics, 4-bit attention cache by default.
+- CPU : AMD EPYC-Genoa, 2 cores in the pod, 256-bit AVX2 + FMA; no AVX-512 or VNNI.
+- Details : see AGENTS.md.
+
+LLaMA.cpp HTTP Server
+Fast, lightweight, pure C/C++ HTTP server based on httplib, nlohmann::json and llama.cpp .
+Set of LLM REST APIs and Llama Chat, a built-in chat app, to interact with llama.cpp.
+Features:
+LLM inference of F16 and quantized models on GPU and CPU
+OpenAI API compatible chat completions, responses, and embeddings routes
+Anthropic Messages API compatible chat completions
+Reranking endpoint (
+Parallel decoding with multi-user support
+Continuous batching
+Multimodal (documentation) / with OpenAI-compatible API support
+Monitoring endpoints
+Schema-constrained JSON response format
+Prefilling of assistant messages similar to the Claude API
+Function calling / tool use for ~any model
+Speculative decoding
+Llama Chat, an easy-to-use built-in chat app
+For the full list of features, please refer to server's changelog
+Usage
+Common params
+Sampling params
+Server-specific params
+Note: If both command line argument and environment variable are both set for the same param, the argument will take precedence over env var.
+For string options like --load-mode , the environment variable is handled as shown in this example:
+- LLAMA ARG LOAD MODE=auto sets the loading mode to auto (default)
+- LLAMA ARG LOAD MODE=none disables special loading
+- LLAMA ARG LOAD MODE=mmap enables memory-mapping
+- LLAMA ARG LOAD MODE=mlock locks the model in RAM
+- LLAMA ARG LOAD MODE=mmap+mlock enables memory-mapping and locks in RAM
+- LLAMA ARG LOAD MODE=dio uses DirectIO if available
+For boolean options like --kv-offload :
+- LLAMA ARG KV OFFLOAD=true means enabled, other accepted values are: 1 , on , enabled
+- LLAMA ARG KV OFFLOAD=false means disabled, other accepted values are: 0 , off , disabled
+Example usage of docker compose with environment variables:
+Prompt cache on disk
+This feature is experimental: its behavior, options and file format can change.
+With --cache-disk PATH , the prompts that no longer fit in the RAM cache ( --cache-ram ) are kept in a directory, and they are still there after a restart. The directory must exist, and the RAM cache must be enabled.
+- Saving: a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM.
+- Loading: a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over --cache-disk-min-tokens tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
+- Context checkpoints: with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
+- Size: a file is about as large as the same prompt in the RAM cache. With --cache-disk-max-size N , the least recently used files are removed to stay under N MiB. There is no limit by default.
+- Compatibility: a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, --swa-full and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
+- Not saved: prompts shorter than --cache-disk-min-tokens tokens, and prompts processed with a LoRA configuration other than the one given at startup.
+Notes:
+- The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
+- While a large state is written or read, the other requests wait.
+- A new file needs enough free space for the whole state. The cache can temporarily exceed --cache-disk-max-size by one file because the server removes old files only after the new file is in place.
+- Several servers can share the directory, for example the models of a router, and --cache-disk-max-size then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
+- In router mode, a model that is unloaded has stop-timeout seconds to save its prompts.
+- With --metrics , see the llamacpp:prompt cache disk metrics in /metrics .
+Multimodal support
+Multimodal support was added in 12898 and is currently an experimental feature.
+It is currently available in the following endpoints:
+- The OAI-compatible chat endpoint.
+- The non-OAI-compatible completions endpoint.
+- The non-OAI-compatible embeddings endpoint.
+For more details, please refer to multimodal documentation
+Server tools support
+The server includes a set of server tools that enable the LLM to access the local file system directly from Llama Chat.
+To use this feature, start the server with --tools all . You can also enable only specific tools by passing a comma-separated list: --tools name1,name2,... . Run --help for the full list of available tool names.
+Llama Chat offers its tools that run in the browser (current time, JavaScript sandbox, ...) when the server runs with --agent or --tools , or when the user turns on Enable MCP and browser tools in Settings. They have no access to the machine the server runs on. To turn that setting on for new users, start the server with --ui-config '{"enableMcp": true}' .
+MCP servers
+Besides the built-in tools, the server can expose tools coming from MCP servers, added in 26062. Only the stdio transport is supported: such a server is a child process reading JSON-RPC messages on its stdin and writing replies on its stdout, so nothing has to be started or maintained outside llama-server .
+Servers are declared in a Cursor-compatible JSON file:
+The same JSON can be passed inline with --mcp-servers-json . Each entry under mcpServers accepts:
+Every server is spawned once at startup to list its tools, then stopped, and respawned on demand when one of its tools is called. Tools are exposed as <server <tool alongside the built-in ones: they show up in Llama Chat, which lists each of these servers on its MCP servers page, and in GET /tools , with "type": "mcp" and the server's name in mcp server . The model calls them like any other tool. A name colliding with an already registered tool is skipped. This is independent of --tools , MCP servers can be the only tools available.
+The child process runs with the same privileges as the server, so only declare commands you trust. As with --tools , --cors-origins then defaults to localhost .
+Note: --ui-mcp-proxy is unrelated, it only lets Llama Chat reach public MCP servers that do not send CORS headers. By default it refuses local and private addresses (loopback, LAN, link-local); either connect to those from Llama Chat directly (the MCP server must send CORS headers), or add --ui-mcp-proxy-allow-private-urls .
+Any server written against the MCP specification works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
+Llama Chat's settings in ui.json
+Llama Chat keeps its settings in ${XDG CONFIG HOME:-~/.config}/llama/ui.json ( %APPDATA%\llama\ui.json on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape --ui-config-file takes, and never holds the API key or the MCP servers. Sending with Enter and the MCP switch also stay in each browser, as their defaults depend on it.
+- GET /storage/settings : {"writable", "path", "settings"} , with settings null until the file exists.
+- POST /storage/settings with the settings object: replaces the file.
+The file is read and written only with --cors-origins other than and on a loopback address or with --api-key . Elsewhere GET answers {"writable": false} and the settings stay in each browser.
+CORS
+By default the server reflects any Origin header back with credentials allowed. This matches the old, always-on behavior and is fine as long as the server only exposes stateless, read-only endpoints.
+Enabling --tools or --agent exposes file read/write over the API, so in that case --cors-origins defaults to localhost instead: only pages served from localhost can reach the server. Pass --cors-origins explicitly to override either default.
+Recommended --cors-origins setting, depending on where the server runs:
+Related flags: --cors-origins , --cors-methods , --cors-headers , --cors-credentials / --no-cors-credentials . Background and rationale: 25655.
+Running behind a proxy
+If your host reaches the internet through a corporate proxy, export HTTP PROXY and HTTPS PROXY before running commands that download models (e.g. export HTTPS PROXY= Hosts listed in NO PROXY and loopback addresses are contacted directly.
+Build
+llama-server is built alongside everything else from the root of the project
+- Using CMake :
+Binary is at ./build/bin/llama-server
+Build with SSL
+llama-server can also be built with SSL support using OpenSSL 3
+- Using CMake :
+Quick Start
+To get started right away, run the following command, making sure to use the correct path for the model you have:
+Unix-based systems (Linux, macOS, etc.)
+Windows
+The above command will start a server that by default listens on 127.0.0.1:9931 .
+You can consume the endpoints with Postman or NodeJS with axios library. You can visit the web front end at the same url.
+By default, llama serve with a model uses a background router and starts it if needed. Models started from different terminals use the same host and port. See Service mode (run as daemon).
+Docker
+Using with CURL
+Using curl. On Windows, curl.exe should be available in the base OS.
+API Endpoints
+GET /health : Returns health check result
+This endpoint is public (no API key check). /v1/health also works.
+Response format
+- HTTP status code 503
+- Body: {"error": {"code": 503, "message": "Loading model", "type": "unavailable error"}}
+- Explanation: the model is still being loaded.
+- HTTP status code 200
+- Body: {"status": "ok" }
+- Explanation: the model is successfully loaded and the server is ready.
+POST /completion : Given a prompt , it returns the predicted completion.
+[!IMPORTANT]
+This endpoint is not OAI-compatible. For OAI-compatible client, use /v1/completions instead.
+Options:
+prompt : Provide the prompt for this completion as a string or as an array of strings or numbers representing tokens. Internally, if cache prompt is true , the prompt is compared to the previous completion and only the "unseen" suffix is evaluated. A BOS token is inserted at the start, if all of the following conditions are true:
+- The prompt is a string or an array with the first element given as a string
+- The model's tokenizer.ggml.add bos token metadata is true
+These input shapes and data type are allowed for prompt :
+- Single string: "string"
+- Single sequence of tokens: [12, 34, 56]
+- Mixed tokens and strings: [12, 34, "string", 56, 78]
+- A JSON object which optionally contains multimodal data: { "prompt string": "string", "multimodal data": ["base64"] }
+Multiple prompts are also supported. In this case, the completion result will be an array.
+- Only strings: ["string1", "string2"]
+- Strings, JSON objects, and sequences of tokens: ["string1", [12, 34, 56], { "prompt string": "string", "multimodal data": ["base64"]}]
+- Mixed types: [[12, 34, "string", 56, 78], [12, 34, 56], "string", { "prompt string": "string" }]
+Note for multimodal data in JSON object prompts. This should be an array of strings, containing base64 encoded multimodal data such as images and audio. There must be an identical number of MTMD media markers in the string prompt element which act as placeholders for the data provided to this parameter. The multimodal data files will be substituted in order. The marker string (e.g. < media ) can be found by calling mtmd default marker() defined in the MTMD C API. A client must not specify this field unless the server has the multimodal capability. Clients should check /models or /v1/models for the multimodal capability before a multimodal request.
+temperature : Adjust the randomness of the generated text. Default: 0.8
+dynatemp range : Dynamic temperature range. The final temperature will be in the range of [temperature - dynatemp range; temperature + dynatemp range] Default: 0.0 , which is disabled.
+dynatemp exponent : Dynamic temperature exponent. Default: 1.0
+top k : Limit the next token selection to the K most probable tokens. Default: 40
+top p : Limit the next token selection to a subset of tokens with a cumulative probability above a threshold P. Default: 0.95
+min p : The minimum probability for a token to be considered, relative to the probability of the most likely token. Default: 0.05
+n predict : Set the maximum number of tokens to predict when generating text. Note: May exceed the set limit slightly if the last token is a partial multibyte character. When 0, no tokens will be generated but the prompt is evaluated into the cache. Default: -1 , where -1 is infinity.
+n indent : Specify the minimum line indentation for the generated text in number of whitespace characters. Useful for code completion tasks. Default: 0
+n keep : Specify the number of tokens from the prompt to retain when the context size is exceeded and tokens need to be discarded. The number excludes the BOS token.
+By default, this value is set to 0 , meaning no tokens are kept. Use -1 to retain all tokens from the prompt.
+n cmpl : Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times n cmpl entries.
+n cache reuse : Min chunk size to attempt reusing from the cache via KV shifting. For more info, see --cache-reuse arg. Default: 0 , which is disabled.
+stream : Allows receiving each predicted token in real-time instead of waiting for the completion to finish (uses a different response format). To enable this, set to true .
+stop : Specify a JSON array of stopping strings.
+These words will not be included in the completion, so make sure to add them to the prompt for the next iteration. Default: []
+typical p : Enable locally typical sampling with parameter p. Default: 1.0 , which is disabled.
+repeat penalty : Control the repetition of token sequences in the generated text (alias: repetition penalty ). Default: 1.1
+repeat last n : Last n tokens to consider for penalizing repetition. Default: 64 , where 0 is disabled.
+presence penalty : Repeat alpha presence penalty. Default: 0.0 , which is disabled.
+frequency penalty : Repeat alpha frequency penalty. Default: 0.0 , which is disabled.
+dry multiplier : Set the DRY (Don't Repeat Yourself) repetition penalty multiplier. Default: 0.0 , which is disabled.
+dry base : Set the DRY repetition penalty base value. Default: 1.75
+dry allowed length : Tokens that extend repetition beyond this receive exponentially increasing penalty: multiplier base ^ (length of repeating sequence before token - allowed length). Default: 2
+dry penalty last n : How many tokens to scan for repetitions. Default: 64 , where 0 is disabled.
+dry sequence breakers : Specify an array of sequence breakers for DRY sampling. Only a JSON array of strings is accepted. At most 64 distinct breakers, duplicates are ignored. Default: ['\n', ':', '"', ' ']
+xtc probability : Set the chance for token removal via XTC sampler. Default: 0.0 , which is disabled.
+xtc threshold : Set a minimum probability threshold for tokens to be removed via XTC sampler. Default: 0.1 ( 0.5 disables XTC)
+mirostat : Enable Mirostat sampling, controlling perplexity during text generation. Default: 0 , where 0 is disabled, 1 is Mirostat, and 2 is Mirostat 2.0.
+mirostat tau : Set the Mirostat target entropy, parameter tau. Default: 5.0
+mirostat eta : Set the Mirostat learning rate, parameter eta. Default: 0.1
+grammar : Set grammar for grammar-based sampling. Default: no grammar
+json schema : Set a JSON schema for grammar-based sampling (e.g. {"items": {"type": "string"}, "minItems": 10, "maxItems": 100} of a list of strings, or {} for any JSON). See tests for supported features. Default: no JSON schema.
+seed : Set the random number generator (RNG) seed. Default: -1 , which is a random seed.
+ignore eos : Ignore end of stream token and continue generating. Default: false
+logit bias : Modify the likelihood of a token appearing in the generated text completion. For example, use "logit bias": [[15043,1.0]] to increase the likelihood of the token 'Hello', or "logit bias": [[15043,-1.0]] to decrease its likelihood. Setting the value to false, "logit bias": [[15043,false]] ensures that the token Hello is never produced. The tokens can also be represented as strings, e.g. [["Hello, World!",-0.5]] will reduce the likelihood of all the individual tokens that represent the string Hello, World! , just like the presence penalty does. For compatibility with the OpenAI API, a JSON object {"<string or token id ": bias, ...} can also be passed. Default: []
+n probs : If greater than 0, the response also contains the probabilities of top N tokens for each generated token given the sampling settings. Note that for temperature < 0 the tokens are sampled greedily but token probabilities are still being calculated via a simple softmax of the logits without considering any other sampler settings. Default: 0
+min keep : If greater than 0, force samplers to return N possible tokens at minimum. Default: 0
+t max predict ms : Set a time limit in milliseconds for the prediction (a.k.a. text-generation) phase. The timeout will trigger if the generation takes more than the specified time (measured since the first token was generated) and if a new-line character has already been generated. Useful for FIM applications. Default: 0 , which is disabled.
+id slot : Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot. Default: -1
+cache prompt : Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are not guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: true
+return tokens : Return the raw generated token ids in the tokens field. Otherwise tokens remains empty. Default: false
+samplers : The order the samplers should be applied in. An array of strings representing sampler type names. If a sampler is not set, it will not be used. If a sampler is specified more than once, it will be applied multiple times. Default: ["dry", "top k", "typ p", "top p", "min p", "xtc", "temperature"] - these are all the available values.
+timings per token : Include prompt processing and text generation speed information in each response. Default: false
+return progress : Include prompt processing progress in stream mode. The progress will be contained inside prompt progress with 4 values: total , cache , processed , and time ms . The overall progress is processed/total , while the actual timed progress is (processed-cache)/(total-cache) . The time ms field contains the elapsed time in milliseconds since prompt processing started. Default: false
+sse ping interval : Interval in seconds between SSE comment pings emitted while the stream stays silent, keeping the connection observable during long prompt processing. Overrides the server --sse-ping-interval setting for this request, -1 disables pings. Default: server setting
+post sampling probs : Returns the probabilities of top n probs tokens after applying sampling chain.
+response fields : A list of response fields, for example: "response fields": ["content", "generation settings/n predict"] . If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, generation settings/n predict will move the field n predict from the generation settings object to the root of the response and give it a new name.
+lora : A list of LoRA adapters to be applied to this specific request. Each object in the list must contain id and scale fields. For example: [{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}] . If a LoRA adapter is not specified in the list, its scale will default to 0.0 . Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
+Response format
+- Note: In streaming mode ( stream ), only content , tokens and stop will be returned until end of completion. Responses are sent using the Server-sent events standard. Note: the browser's EventSource interface cannot be used due to its lack of POST request support.
+- completion probabilities : An array of token probabilities for each completion. The array's length is n predict . Each item in the array has a nested array top logprobs . It contains at maximum n probs elements:
+Please note that if post sampling probs is set to true :
+- logprob will be replaced with prob , with the value between 0.0 and 1.0
+- top logprobs will be replaced with top probs . Each element contains:
+- id : token ID
+- token : token in string
+- bytes : token in bytes
+- prob : token probability, with the value between 0.0 and 1.0
+- Number of elements in top probs may be less than n probs
+- content : Completion result as a string (excluding stopping word if any). In case of streaming mode, will contain the next token as a string.
+- tokens : Same as content but represented as raw token ids. Only populated if "return tokens": true or "stream": true in the request.
+- stop : Boolean for use with stream to check whether the generation has stopped (Note: This is not related to stopping words array stop from input options)
+- generation settings : The provided options above excluding prompt but including n ctx , model . These options may differ from the original ones in some way (e.g. bad values filtered out, strings converted to tokens, etc.).
+- model : The model alias (for model path, please use /props endpoint)
+- prompt : The processed prompt (special tokens may be added)
+- stop type : Indicating whether the completion has stopped. Possible values are:
+- none : Generating (not stopped)
+- eos : Stopped because it encountered the EOS token
+- limit : Stopped because n predict tokens were generated before stop words or EOS was encountered
+- word : Stopped due to encountering a stopping word from stop JSON array provided
+- stopping word : The stopping word encountered which stopped the generation (or "" if not stopped due to a stopping word)
+- timings : Hash of timing information about the completion such as the number of tokens predicted per second
+- tokens cached : Number of tokens from the prompt which could be re-used from previous completion
+- tokens evaluated : Number of tokens evaluated in total from the prompt
+- truncated : Boolean indicating if the context size was exceeded during generation, i.e. the number of tokens provided in the prompt ( tokens evaluated ) plus tokens generated ( tokens predicted ) exceeded the context size ( n ctx )
+POST /tokenize : Tokenize a given text
+Options:
+content : (Required) The text to tokenize.
+add special : (Optional) Boolean indicating if special tokens, i.e. BOS , should be inserted. Default: false
+parse special : (Optional) Boolean indicating if special tokens should be tokenized. When false special tokens are treated as plaintext. Default: true
+with pieces : (Optional) Boolean indicating whether to return token pieces along with IDs. Default: false
+Response:
+Returns a JSON object with a tokens field containing the tokenization result. The tokens array contains either just token IDs or objects with id and piece fields, depending on the with pieces parameter. The piece field is a string if the piece is valid unicode or a list of bytes otherwise.
+If with pieces is false :
+If with pieces is true :
+With input 'á' (utf8 hex: C3 A1) on tinyllama/stories260k
+POST /detokenize : Convert tokens to text
+Options:
+tokens : Set the tokens to detokenize.
+POST /apply-template : Apply chat template to a conversation
+Uses the server's prompt template formatting functionality to convert chat messages to a single string expected by a chat model as input, but does not perform inference. Instead, the prompt string is returned in the prompt field of the JSON response. The prompt can then be modified as desired (for example, to insert "Sure!" at the beginning of the model's response) before sending to /completion to generate the chat response.
+Options:
+messages : (Required) Chat turns in the same format as /v1/chat/completions .
+Response format
+Returns a JSON object with a field prompt containing a string of the input messages formatted according to the model's chat template format.
+POST /embedding : Generate embedding of a given text
+[!IMPORTANT]
+This endpoint is not OAI-compatible. For OAI-compatible client, use /v1/embeddings instead.
+The same as the embedding example does.
+This endpoint also supports multimodal embeddings. See the documentation for the /completions endpoint for details on how to send a multimodal prompt.
+Options:
+content : Set the text to process.
+embd normalize : Normalization for pooled embeddings. Can be one of the following values:
+pool groups : Return one pooled embedding per group of ranges, instead of one per input. Each group is a list of [start, end) ranges. The ranges of a group can be disjoint, and can overlap other groups. Requires --pooling mean , cls or last , and exactly one text input. After the ranges are cut at every bound, a request can have at most 64 pieces. With cls or last pooling, the output of a group is its first or last token.
+pool unit : Unit of the pool groups ranges, token (default) or byte . With token , the positions are the ones returned by /tokenize with add special: true . With byte , the positions are byte offsets in content (a string), and a range covers every token that it overlaps. If the tokenizer changes the text (for example, WordPiece removes accents), byte returns an error and token must be used.
+Example:
+The response has the same shape as without pool groups , with one row in embedding per group.
+POST /reranking : Rerank documents according to a given query
+[!IMPORTANT]
+This endpoint is not OAI-compatible.
+Similar to but might change in the future.
+Requires a reranker model (such as bge-reranker-v2-m3) and the --embedding --pooling rank or --reranking options.
+query and each documents / texts element accept a plain string, or
+(for multimodal rerankers such as Qwen3-VL-Reranker) an object of the form
+{"text": string [strings], "image": url data-uri raw-base64 [urls]} .
+All keys are optional; a plain string is treated as {"text": "..."} .
+Options: top n (default: all), model (echoed in the Jina response), return text (TEI only).
+Aliases:
+- /rerank
+- /v1/rerank
+- /v1/reranking
+The format is selected by which key carries the documents: texts (TEI, same input shape as Jina,
+set return text: true to echo document text) or documents (Jina, multimodal supported).
+Text only (TEI format) - query + texts ; set return text: true to echo document text:
+Multimodal (Jina Format) - mix text and images in query and/or documents :
+Jina format returns a wrapped object with model , object , usage ( prompt tokens is the sum
+of tokens evaluated across all scored pairs), and a results array of {index, relevance score} .
+TEI format returns a bare array of {index, score} (+ text when return text: true ).
+Both are sorted descending by score and truncated to top n ; the score is the match probability in [0, 1] .
+Images never appear in any response shape.
+NOTE: Input size limit: A bidirectional-encoder reranker (e.g. bge-reranker-v2-m3 ) must fit the whole prompt within
+--ubatch-size ; if the input is too large to process, increase --ubatch-size .
+Causal decoder rerankers (e.g. Qwen3-VL-Reranker ) have no such limitation.
+POST /tts : Generate speech audio from text
+Returns raw audio bytes ( audio/wav by default) rather than JSON. For the list of supported models and their params, see docs/multimodal/tts.md
+Options:
+input : The text to speak (alias: prompt ).
+lang : Language code for the utterance (model-dependent, e.g. en , zh ). Optional.
+raw prompt : If true , input is passed to the model as is, without the text preprocessing of the model's tts chat template (prompt format, text normalization, text to phonemes). For example, a Kokoro model then takes a phoneme string. Default: false
+voice : Voice for the utterance, one of the voices listed by GET /props (model-dependent, e.g. female or male for LFM3-Audio). Optional: a model with predefined voices speaks with the first of them when neither voice nor speaker ref is given. It rejects any other name, and a predefined voice cannot be combined with speaker ref .
+speaker ref b64 : Base64-encoded reference audio to clone the speaker's voice. Optional. Alternatively, upload the reference audio as a speaker ref file field via multipart/form-data (see example below) - if both are provided, the uploaded file takes precedence. Rejected when the model has no voice encoder (e.g. Pocket TTS without voice cloning).
+speaker ref text : Transcript of the reference audio, put in the prompt by some models (e.g. Fish Audio S2 Pro, Qwen3-TTS). Optional.
+top k , top p : Sampling params for both the backbone sampler and the acoustic code predictor. Optional, 0 or absent keeps the server --top-k / --top-p for the backbone and the model defaults for the code predictor.
+temperature : Temperature for the backbone sampler and the audio frames, for models that support it. 0 is greedy sampling. Optional, absent keeps the server --temp for the backbone and the model defaults for the audio.
+repeat penalty : Repetition penalty applied to the backbone sampler over the whole generation (alias: repetition penalty , default 1.05 ). Without this, the backbone can loop and re-generate the same utterance.
+seed : RNG seed for both the backbone sampler and the codec/vocoder ( -1 = random, the default). Set to a fixed value for reproducible output.
+speed : Speaking speed relative to a typical pace, 0 (default 1.0 , the model's own pace). Only for models that support it, others reject a value other than 1.0 with a 400 error.
+loudness : Target loudness in LUFS, < 0 (default 0.0 , the model's own loudness). Only for models that support it, others reject a value other than 0.0 with a 400 error.
+cfg scale : Classifier-free guidance scale of the audio codes, 0 , 1.0 disables it (default 0.0 , the model's own). Only for models that support it (YuE2, MiniMax Music 3), others reject a value other than 0.0 with a 400 error.
+flow steps : Steps of the flow-matching ODE solver, 1 to 1024 (default 0 , the model's own). Fewer steps are faster and the audio is less accurate. Only for models that support it (YuE2, MiniMax Music 3), others reject a value other than 0 with a 400 error.
+n predict : Max number of audio frames to generate. Defaults to the limit of the model ( 512 for most models); generation normally stops earlier once the model emits an end-of-speech token.
+response format : wav (default), pcm (raw float32 little-endian samples, no header, channels interleaved; the response Content-Type carries the sample rate and, for stereo models, the channel count, e.g. audio/pcm;rate=24000;encoding=float;bits=32 ) or pcm16 (same, as signed 16-bit samples, e.g. audio/pcm;rate=24000;encoding=signed-int;bits=16 ).
+stream : If true , the response is streamed as audio becomes available instead of waiting for the full generation to finish. WAV streaming writes an RFC-noncompliant header with an unknown ( 0xFFFFFFFF ) size field, since the final length isn't known up front; most players and decoders (ffmpeg, VLC, ...) handle this by reading until EOF.
+Note: it's highly recommended to always provide a speaker reference voice; otherwise, the model's performance may be degraded.
+Examples:
+With a speaker reference uploaded as a file ( multipart/form-data ), instead of base64-encoding it into the JSON body:
+POST /infill : For code infilling.
+Takes a prefix and a suffix and returns the predicted completion as stream.
+Options:
+- input prefix : Set the prefix of the code to infill.
+- input suffix : Set the suffix of the code to infill.
+- input extra : Additional context inserted before the FIM prefix.
+- prompt : Added after the FIM MID token
+input extra is array of {"filename": string, "text": string} objects.
+The endpoint also accepts all the options of /completion .
+If the model has FIM REPO and FIM FILE SEP tokens, the repo-level pattern is used:
+If the tokens are missing, then the extra context is simply prefixed at the start:
+GET /props : Get server global properties.
+By default, it is read-only. To make POST request to change global properties, you need to start server with --props
+Response format
+- default generation settings - the default generation settings for the /completion endpoint, which has the same fields as the generation settings response object from the /completion endpoint.
+- total slots - the total number of slots for process requests (defined by --parallel option)
+- voices - the predefined voices of an audio generation model, to pass as voice to /tts . Only present when the model has some (e.g. LFM3-Audio, Pocket TTS without voice cloning)
+- model path - the path to model file (same with -m argument)
+- chat template - the model's original Jinja2 prompt template
+- chat template caps - capabilities of the chat template (see common/jinja/caps.h for more info), reasoning effort levels lists the reasoning effort values the template renders distinctly, from lowest to highest, and reasoning effort rejected the ones it raises on, which are answered with a 400
+- modalities - the list of supported modalities
+- is sleeping - sleeping status, see Sleeping on idle
+POST /props : Change server global properties.
+To use this endpoint with POST method, you need to start server with --props
+Options:
+- None yet
+POST /embeddings : non-OpenAI-compatible embeddings API
+This endpoint supports all poolings, including --pooling none . When the pooling is none , the responses will contain the unnormalized embeddings for all input tokens. For all other pooling types, only the pooled embeddings are returned, normalized using Euclidean norm.
+Note that the response format of this endpoint is different from /v1/embeddings .
+Options:
+Same as the /v1/embeddings endpoint.
+Examples:
+Same as the /v1/embeddings endpoint.
+Response format
+GET /slots : Returns the current slots processing state
+This endpoint is enabled by default and can be disabled with --no-slots . It can be used to query various per-slot metrics, such as speed, processed tokens, sampling parameters, etc.
+If query param ?fail on no slot=1 is set, this endpoint will respond with status code 503 if there is no available slots.
+Response format
+<details
+<summary Example with 2 slots</summary
+</details
+GET /metrics : Prometheus compatible metrics exporter
+This endpoint is only accessible if --metrics is set.
+In router mode the query param ?model={model id} has to be set. This endpoint will respond with status code 400 model name is missing from the request if not set.
+Available metrics
+POST /slots/{id slot}?action=save : Save the prompt cache of the specified slot to a file.
+Options:
+filename : Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the --slot-save-path server parameter.
+Response format
+POST /slots/{id slot}?action=restore : Restore the prompt cache of the specified slot from a file.
+Options:
+filename : Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the --slot-save-path server parameter.
+Response format
+POST /slots/{id slot}?action=erase : Erase the prompt cache of the specified slot.
+Response format
+GET /lora-adapters : Get list of all LoRA adapters
+This endpoint returns the loaded LoRA adapters. You can add adapters using --lora when starting the server, for example: --lora my adapter 1.gguf --lora my adapter 2.gguf ...
+By default, all adapters will be loaded with scale set to 1. To initialize all adapters scale to 0, add --lora-init-without-apply
+Please note that this value will be overwritten by the lora field for each request.
+If an adapter is disabled, the scale will be set to 0.
+Response format
+POST /lora-adapters : Set list of LoRA adapters
+This sets the global scale for LoRA adapters. Please note that this value will be overwritten by the lora field for each request.
+To disable an adapter, either remove it from the list below, or set scale to 0.
+Request format
+To know the id of the adapter, use GET /lora-adapters
+OpenAI-compatible API Endpoints
+GET /v1/models : OpenAI-compatible Model Info API
+Returns information about the loaded model. See OpenAI Models API documentation.
+The returned list always has one single element. The meta field can be null (for example, while the model is still loading).
+Each object in data has an architecture object. It has two string arrays:
+- input modalities lists what the model can read. It always has text , plus each media type that the model supports.
+- output modalities lists what the model can produce.
+Some output values are special:
+A language model that classifies with prompts does not get decisions . Only native decision models do.
+Check for membership. Tolerate values that you do not know:
+Without decision metadata, output modalities is ["text"] . This default is for compatibility only. It does not mean that the model can generate text. Values can change. New combinations such as ["text", "decisions"] use the same shape.
+The router returns the same architecture object in GET /models . You can find a native decision model without a probe or a model load. This works for unloaded and sleeping models too. Older servers can omit architecture . If it is absent, use the legacy behavior of your client.
+By default, model id field is the path to model file, specified via -m . You can set a custom value for model id field via --alias argument. For example, --alias gpt-4o-mini .
+Example:
+POST /v1/completions : OpenAI-compatible Completions API
+Given an input prompt , it returns the predicted completion. Streaming mode is also supported. While no strong claims of compatibility with OpenAI API spec is being made, in our experience it suffices to support many apps.
+Options:
+See OpenAI Completions API documentation.
+llama.cpp /completion -specific features such as mirostat are supported.
+Examples:
+Example usage with openai python library:
+POST /v1/chat/completions : OpenAI-compatible Chat Completions API
+Given a ChatML-formatted json description in messages , it returns the predicted completion. Both synchronous and streaming mode are supported, so scripted and interactive applications work fine. While no strong claims of compatibility with OpenAI API spec is being made, in our experience it suffices to support many apps. Only models with a supported chat template can be used optimally with this endpoint. By default, the ChatML template will be used.
+Options:
+See OpenAI Chat Completions API documentation. llama.cpp /completion -specific features such as mirostat are also supported.
+The response format parameter supports both plain JSON output (e.g. {"type": "json object"} ) and schema-constrained JSON (e.g. {"type": "json object", "schema": {"type": "string", "minLength": 10, "maxLength": 100}} or {"type": "json schema", "schema": {"properties": { "name": { "title": "Name", "type": "string" }, "date": { "title": "Date", "type": "string" }, "participants": { "items": {"type: "string" }, "title": "Participants", "type": "string" } } } } ), similar to other OpenAI-inspired API providers. The OpenAI wrapper form {"type": "json schema", "json schema": {"name": ..., "strict": ..., "schema": {...}}} is also accepted.
+chat template kwargs : Allows sending additional parameters to the json templating system. For example: {"enable thinking": false}
+prompt hints : Boolean override for the --prompt-hints server default (on by default). When enabled, the server can append a hint to the last user message to improve response. Plain auto and required leave the prompt unchanged.
+reasoning effort : If none , reasoning/thinking is disabled. Otherwise, the value is made available to the jinja template.
+reasoning format : The reasoning format to be parsed. If set to none , it will output the raw generated text.
+reasoning control : Arms realtime reasoning control for this completion so it can be ended early via /v1/chat/completions/control . Defaults to false .
+parallel tool calls : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
+For multimodal input (typed content, messages[i].content[j] ):
+- If type == "image url" :
+- image url.url can be a remote URL, base64 (raw or URI-encoded via data:image/...;base64 ) or path to local file
+- Accepts jpeg, png, gif, bmp, tga and pnm (decoded by Wuffs ); webp needs ffmpeg in PATH
+- If type == "input audio" :
+- Either input audio.data or input audio.url can be specified, can be a remote URL, raw base64 or path to local file
+- Accepts formats supported by miniaudio (mp3, wav, flac)
+- input audio.format will be ignored, the file format will be determined automatically
+- If type == "input video" :
+- Either input video.data or input video.url can be specified, can be a remote URL, raw base64 or path to local file
+- Accepts formats supported by ffmpeg
+- Models that hear their video (LFM3-Omni) also get its soundtrack, the audio of each group of frames follows them
+- Note: for local file, make sure to set --media-path . File path must be prefixed by file://
+Examples:
+You can use either Python openai library with appropriate checkpoints:
+... or raw HTTP requests:
+Tool call support
+OpenAI-style function calling is supported with the --jinja flag (and may require a --chat-template-file override to get the right tool-use compatible Jinja template; worst case, --chat-template chatml may also work).
+See our Function calling docs for more details, supported native tool call styles (generic tool call style is used as fallback) / examples of use.
+Timings and context usage
+The response contains a timings object, for example:
+This provides information on the performance of the server. It also allows calculating the current context usage.
+The total number of tokens in context is equal to prompt n + cache n + predicted n
+The response also includes a standard usage object:
+Reasoning support
+The server supports parsing and returning reasoning via the reasoning content field, similar to Deepseek API.
+Reasoning input (preserve reasoning in history) is also supported by some specific templates. For more details, please refer to PR 18994.
+POST /v1/chat/completions/control : Control a running chat completion in real time
+Acts on an in-flight completion identified by its id (the id field streamed back by /v1/chat/completions ). The request is processed in parallel with the SSE stream, so the client sends it while still reading tokens.
+Options:
+id : (Required) The chat completion id to act on. A completion that has already finished matches nothing and the call is a no-op.
+action : (Required) The control action to perform. Currently the only supported value is reasoning end , which forces the end of the current reasoning block so the model moves on to the final answer. Requires reasoning control: true on the original completion request.
+model : (Required in router mode) The model name, used to route the request to the right instance. Ignored in single model mode.
+Response format
+Returns a JSON object with a boolean success field, and an optional message field describing the reason when success is false .
+WebSocket /v1/realtime : Realtime transcription
+Transcribes streamed audio, for models with a streaming audio encoder. Compatible with OAI /v1/realtime schema.
+Models that write the text while they listen use this endpoint: Voxtral Realtime, and live ASR models, which carry the prompt of their transcription in a chat template named asr (e.g. the LFM3-Audio live ASR checkpoints, the text of every 0.96 s of audio follows it). A live ASR model restarts its context at a pause after 15 s and always after 30 s, the transcript then goes on in a new line. A commit completes the audio with silence, so that its text comes out.
+Live ASR models can also hold a conversation, so they transcribe live only in sessions opened with /v1/realtime?intent=transcription , as OpenAI transcription sessions are; other sessions are a realtime conversation.
+Audio must be PCM16, mono. By default it is at the model sample rate, returned in session.created as audio.input.format.rate . A client can send another rate (8000 to 192000 Hz) by setting audio.input.format.rate with session.update , the server then resamples it. Each input audio buffer.append carries a base64-encoded chunk of PCM16 samples.
+Client events:
+- session.update : only audio.input.format.rate is used, the server replies with session.updated
+- input audio buffer.append : audio holds base64 PCM16 samples
+- input audio buffer.commit : flushes the audio received so far, so the words still held back by the model's delay are produced. The server replies with input audio buffer.committed and starts a new item. With "final": true , the input ends instead and the last item is completed once the stream drains.
+- input audio buffer.clear : accepted for compatibility, audio already sent cannot be discarded
+Closing the websocket also ends the input.
+Server events:
+- session.created and session.updated : carry the session object
+- conversation.item.input audio transcription.delta : delta holds the new text for item id
+- conversation.item.input audio transcription.completed : transcript holds the full text of item id
+- input audio buffer.committed : item id of the committed item, previous item id of the item committed before it ( null for the first one)
+- error : error.message describes the problem
+Note that words held back by the model's delay at the time of a commit are attributed to the next item.
+Realtime conversation
+Models that answer after the audio, like LFM3-Audio and LFM3-Omni, hold a conversation on the same endpoint (with an asr template, unless the session is opened with ?intent=transcription ). The audio is prefilled as it arrives, so the response starts right after the last chunk. Audio input is PCM16 mono, by default at the model sample rate ( audio.input.format.rate of session.created ); another rate set with session.update is resampled by the server. Audio output is PCM16 mono at audio.output.format.rate .
+session.type selects the session, it can be changed with session.update before the first audio or message:
+- realtime (default): a conversation, every response stays in context for the next turns
+- transcription : each committed audio buffer is transcribed on its own, audio.input.transcription.language picks the language and audio.input.transcription.prompt replaces the default instruction ( Transcribe audio to text ) as the prompt of /v1/audio/transcriptions does; the prompt can change between utterances
+Client events:
+- session.update : type , audio.input.format.rate (8000 to 192000 Hz), instructions (the system prompt, before the first audio or message), output modalities , max output tokens (an integer or "inf" , the default), tools (functions with name , description and parameters , before the first audio or message) and tool choice ( "auto" , the default, "none" or "required" )
+- input audio buffer.append : audio holds base64 PCM16 samples
+- input audio buffer.commit : ends the audio of the user turn, in a transcription session the transcript follows
+- conversation.item.create : a user message with input text content, or a function call output with the call id and output of a tool call of the last response
+- response.create : ends the user turn and generates the response, response.output modalities , response.max output tokens and response.tool choice override the session
+- response.cancel : stops the response being generated
+LFM3-Omni is not trained to reason, run it with --reasoning off so that its turns open with an empty think block.
+output modalities picks the mode of the responses: left out, the model switches between text and audio on its own; ["text"] keeps the response in text, ["audio"] makes it speech and ["text", "audio"] interleaves text with the speech.
+Server events:
+- session.created and session.updated : carry the session object
+- input audio buffer.committed , conversation.item.added , conversation.item.done : the user item
+- response.created , response.output item.added , response.content part.added , then response.output text.delta and response.output audio.delta (base64 PCM16) as they are generated, then the .done events and response.done
+- response.output item.added with a function call item, response.function call arguments.delta and .done : a tool call of the response, its arguments are a JSON string
+- conversation.item.input audio transcription.delta and .completed : in a transcription session
+- error : error.message describes the problem
+Tools go into the system prompt with the chat template, and the tool calls are parsed as in /v1/chat/completions . The client runs the calls of a response, sends their results as function call output items, then asks for the next response.
+Full duplex
+Full duplex models, like Hibiki (French to English speech translation), speak while they listen on the same endpoint. There are no turns: the first input audio buffer.append opens a response, then every 80 ms of input audio gives 80 ms of output audio ( response.output audio.delta ) and the text of the translation ( response.output text.delta ). response.cancel ends the response with response.done , the next audio opens another one. Audio input and output are PCM16 mono, as for a realtime conversation.
+The model attends to the last 120 s of the stream, so the context of each slot only needs to hold that window (1500 frames for Hibiki, -c divided by -np ). The model is trained on streams no longer than its window, so once the window is full the first frames of the stream stay in context and the oldest frames after them are dropped, 20 s at a time. This keeps Hibiki-1B going on long streams; Hibiki-2B still degrades after about 2 minutes, as the reference implementation does, cancel the response between long segments of speech. input audio buffer.commit , conversation.item.create and response.create are rejected. The text and the audio are sampled with the settings of the model, the text settings can be overridden with the server sampling options.
+POST /v1/audio/speech : OpenAI-compatible Speech API
+Generates speech from text, for models that can generate audio. The request is converted to a /tts request, so the /tts options such as lang , seed or speaker ref b64 can also be used.
+Options:
+input : The text to speak.
+voice : One of the voices listed by GET /props , as a name or as {"id": "..."} . OpenAI voice names such as alloy are not mapped: a model with predefined voices rejects them.
+response format : wav or pcm (raw signed 16-bit little-endian mono samples, no header). Defaults to wav , unlike the mp3 of the OpenAI API. Other formats are rejected. The sample rate is the one of the model and is not resampled to the 24 kHz of the OpenAI API, the response Content-Type carries it.
+stream format : audio streams the response as it becomes available, see stream in /tts for the WAV header it writes. sse is rejected. The response is not streamed when omitted.
+speed : Speaking speed, see speed in /tts . Only models that support it accept a value other than 1.0 . loudness , cfg scale , flow steps , lang and raw prompt of /tts can be used as well.
+instructions : Ignored.
+Examples:
+POST /v1/responses : OpenAI-compatible Responses API
+Options:
+See OpenAI Responses API documentation.
+extra params : llama.cpp parameters that the Responses API has no field for, such as seed , min p or repeat penalty , as an object (e.g. {"seed": 42, "min p": 0.05} ). Its keys are merged into the converted request and behave as on /v1/chat/completions .
+When generation hits a limit, the response has status: "incomplete" with incomplete details.reason set to one of:
+The llama.cpp-specific extensions are not part of OpenAI's incomplete details.reason enum. Clients that strictly validate that enum must allow these values when using this endpoint.
+Examples:
+You can use either Python openai library with appropriate checkpoints:
+... or raw HTTP requests:
+This endpoint works by converting Responses request into Chat Completions request.
+POST /v1/embeddings : OpenAI-compatible embeddings API
+This endpoint requires that the model uses a pooling different than type none . The embeddings are normalized using the Eucledian norm.
+Options:
+See OpenAI Embeddings API documentation.
+For multimodal models (loaded with --mmproj ), each element of input can also be an object with a content array, using the same parts as /v1/chat/completions :
+- { "type": "text", "text": "..." } : text is added to the prompt as-is
+- { "type": "image url", "image url": { "url": "..." } } : remote URL, base64 data URI, or local file ( file:// , requires --media-path )
+- { "type": "input audio", "input audio": { "data": "..." } } and { "type": "input video", "input video": { "url": "..." } } : same as /v1/chat/completions , requires a model with audio or video support
+Each object gives one embedding. This input shape is not part of the OpenAI Embeddings API; it follows the shape used by providers like OpenRouter for vision embedding models.
+Examples:
+- input as string
+- input as string array
+- input as multimodal content
+POST /v1/responses/input tokens : Token Counting
+Similar to Response input token counts API.
+Example response:
+POST /v1/chat/completions/input tokens : Token Counting
+Similar to Response input token counts API, but accepts a chat completion body as input.
+Note: This is not an official OAI endpoint, but is added for completeness and convenience.
+Example response:
+Anthropic-compatible API Endpoints
+POST /v1/messages : Anthropic-compatible Messages API
+Given a list of messages , returns the assistant's response. Streaming is supported via Server-Sent Events. While no strong claims of compatibility with the Anthropic API spec are made, in our experience it suffices to support many apps.
+Options:
+See Anthropic Messages API documentation. Tool use requires --jinja flag.
+model : Model identifier (required)
+messages : Array of message objects with role and content (required)
+max tokens : Maximum tokens to generate (default: 4096)
+system : System prompt as string or array of content blocks
+temperature : Sampling temperature 0-1 (default: 1.0)
+top p : Nucleus sampling (default: 1.0)
+top k : Top-k sampling
+extra params : llama.cpp parameters that the Anthropic API has no field for, such as seed , min p or repeat penalty , as an object (e.g. {"seed": 42, "min p": 0.05} ). Its keys are merged into the converted request and behave as on /v1/chat/completions .
+stop sequences : Array of stop sequences
+stream : Enable streaming (default: false)
+tools : Array of tool definitions (requires --jinja )
+tool choice : Tool selection mode ( {"type": "auto"} , {"type": "any"} , or {"type": "tool", "name": "..."} )
+Examples:
+POST /v1/messages/count tokens : Token Counting
+Counts the number of tokens in a request without generating a response.
+Accepts the same parameters as /v1/messages . The max tokens parameter is not required.
+Example:
+Response:
+TypeSafe-compatible API Endpoints
+POST /v1/systemone : TypeSafe-compatible System One API
+Answers typed questions about a state with a decision model.
+Follows the TypeSafe API, streaming is not supported. Multimodal input is an extension to this API, see the OpenJev multimodal API for reference.
+Options:
+state : The content to evaluate. Can be a string, an object or an array. A value that is not a string is given to the model as JSON text. For lfm2-d1 and lfm2-d1-omni, it can be null , for example to ask about images only.
+files : Optional. An array of input files, at most 8 (16 for lfm3-d1 and lfm3-d1-omni, whose prompt must also fit in --ubatch-size ). Each one is a data URL ( data:image/...;base64,... ). For audio-capable models, it can be audio clips ( data:audio/...;base64,... ). See the image input section below.
+images : Optional. An alias of files .
+audio : Optional. An alias of files .
+questions : An object that maps a question id to a question. Each question has these fields:
+- type : One of choice , score , noul . lfm3-d1 and lfm3-d1-omni also have number , box and boxes .
+- instructions : The question. Can be a string, an object or an array. For lfm3-d1 and lfm3-d1-omni, the instructions and descriptions that are not strings are written as Python's str() writes them, as the models were trained.
+- criteria : The possible answers, the shape depends on type :
+- choice : An object that maps each option to its description. The description can be null .
+- score : An array of 2 to 10 level descriptions, lowest level first.
+- noul : Optional. An object with the descriptions of true and false .
+- multiple : Optional, lfm3-d1 and lfm3-d1-omni. For a choice , true answers yes or no for each option.
+- range , step , unit : lfm3-d1 and lfm3-d1-omni, for a number : the estimate is read on the values from range[0] to range[1] , step apart (at most 128 values, 128 values if there is no step ). unit is optional text.
+- max : Optional, lfm3-d1 and lfm3-d1-omni, for boxes : the number of instances that are read, 1 to 16 (16 by default). If the question does not fit in --ubatch-size , use a smaller value or increase --ubatch-size .
+A box or boxes question needs exactly one image in the request.
+lfm3-d1 and lfm3-d1-omni also take these optional fields:
+- score readout : How a score answer is read from its probabilities: median (default, the first level whose cumulative probability reaches one half), mean (the expected level, not rounded) or argmax (the most probable level).
+- abstain below : A share in (0, 1]. A choice with an "I don't know" option (its description, or its key if there is none, is "I don't know" or "I do not know", optionally followed by "the answer") picks it when the best other option has less than this share of the probability of the other options. Off by default.
+- set size : The number of questions read in one pass after the state, from 1 (each question alone). By default 16, as the models were trained, or less if the questions of a set need more than 256 positions or do not fit in --ubatch-size ; the answers are then the ones of the reference with that set size.
+The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained. An lfm3-d1 pass reads its answers at 256 positions at most: a multiple choice uses one position per option, a box 5 and boxes 5 per instance, see set size below.
+The number of options of a choice question is limited by the model, for example: 52 for openjev, 255 for granite-switch, laya, clef, cloudflare-clef-omni, pplx-decider, vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni and h2o-lightning, 2 for openbmb-minicpm-ocr-jev. For laya, long questions and options are truncated to the token budget the model was trained with.
+For laya, clef, cloudflare-clef-omni, vllm-d3, lfm2-d1-omni, lfm3-d1 and lfm3-d1-omni, the whole prompt is evaluated in one batch: it must fit in --ubatch-size . An lfm2-d1-omni prompt is cut to 16384 tokens. For vllm-decision2, the options of a question and the end of the prompt must fit in one batch. An h2o-lightning state longer than 32000 tokens keeps its first and last 16000 tokens. A server that runs clef or cloudflare-clef-omni only serves this endpoint, text generation is not available. A decision model that is also a text model, such as granite-switch, serves both and reports ["text", "decisions"] .
+openbmb-minicpm-ocr-jev answers one fixed question: is an OCR text, rendered as an image, consistent with the original image? state is the OCR text, as a string, special tokens written in it are escaped. files (or images ) has exactly 2 images: the original, then the rendered one, both are required. The request has one question and no instructions : the task is part of the prompt of the model, so a request that sends one is rejected. It is either a choice with the criteria {"0": null, "1": null} , where 1 means consistent, or a noul without criteria , which returns the probability of 1 . The model has no LM head, so text generation is not available.
+Its prompt carries two images, so it is much longer than a text-only one: size the context with -c and the batch with --batch-size / --ubatch-size accordingly. The prompt of a request is evaluated in batches like a normal causal model, the class scores are read from the pooled output of its last token.
+Image input:
+Image input needs a model that supports it (for example: openjev, clef, cloudflare-clef-omni, pplx-decider, vllm-d3, lfm2-d1, lfm2-d1-omni, h2o-lightning, openbmb-minicpm-ocr-jev) and its multimodal projector, see --mmproj .
+Images can be given in two ways, and both can be used in the same request:
+- The files field, or its aliases images , audio and videos ( videos only for vllm-d3).
+- A state made of chat messages, either an array of messages or an object with a messages array. An image url part in the content of a message is taken as an image, in the same format as chat completions. Only data URLs are accepted. For lfm2-d1-omni, an input audio part is taken as an audio clip, as base64 data.
+All the images are placed before the state in the prompt, the ones from files , images and audio first. The image parts are removed from the state.
+For lfm3-d1 and lfm3-d1-omni, the media are prepared as the reference does: an image above 1638400 pixels is first downscaled to it (with a multimodal projector converted with image input max pixels ), audio at another sample rate is resampled with a windowed sinc, and the frames of a video keep their stored size, without the pixel aspect ratio.
+For clef and cloudflare-clef-omni, the files are grouped by kind, as the models were trained: images, then audio clips, then videos. A video is rejected by cloudflare-clef-omni.
+vllm-d3 also reads videos (data URLs data:video/...;base64,... , in videos , files or as video url parts of chat messages), placed after its images, as the reference does: 2 frames per second, at least 4 and at most 32 frames spread over the whole video, each frame kept at its stored size before it is resized to at most 200704 pixels. Video input needs a build with MTMD VIDEO and ffmpeg in PATH . The frames of a video take many tokens (about 196 for every two frames at the largest size), they must fit in --ubatch-size with the rest of the prompt.
+Response:
+answers : An object that maps each question id to its answer. The fields depend on the question type:
+- choice :
+- choice : The option with the highest probability.
+- probabilities : The probability of each option, they sum to 1.
+- confidence : A value from 0 to 1, where 0 means all options are equally likely.
+- score :
+- score : The expected level index, weighted by probability. It can be between two levels.
+- legend : The description of each level index.
+- probabilities : The probability of each level index, they sum to 1.
+- confidence : A value from 0 to 1.
+- noul :
+- noul : The probability that the answer is true.
+- choice with multiple :
+- choices : The options with a probability of 0.5 or more.
+- probabilities : The probability that each option applies.
+- number :
+- number : The median estimate.
+- interval : The estimates at the 10th and the 90th percentile.
+- unit : The unit of the question.
+- box :
+- box : top , bottom , left and right , in fractions of the image size from its top left corner, null if found is below 0.5.
+- found : The probability that the thing is in the image.
+- confidence : The probability that the box is right.
+- boxes :
+- boxes : One box with its found and confidence for each instance found, from left to right.
+- count : The number of boxes.
+- at least : true if all the instances read were found, there can be more.
+- presence : For each k, the probability that there are at least k instances.
+usage : input tokens is the number of prompt tokens of all questions. output tokens is always 0.
+The probabilities are scaled with the temperatures stored in the model file. For lfm3-d1 and lfm3-d1-omni, the answers of multiple , number , box and boxes go through calibration tables stored in the model file instead. They are not guaranteed to be calibrated for your data.
+For h2o-lightning, score questions can have 1 to 255 levels, and the instructions and type of a question can be left out ( choice by default; "instructions": null is written as null ).
+Examples:
+Response (values are shortened):
+Example with an image:
+An invalid request returns the error 400 . A model that is not a decision model returns the error 501 . A request with images returns the error 501 if the model does not support image input, or if no multimodal projector is loaded.
+Server tools
+The server exposes a REST API under /tools that allows Llama Chat to call server tools. This endpoint is intended to be used internally by Llama Chat and subject to change or to be removed in the future.
+Please do NOT use this endpoint in a downstream application
+For further documentation about this endpoint, please refer to server internal documentation
+Using multiple models
+llama-server can be launched in a router mode that exposes an API for dynamically loading and unloading models. The main process (the "router") automatically forwards each request to the appropriate model instance.
+To start in router mode, launch llama-server without specifying any model :
+Model sources
+There are 3 possible sources for model files:
+1. Cached models (controlled by the LLAMA CACHE environment variable)
+2. Custom model directory (set via the --models-dir argument)
+3. Custom preset (set via the --models-preset argument)
+By default, the router looks for models in the cache. You can add Hugging Face models to the cache with:
+The server must be restarted after adding a new model.
+Alternatively, you can point the router to a local directory containing your GGUF files using --models-dir . Example command:
+If the model contains multiple GGUF (for multimodal or multi-shard), files should be put into a subdirectory. The directory structure should look like this:
+You may also specify default arguments that will be passed to every model instance:
+Note: model instances inherit both command line arguments and environment variables from the router server.
+Alternatively, you can also add GGUF based preset (see next section)
+Model presets
+Model presets allow advanced users to define custom configurations using an .ini file:
+Each section in the file defines a new preset. Keys within a section correspond to command-line arguments (without leading dashes). For example, the argument --n-gpu-layers 123 is written as n-gpu-layers = 123 .
+Short argument forms (e.g., c , ngl ) and environment variable names (e.g., LLAMA ARG N GPU LAYERS ) are also supported as keys.
+Example:
+Note: some arguments are controlled by router (e.g., host, port, API key, HF repo, model alias). They will be removed or overwritten upon loading.
+The precedence rule for preset options is as follows:
+1. Command-line arguments passed to llama-server (highest priority)
+2. Model-specific options defined in the preset file (e.g. [ggml-org/MY-MODEL...] )
+3. Global options defined in the preset file ( [ ] )
+We also offer additional options that are exclusive to presets (these aren't treated as command-line arguments):
+- load-on-startup (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
+- stop-timeout (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
+- dedup-cache-models (boolean): When the preset uses hf-repo pointing to a model that is already downloaded, hide the corresponding cached model entry from GET /models (the preset entry remains visible). Set it in the [ ] section to apply to all presets.
+Routing requests
+Requests are routed according to the requested model name.
+For POST endpoints ( /v1/chat/completions , /v1/completions , /infill , etc.) The router uses the "model" field in the JSON body:
+For GET endpoints ( /props , /metrics , etc.) The router uses the model query parameter (URL-encoded):
+For the WebSocket endpoint ( /v1/realtime ) The router also uses the model query parameter.
+By default, the model will be loaded automatically if it's not loaded. To disable this, add --no-models-autoload when starting the server. Additionally, you can include ?autoload=true false in the query param to control this behavior per-request.
+Memory-based unloading
+By default, the router only limits the number of loaded models ( --models-max , least recently used first). With --models-memory-margin N , it also keeps track of device memory and unloads models (LRU) until the model being loaded fits, while leaving N MiB free on each device.
+How it works:
+- On startup, and whenever a model is added or its preset changes, the router spawns one short-lived llama-server child per model (one at a time, in the background) that reads the model metadata without allocating memory and reports two measurements:
+- min : the memory the model needs at the smallest context that --fit may pick, i.e. --fit-ctx (default 4096) times the number of sequences, with the device placement from its preset. If the preset pins the context with -c , or sets --fit off , this is the memory at that context.
+- max : the memory it needs at the largest context that --fit picks given the device memory free at that moment. This is a snapshot: it changes as other models load and unload.
+- When an instance is loaded, it reports the memory it actually allocated ( effective ). With --fit on (the default) an instance takes the largest context that fits at load time, so it typically ends up close to max . Pin the context with -c in the preset of a model if you want it to leave room for other models.
+- Before spawning an instance, the router unloads idle models (LRU) until the min of the new model fits in the free memory of every device minus the margin. A model that is serving requests is never unloaded. If nothing is left to unload and the model still does not fit, it is loaded anyway and --fit in the instance decides.
+- A load request for a model whose measurement has not finished yet waits for it (the model is moved to the front of the measurement queue).
+Notes:
+- The router itself never touches a GPU, all device memory figures come from the child processes.
+- Host (CPU) memory is assumed to be unlimited, as with --fit . On a build without GPU devices the memory limit has no effect.
+- A model whose measurement fails (for example a broken GGUF, or an -hf model that is not downloaded yet) is loaded without memory checks; the measurement is retried once the model has been loaded successfully.
+- Multimodal projectors ( mmproj ) are not included in the measurements yet, such a model needs more than its min reports.
+- The measurements are exposed in the memory field of each model in GET /models (sizes in bytes), and a model memory event is sent on /models/sse when a measurement completes:
+GET /models : List available models
+Listing all models in cache. The model metadata will also include a field to indicate the status of the model:
+Note:
+1. Adding ?reload=1 to the query params will refresh the list of models. The behavior is as follow:
+- If a model is running but updated or removed from the source, it will be unloaded
+- If a model is not running, it will be added or updated according to the source
+2. When the model is loaded, the info from /v1/models is forwarded to router's /v1/models . This includes metadata about the model and the runtime instance.
+3. The top-level context length of an entry is the per-request usable context window, i.e. the value clients should size their requests with: the slot context of the running instance, which is the allocated --ctx-size padded and split by --parallel , capped by --kv-unified-per-slot and by the trained maximum. A model that is not loaded reports the value computed from the configuration it will load with: its preset with the router's explicit command-line arguments applied on top, then the router's own settings for options that are still unset. In most setups the value therefore does not change when the model loads or unloads, but the value reported before load is not guaranteed to match. For example, when --ctx-size is unset, --fit may shrink the context to the free device memory at load time, so the value reported before load is an upper bound. When a preset ctx-size , parallel or kv-unified-per-slot is malformed or out of range (such as a negative value, parallel = 0 , or a --parallel × --kv-unified-per-slot pool larger than INT32 MAX ), context length is left out instead of guessed, and it only appears if the model loads and reports its slot context.
+Each object in data has the same architecture object as GET /v1/models of a direct server. The server computes both arrays offline. It does not load the model, download files, or run inference. output modalities comes from the GGUF metadata, plus audio when the projector file can generate speech. input modalities comes from the projector file. A native decision model shows decisions before its first load, after unload, and while it sleeps:
+The values work like this:
+- A loaded model reports both arrays. Its values replace the cached values in full.
+- The cache keeps the values across sleep and unload. A known decision model stays advertised.
+- Before the first report, the values come from the offline computation.
+- Offline computation cannot see video. Only a loaded model reports video in input modalities .
+- If the metadata or the model file is not available, both arrays are ["text"] .
+- A source or preset refresh computes both arrays again. A replaced model does not keep old values.
+The status object can be:
+Note: for "downloading" state, there can be multiple files be downloading in parallel
+A download that never finished (paused or interrupted) is listed under a separate
+"incomplete" status, without an instance: posting the model to /models again resumes it
+from the files already on disk, and DELETE /models drops its partial files.
+Cached models and incomplete downloads carry the sidecar kinds they have on disk
+( mmproj , mtp , dflash , eagle3 , dspark ), resolved the way -hf loads them:
+A cached model whose download of more sidecars never finished also lists the kinds not on
+disk yet: posting the model with them resumes them, and DELETE /models with &sidecar={kind}
+drops their partial files.
+POST /models/load : Load a model
+Load a model
+Payload:
+- model : name of the model to be loaded.
+Response:
+POST /models/unload : Unload a model
+Unload a model. By default, the response is sent once the model is asked to stop, while its process may still be running and holding its slot. With ?wait=1 , the response is sent once the process has exited, so a load sent right after does not hit the --models-max limit.
+Payload:
+Response:
+GET /models/sse : Real-time events
+This endpoint is also available in single-model mode ( -m , -hf , ...), where it is served before the model is loaded, to follow the download and loading progress. As GET /models is unavailable until the model is loaded, each new client first receives the last event sent. If the download or the loading fails, a status change event with status unloaded is sent before the server exits.
+Example events:
+POST /models : Download new model
+Trigger a new download (non-blocking), the progress can be tracked via SSE endpoint /models/sse
+To pause a download, send an event to /models/unload : it keeps its partial files and is listed as "incomplete" until it is posted again. To cancel it and drop its files, use DELETE /models .
+Download procedure:
+- Send POST request to /models
+- Subscribe to /models/sse for updates
+- On downloading completed, you will receive either download finished or download failed event. A download that stopped because a client paused or cancelled it fails with {"stopped": true} as its data
+- Call GET /models to trigger model list update. If the download success, you should see the new model in the list
+Payload:
+sidecars lists the sidecar kinds pulled with the model, picked by the server the way -hf picks them: mmproj , and the draft heads mtp , dflash , eagle3 and dspark . It defaults to ["mmproj"] , as -hf does.
+Posting a model that is already in the cache and not running downloads the sidecars it lacks and keeps the files already on disk.
+Response (download is started in the background):
+Response (error, cannot start the download):
+DELETE /models : Delete a model from cache
+IMPORTANT: only model stored in cache can be deleted. You cannot delete models in a preset.
+Model name must be passed via query param: ?model={name}
+To remove one sidecar of a cached model and keep the model, add &sidecar={kind} ( mmproj , mtp , dflash , eagle3 or dspark ); the model must not be running.
+Deleting a model keeps the files another cached quant of the repo still loads, such as an mmproj named after the deleted quant, and the partial files another download still writes. A sidecar deleted on its own goes for every quant that shares it.
+If delete success, it will send an SSE event of type model remove
+Response:
+Service mode (run as daemon)
+Use llama serve to run several models on the same host and port without starting a router yourself. The first command starts the router in the background. You can then start another model from a different terminal without changing the address in your client.
+Use "model": "gemma" in your requests. You must specify a model even when only one is running. If your client sends a fixed model name, use that name with --alias .
+The terminal shows the model's output. Ctrl+C or closing the terminal unloads that model when the last attached log stream holding it closes. The router keeps running and still owns the port.
+Manage the service
+You can also start the router before loading any models. Run these commands with the llama binary:
+For systemd or launchd, use llama service run to keep the router in the foreground. On Windows, start the service from a local console. Windows OpenSSH stops processes started over SSH when the session ends.
+Things to watch for
+- Router options apply to all models.
+- When llama serve starts the service, it passes along --host , --port , --api-key , --agent , --models-max and other router options.
+- If the service is already running, omit these options or match its current settings, including defaults and values from environment variables.
+- If you set LLAMA API KEY or LLAMA ARG API KEY FILE , llama serve refuses to start the model when the service uses different keys or has authentication disabled.
+- Clients can access other cached models.
+- With --host 0.0.0.0 , remote clients that can access the router can also list and load other models in its cache.
+- --no-models-autoload only changes the default. Clients can still use ?autoload=true or POST /models/load .
+- Restarting the service stops all models.
+- llama service start does not reconfigure a running service. Use llama service restart to change its settings.
+- New arguments replace the entire previous set. Include any authentication options you want to keep.
+- Start models with llama serve , not llama service start .
+- Specify a model with -m , -hf , -mu or -dr . The command fails if a model with the same name is already running.
+- Without a model, or when -hf points to a preset repo, llama serve runs a separate foreground router.
+- llama-server never connects to the background service.
+- An idle model can be evicted.
+- The router can unload a model to stay within --models-max or --models-memory-margin .
+- An evicted model keeps its /models entry with "source": "spawned" and "evicted": true in its status. The next request reloads it with the same arguments.
+- After an explicit unload or a crash, the original cache or preset entry of the same name reappears, if one exists.
+Service socket and endpoints
+llama service talks to the router over a UNIX socket. Run llama service status to see its path. By default, service.sock is in ~/.llama on Linux and macOS or %LOCALAPPDATA%\llama on Windows, or in $LLAMA HOME when it is set. The same directory contains service.json (PID, address and startup arguments) and service.log (background output). A service started by an older build keeps its files in ~/.config/llama.cpp ( %APPDATA%\llama.cpp on Windows), where llama service finds it until it stops.
+Anyone with access to the socket can use the entire router API without an API key , even when --api-key is set on the HTTP listener. Keep the socket and its directory private.
+To expose the same API on a standalone router, run llama-server --service-sock PATH without a model. The path must end in .sock . Unlike --host PATH.sock , --service-sock adds these endpoints, available only on the service socket:
+POST /service/spawn
+Example request body:
+The response {"model": "local"} confirms that the router started the model. Check GET /models for load status. Unlike llama serve , a direct spawn request does not open a log stream or hold a lease.
+- args overrides the service's model arguments. Relative model paths are resolved against cwd .
+- name defaults to the name derived from the model arguments. Set replace to true to unload a running model of the same name first.
+- Router options cannot change the running service. Set check router options to true to reject conflicting options as llama serve does. By default, the service skips this check.
+- env accepts string values. The service forwards variables known to the argument parser, LLAMA CACHE , and backend or device variables with the prefixes GGML , CUDA , HIP , ROCR , HSA , MUSA , SYCL , ONEAPI and ZE . With check router options , it uses LLAMA API KEY and LLAMA ARG API KEY FILE only to check authentication settings. It ignores other router-reserved and unknown variables and logs a warning.
+API errors
+llama-server returns errors in the same format as OAI:
+Example of an error:
+Sleeping on Idle
+The server supports an automatic sleep mode that activates after a specified period of inactivity (no incoming tasks). This feature, introduced in PR 18228, can be enabled using the --sleep-idle-seconds command-line argument. It works seamlessly in both single-model and multi-model configurations.
+When the server enters sleep mode, the model and its associated memory (including the KV cache) are unloaded from RAM to conserve resources. Any new incoming task will automatically trigger the model to reload.
+The sleeping status can be retrieved from the GET /props endpoint (or /props?model=(model name) in router mode).
+Note that the following endpoints are exempt from being considered as incoming tasks. They do not trigger model reloading and do not reset the idle timer:
+- GET /health
+- GET /props
+- GET /models
+- GET /metrics
+More examples
+Interactive mode
+Check the sample in chat.mjs.
+Run with NodeJS version 16 or later:
+Another sample in chat.sh.
+Requires bash, curl and jq.
+Run with bash:
+Apart from error types supported by OAI, we also have custom types that are specific to functionalities of llama.cpp:
+When /metrics or /slots endpoint is disabled
+When the server receives invalid grammar via /completions endpoint
+Custom default Llama Chat preferences
+You can specify default preferences for Llama Chat using --ui-config <JSON config or --ui-config-file <path to JSON config . For example, you can disable pasting long text as attachments and hide the generation statistics with this command:
+You can also set the DPI used when parsing a PDF as images (default 108), e.g. 216 for dense tables:
+Note: The old flags --webui-config and --webui-config-file are deprecated but still work as aliases.
+You may find available preferences in settings-keys.ts.

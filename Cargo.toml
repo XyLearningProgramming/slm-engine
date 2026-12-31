@@ -21,7 +21,6 @@ repository = "https://github.com/XyLearningProgramming/slm-engine"
 half = { version = "2", default-features = false }
 log = { version = "0.4", features = ["std"] }
 memmap2 = "0.9"
-rayon = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "regex"] }

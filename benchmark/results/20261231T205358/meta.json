@@ -1,0 +1,24 @@
+{
+ "run_id": "20261231T205358",
+ "started": "2026-12-31T20:53:58+0800",
+ "host": {
+  "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "python": "3.13.9",
+  "cpu": "Apple M4",
+  "memory_bytes": 34359738368,
+  "docker": "28.3.2 linux/arm64",
+  "docker_vm": "NCPU=10 MemTotal=8218034176 Kernel=6.10.14-linuxkit"
+ },
+ "cpus": 2,
+ "git": {
+  "rev": "392f6d0335187d9b44e6d81829262bede95b9c77",
+  "branch": "bench/phase-5"
+ },
+ "images": {
+  "slm-bench/slm-engine:phase5": "slm-bench/slm-engine@sha256:3f194f99863ed19a550d6f1615b4acd40fbb76b0b2c0cd1bf05b7685360dd446"
+ },
+ "scenarios": [
+  "slm-qwen35-x86_main_L256_c1_cache-on_r1"
+ ]
+}

@@ -1,0 +1,282 @@
+//! The benchmark's HTTP face for slm-engine. The library stays serverless; this adapter wraps `AsyncLLM` behind the
+//! same streaming `/v1/chat/completions` that llama.cpp and vLLM serve, plus `/health` and `/metrics`, so the
+//! harness measures the engine under the pod's limits like the other servers.
+//!
+//! The chat template is Qwen's (the model the engine targets). The counters on `/metrics` are the adapter's own
+//! accounting of the engine's outputs, named `slm_bench_*`, until the engine's metrics module lands.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use serde::Deserialize;
+use serde_json::json;
+use slm_engine::config::Config;
+use slm_engine::engine::AsyncLLM;
+use slm_engine::gguf::Gguf;
+use slm_engine::hub;
+use slm_engine::models;
+use slm_engine::sampling::SamplingParams;
+use slm_engine::tokenizer::Tokenizer;
+use slm_engine::weights::Weights;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+#[derive(Parser)]
+struct Args {
+    /// A local GGUF path or `owner/repo@commit:file.gguf`.
+    #[arg(long)]
+    model: String,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long)]
+    max_model_len: Option<u32>,
+    #[arg(long, default_value_t = 4)]
+    max_num_seqs: usize,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    prefix_caching: bool,
+}
+
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    prompt_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+}
+
+struct App {
+    engine: Mutex<AsyncLLM>,
+    counters: Counters,
+    memory: slm_engine::engine::MemoryUsage,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    messages: Vec<Message>,
+    #[serde(default)]
+    temperature: f32,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: u32,
+    #[serde(default)]
+    ignore_eos: bool,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: StreamOptions,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+fn default_max_tokens() -> u32 {
+    16
+}
+
+fn chat_prompt(messages: &[Message]) -> String {
+    let mut prompt = String::new();
+    for message in messages {
+        prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", message.role, message.content));
+    }
+    prompt.push_str("<|im_start|>assistant\n");
+    prompt
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let path = hub::model_path(&args.model)?;
+    let gguf = Gguf::open(&path)?;
+    let weights = Weights::from_gguf(&gguf)?;
+    let model = models::from_config(models::ModelConfig::from_gguf(&gguf)?, &weights)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    drop(gguf);
+    // The engine reads the cgroup's memory limit itself, as it will in the pod; the setting is a fallback elsewhere.
+    let config = Config {
+        memory_limit_bytes: Some(1 << 30),
+        num_threads: args.threads,
+        max_model_len: args.max_model_len,
+        max_num_seqs: Some(args.max_num_seqs),
+        enable_prefix_caching: Some(args.prefix_caching),
+        ..Config::default()
+    };
+    let engine = AsyncLLM::new(model, tokenizer, &config)?;
+    let resolved = engine.config();
+    let memory = engine.memory();
+    eprintln!(
+        "slm-bench-server: weights {:.0} MiB, cache pool {:.0} MiB ({} blocks of {} B), step buffers {:.0} MiB; max_model_len {}, max_num_seqs {}, step budget {} tokens, {} threads",
+        memory.model_bytes as f64 / 1048576.0,
+        memory.cache_bytes as f64 / 1048576.0,
+        resolved.cache.num_blocks,
+        resolved.cache.bytes_per_block,
+        memory.step_bytes as f64 / 1048576.0,
+        resolved.scheduler.max_model_len,
+        resolved.scheduler.max_num_seqs,
+        resolved.scheduler.max_num_batched_tokens,
+        resolved.num_threads
+    );
+    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory });
+    let router = Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models_list))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port)).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+async fn health() -> impl IntoResponse {
+    StatusCode::OK
+}
+
+async fn models_list() -> impl IntoResponse {
+    Json(json!({"object": "list", "data": [{"id": "bench", "object": "model"}]}))
+}
+
+async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let c = &app.counters;
+    let m = &app.memory;
+    format!(
+        "# HELP slm_bench_requests_total Requests the adapter admitted.\n# TYPE slm_bench_requests_total counter\nslm_bench_requests_total {}\n# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.\n# TYPE slm_bench_prompt_tokens_total counter\nslm_bench_prompt_tokens_total {}\n# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.\n# TYPE slm_bench_cached_tokens_total counter\nslm_bench_cached_tokens_total {}\n# HELP slm_bench_output_tokens_total Tokens generated.\n# TYPE slm_bench_output_tokens_total counter\nslm_bench_output_tokens_total {}\n# HELP slm_bench_model_bytes Model weights as the engine accounts them.\n# TYPE slm_bench_model_bytes gauge\nslm_bench_model_bytes {}\n# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.\n# TYPE slm_bench_cache_bytes gauge\nslm_bench_cache_bytes {}\n# HELP slm_bench_step_bytes Step buffers as the engine accounts them.\n# TYPE slm_bench_step_bytes gauge\nslm_bench_step_bytes {}\n",
+        c.requests.load(Ordering::Relaxed),
+        c.prompt_tokens.load(Ordering::Relaxed),
+        c.cached_tokens.load(Ordering::Relaxed),
+        c.output_tokens.load(Ordering::Relaxed),
+        m.model_bytes,
+        m.cache_bytes,
+        m.step_bytes,
+    )
+}
+
+async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> Response {
+    let prompt = chat_prompt(&request.messages);
+    let params = SamplingParams {
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        ignore_eos: request.ignore_eos,
+        ..SamplingParams::default()
+    };
+    let collector = {
+        let mut engine = app.engine.lock().unwrap();
+        match engine.add_request(&prompt, params) {
+            Ok(collector) => collector,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+        }
+    };
+    app.counters.requests.fetch_add(1, Ordering::Relaxed);
+    let app = app.clone();
+    if request.stream {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            let mut sent_text = 0usize;
+            let mut sent_tokens = 0usize;
+            let mut prompt_tokens = None;
+            let mut cached = 0usize;
+            loop {
+                match collector.try_get_nowait() {
+                    Ok(Some(output)) => {
+                        if prompt_tokens.is_none() {
+                            prompt_tokens = Some(output.prompt_token_ids.len());
+                            cached = output.num_cached_tokens;
+                        }
+                        let completion = &output.outputs[0];
+                        if completion.text.len() > sent_text {
+                            let piece = &completion.text[sent_text..];
+                            sent_text = completion.text.len();
+                            let _ = tx.send(Ok(Event::default().data(chunk_json(&piece, false))));
+                        }
+                        sent_tokens = completion.token_ids.len();
+                        if output.finished {
+                            if let Some(p) = prompt_tokens {
+                                app.counters.prompt_tokens.fetch_add(p as u64, Ordering::Relaxed);
+                                app.counters.cached_tokens.fetch_add(cached as u64, Ordering::Relaxed);
+                            }
+                            app.counters.output_tokens.fetch_add(sent_tokens as u64, Ordering::Relaxed);
+                            if request.stream_options.include_usage {
+                                let _ = tx.send(Ok(Event::default().data(usage_json(prompt_tokens, sent_tokens, cached))));
+                            }
+                            let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx.send(Ok(Event::default().data(json!({"error": e.to_string()}).to_string())));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        Sse::new(UnboundedReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+    } else {
+        let mut sent_text = 0usize;
+        let mut last = None;
+        loop {
+            match collector.try_get_nowait() {
+                Ok(Some(output)) => {
+                    sent_text = output.outputs[0].text.len();
+                    if output.finished {
+                        last = Some(output);
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let output = last.expect("a finished output");
+        let completion = &output.outputs[0];
+        let n_out = completion.token_ids.len();
+        app.counters.prompt_tokens.fetch_add(output.prompt_token_ids.len() as u64, Ordering::Relaxed);
+        app.counters.cached_tokens.fetch_add(output.num_cached_tokens as u64, Ordering::Relaxed);
+        app.counters.output_tokens.fetch_add(n_out as u64, Ordering::Relaxed);
+        Json(json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": completion.text}, "finish_reason": finish(completion)}],
+            "usage": {"prompt_tokens": output.prompt_token_ids.len(), "completion_tokens": n_out, "total_tokens": output.prompt_token_ids.len() + n_out},
+        }))
+        .into_response()
+    }
+}
+
+fn finish(completion: &slm_engine::engine::CompletionOutput) -> &'static str {
+    match completion.finish_reason {
+        Some(slm_engine::engine::FinishReason::Stop) => "stop",
+        _ => "length",
+    }
+}
+
+fn chunk_json(piece: &str, _: bool) -> String {
+    json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": piece}}]}).to_string()
+}
+
+fn usage_json(prompt_tokens: Option<usize>, completion_tokens: usize, cached: usize) -> String {
+    json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens.map(|p| p + completion_tokens), "prompt_tokens_details": {"cached_tokens": cached}}}).to_string()
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": {"message": message, "type": "invalid_request_error"}}))).into_response()
+}

@@ -2,12 +2,17 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFormat {
     F16,
+    /// llama.cpp's `q4_0`: 16 values in 10 bytes — a 16-bit scale then 16 four-bit values,
+    /// value `j` in the low nibble of byte `j` and value `j + 8` in its high nibble, a value
+    /// reading back as `(nibble - 8) * scale`.
+    Q4,
 }
 
 impl CacheFormat {
     fn checked_head_bytes(self, head_dim: usize) -> Option<usize> {
         match self {
             Self::F16 => head_dim.checked_mul(size_of::<u16>()),
+            Self::Q4 => head_dim.is_multiple_of(16).then(|| head_dim / 16 * 10),
         }
     }
 

@@ -1,0 +1,151 @@
+{
+ "id": "llamacpp-qwen35_main_L1024_c4_cache-on_r1",
+ "t_start": 1798690014.8305972,
+ "server": "llamacpp-qwen35",
+ "framework": "llamacpp",
+ "model": "Qwen3.5-0.8B-Q4_K_M.gguf",
+ "image": "ghcr.io/ggml-org/llama.cpp:server",
+ "flags": [
+  "-m",
+  "/models/Qwen3.5-0.8B-Q4_K_M.gguf",
+  "--host",
+  "0.0.0.0",
+  "--port",
+  "8081",
+  "-t",
+  "2",
+  "-tb",
+  "2",
+  "-b",
+  "512",
+  "-ub",
+  "512",
+  "-np",
+  "4",
+  "-c",
+  "1536",
+  "--kv-unified",
+  "--cache-ram",
+  "128",
+  "--load-mode",
+  "mmap+mlock",
+  "--no-repack",
+  "--metrics",
+  "--cache-type-k",
+  "q8_0",
+  "--cache-type-v",
+  "q8_0"
+ ],
+ "ctx": 1536,
+ "env": {},
+ "kind": "main",
+ "length": 1024,
+ "conc": 4,
+ "cache": true,
+ "kv": "q8_0",
+ "dtype": null,
+ "k": null,
+ "rep": 1,
+ "max_tokens": 64,
+ "limits": {
+  "cpu_max": "200000 100000",
+  "memory_max": 1073741824,
+  "memory_peak": 818810880,
+  "memory_current": 818507776
+ },
+ "cpus_limit": 2,
+ "oom_killed": true,
+ "load_s": null,
+ "n_requests": 4,
+ "errors": 0,
+ "waves": [
+  {
+   "wave": 1,
+   "n": 4,
+   "errors": 0,
+   "prompt_tokens": 1125.0,
+   "out_tokens": 256.0,
+   "prompt_seconds": 10.6199,
+   "out_seconds": 21.1027
+  }
+ ],
+ "counters": {
+  "prompt_tokens": 1125.0,
+  "out_tokens": 256.0,
+  "prompt_seconds": 10.6199,
+  "out_seconds": 21.1027
+ },
+ "prompt_tokens_total": 4224,
+ "prompt_evaluated_total": 1125,
+ "prompt_evaluated_source": "timings.prompt_n",
+ "cache_hit_tokens": null,
+ "cache_query_tokens": null,
+ "output_tokens_total": 256,
+ "reused_tokens": 3099,
+ "requests": {
+  "cold": {
+   "ttft_ms": {
+    "n": 4,
+    "mean": 10632.904854457593,
+    "median": 10632.97822943423,
+    "p90": 10633.50187143078,
+    "p99": 10633.56866267859,
+    "min": 10632.086875033565,
+    "max": 10633.576083928347
+   },
+   "tpot_ms": {
+    "n": 4,
+    "mean": 83.75176057978976,
+    "median": 83.75299635753478,
+    "p90": 83.75425099058904,
+    "p99": 83.7543947417252,
+    "min": 83.74663889001582,
+    "max": 83.75441071407367
+   },
+   "e2el_ms": {
+    "n": 4,
+    "mean": 15909.265770984348,
+    "median": 15909.384979458991,
+    "p90": 15909.682642051484,
+    "p99": 15909.708989443025,
+    "min": 15908.581208088435,
+    "max": 15909.711916930974
+   },
+   "itl_ms": {
+    "n": 245,
+    "mean": 86.13623945346596,
+    "median": 82.9642090247944,
+    "p90": 90.55160814896226,
+    "p99": 167.35806493088603,
+    "min": 77.68062502145767,
+    "max": 169.50470895972103
+   },
+   "prompt_tokens": {
+    "n": 4,
+    "mean": 1056.0,
+    "median": 1056.0,
+    "p90": 1056.0,
+    "p99": 1056.0,
+    "min": 1056.0,
+    "max": 1056.0
+   },
+   "output_tokens": 256
+  }
+ },
+ "cpu_seconds": null,
+ "wall_seconds": null,
+ "cores_used": null,
+ "memory": {
+  "after_load": null,
+  "peak_sampled": null,
+  "peak_cgroup": null,
+  "anon_end": null,
+  "file_end": null,
+  "samples": 0
+ },
+ "out_tokens_per_s_total": null,
+ "cpu_seconds_per_out_token": null,
+ "memory_limit": "1g",
+ "error": "Server disconnected without sending a response.",
+ "partial": true
+}
