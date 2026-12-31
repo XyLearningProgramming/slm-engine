@@ -1,8 +1,11 @@
 use crate::kernels::CacheFormat;
+#[cfg(target_arch = "x86_64")]
+use crate::kernels::Isa;
 use crate::kernels::KvLayout;
 use crate::kernels::KvView;
 use crate::kernels::count;
 use crate::kernels::for_pieces;
+use crate::kernels::isa;
 use crate::kernels::sigmoid;
 use half::f16;
 
@@ -26,11 +29,17 @@ struct F16;
 
 impl CacheValues for F16 {
     fn pack(dst: &mut [u8], src: &[f32]) {
-        for (bytes, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            bytes.copy_from_slice(&f16::from_f32(value).to_le_bytes());
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::pack_f16(dst, src) }
+            }
+            _ => pack_f16(dst, src),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         out: &mut [f32],
         q: &[f32],
@@ -41,52 +50,79 @@ impl CacheValues for F16 {
         scale: f32,
         work: &mut [f32],
     ) {
-        let hd = cache.layout.head_dim;
-        let (query, gate) = q.split_at(hd);
-        let (vkq, rounded) = work.split_at_mut(hd);
-        for (r, &value) in rounded.iter_mut().zip(query) {
-            *r = f16::from_f32(value).to_f32();
-        }
-        vkq.fill(0.0);
-        let head_bytes = cache.layout.format.head_bytes(hd);
-        let mut m = f32::NEG_INFINITY;
-        let mut sum = 0.0f32;
-        for t in 0..=end {
-            let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
-            let keys = &cache.k[offset..][..head_bytes];
-            let mut dot = 0.0f64;
-            for (i, &r) in rounded.iter().enumerate() {
-                dot += f64::from(value(keys, i) * r);
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::attend_f16(out, q, cache, kv, block_table, end, scale, work) }
             }
-            let score = dot as f32 * scale;
-            let (ms, vs);
-            if score > m {
-                let old = m;
-                m = score;
-                ms = (old - m).exp();
-                vs = 1.0;
-                for value in vkq.iter_mut() {
-                    *value *= ms;
-                }
-            } else {
-                ms = 1.0;
-                vs = (score - m).exp();
-            }
-            let values = &cache.v[offset..][..head_bytes];
-            for (i, acc) in vkq.iter_mut().enumerate() {
-                *acc += value(values, i) * vs;
-            }
-            sum = sum * ms + vs;
-        }
-        let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-        for i in 0..hd {
-            out[i] = vkq[i] * inv * sigmoid(gate[i]);
+            _ => attend_f16(out, q, cache, kv, block_table, end, scale, work),
         }
     }
 }
 
-fn value(bytes: &[u8], i: usize) -> f32 {
+pub(super) fn pack_f16(dst: &mut [u8], src: &[f32]) {
+    for (bytes, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        bytes.copy_from_slice(&f16::from_f32(value).to_le_bytes());
+    }
+}
+
+pub(super) fn value(bytes: &[u8], i: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])).to_f32()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attend_f16(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    kv: usize,
+    block_table: &[u32],
+    end: usize,
+    scale: f32,
+    work: &mut [f32],
+) {
+    let hd = cache.layout.head_dim;
+    let (query, gate) = q.split_at(hd);
+    let (vkq, rounded) = work.split_at_mut(hd);
+    for (r, &value) in rounded.iter_mut().zip(query) {
+        *r = f16::from_f32(value).to_f32();
+    }
+    vkq.fill(0.0);
+    let head_bytes = cache.layout.format.head_bytes(hd);
+    let mut m = f32::NEG_INFINITY;
+    let mut sum = 0.0f32;
+    for t in 0..=end {
+        let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
+        let keys = &cache.k[offset..][..head_bytes];
+        let mut dot = 0.0f64;
+        for (i, &r) in rounded.iter().enumerate() {
+            dot += f64::from(value(keys, i) * r);
+        }
+        let score = dot as f32 * scale;
+        let (ms, vs);
+        if score > m {
+            let old = m;
+            m = score;
+            ms = (old - m).exp();
+            vs = 1.0;
+            for value in vkq.iter_mut() {
+                *value *= ms;
+            }
+        } else {
+            ms = 1.0;
+            vs = (score - m).exp();
+        }
+        let values = &cache.v[offset..][..head_bytes];
+        for (i, acc) in vkq.iter_mut().enumerate() {
+            *acc += value(values, i) * vs;
+        }
+        sum = sum * ms + vs;
+    }
+    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+    for i in 0..hd {
+        out[i] = vkq[i] * inv * sigmoid(gate[i]);
+    }
 }
 
 pub fn kv_store(
@@ -170,97 +206,15 @@ pub fn attention(
 
 #[cfg(test)]
 mod tests {
+    use super::super::scenarios::*;
     use super::*;
-
-    const KV_HEADS: usize = 1;
-    const HEADS: usize = 2;
-    const HD: usize = 4;
-    const BLOCK_TOKENS: usize = 2;
-
-    fn layout() -> KvLayout {
-        KvLayout {
-            n_kv_heads: KV_HEADS,
-            head_dim: HD,
-            block_tokens: BLOCK_TOKENS,
-            pages_per_block: 1,
-            format: CacheFormat::F16,
-        }
-    }
-
-    fn table() -> Vec<u32> {
-        vec![2, 0, 1]
-    }
-
-    fn slab(blocks: usize) -> Vec<u8> {
-        vec![0; blocks * layout().pages_per_block * layout().block_bytes()]
-    }
-
-    fn keys(pos: usize) -> Vec<f32> {
-        (0..KV_HEADS * HD)
-            .map(|i| ((pos + 1) * 10 + i) as f32 * 0.25 - 3.0)
-            .collect()
-    }
-
-    fn query(pos: usize) -> Vec<f32> {
-        (0..HEADS * 2 * HD)
-            .map(|i| ((pos + 3) * 7 + i) as f32 * 0.5 - 4.0)
-            .collect()
-    }
-
-    fn store(k: &mut [u8], v: &mut [u8], tokens: usize) {
-        let mut k_rows = Vec::new();
-        let mut v_rows = Vec::new();
-        for pos in 0..tokens {
-            k_rows.extend(keys(pos));
-            v_rows.extend(keys(pos + 100));
-        }
-        store_at(k, v, &table(), 0, &k_rows, &v_rows);
-    }
-
-    fn store_at(
-        k: &mut [u8],
-        v: &mut [u8],
-        table: &[u32],
-        first_pos: usize,
-        k_rows: &[f32],
-        v_rows: &[f32],
-    ) {
-        let layout = layout();
-        let slots: Vec<_> = (first_pos..)
-            .take(k_rows.len() / (layout.n_kv_heads * layout.head_dim))
-            .map(|p| {
-                table[p / layout.block_tokens] as usize * layout.block_tokens
-                    + p % layout.block_tokens
-            })
-            .collect();
-        kv_store(k, v, &layout, &slots, k_rows, v_rows);
-    }
-
-    fn attend(q: &[f32], k: &[u8], v: &[u8], seq_len: usize) -> Vec<f32> {
-        let rows = q.len() / (HEADS * 2 * HD);
-        let mut out = vec![0.0; rows * HEADS * HD];
-        attention(
-            &mut out,
-            q,
-            &KvView {
-                k,
-                v,
-                layout: layout(),
-            },
-            HEADS,
-            &[0, rows as u32],
-            &[seq_len as u32],
-            &table(),
-        );
-        out
-    }
 
     #[test]
     fn packs_rows_as_f16() {
         let mut k = slab(3);
         let mut v = slab(3);
         let row = vec![0.5, -0.25, 2.0, 1.0];
-        store_at(&mut k, &mut v, &table(), 3, &row, &row);
+        store_at(&layout(), &mut k, &mut v, &table(), 3, &row, &row);
         let expected: Vec<u8> = row
             .iter()
             .flat_map(|&x| f16::from_f32(x).to_le_bytes())
@@ -297,7 +251,7 @@ mod tests {
             k_rows.extend(keys(pos + 7));
             v_rows.extend(keys(pos + 70));
         }
-        store_at(&mut k, &mut v, &table(), 4, &k_rows, &v_rows);
+        store_at(&layout(), &mut k, &mut v, &table(), 4, &k_rows, &v_rows);
         assert_eq!(before, attend(&chunk, &k, &v, 4));
     }
 
@@ -348,7 +302,7 @@ mod tests {
         let mut v = slab(4);
         store(&mut k, &mut v, 6);
         let tail = [2, 3, 0];
-        store_at(&mut k, &mut v, &tail, 2, &keys(40), &keys(80));
+        store_at(&layout(), &mut k, &mut v, &tail, 2, &keys(40), &keys(80));
         let cache = KvView {
             k: &k,
             v: &v,

@@ -1,3 +1,9 @@
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+#[cfg(test)]
+mod scenarios;
+
 mod scalar;
 
 use crate::kernels::KvLayout;
