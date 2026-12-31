@@ -37,9 +37,16 @@ def download(url: str, dest: Path):
 
 
 def build(args):
-    """Builds the slm-engine adapter image from this worktree, so a change to the engine is one build away from a run."""
+    """Builds the slm-engine adapter image from this worktree, so a change to the engine is one build away from a run.
+    A server with a platform is built for it with buildx (the engine's AVX2 kernels are x86_64, so it runs as a
+    linux/amd64 image through Rosetta); the build stage then runs under emulation and is slow the first time."""
     root = HERE.parent
-    print(docker("build", "-q", "-t", "slm-bench/slm-engine:local", "-f", "benchmark/server/Dockerfile", str(root), timeout=3600))
+    for image, platform in sorted({(s.image, s.platform) for s in servers(args.vllm_tag).values() if s.framework == "slm"}):
+        if platform:
+            docker("buildx", "build", "--platform", platform, "-t", image, "--load", "-f", "benchmark/server/Dockerfile", str(root), timeout=7200)
+            print(f"built {image} for {platform}")
+        else:
+            print(docker("build", "-q", "-t", image, "-f", "benchmark/server/Dockerfile", str(root), timeout=3600))
 
 
 def prepare(args):
@@ -138,7 +145,8 @@ async def run_scenarios(args, scenarios: list[Scenario], run: Run):
     for i, sc in enumerate(scenarios, start=1):
         print(f"[{i}/{len(scenarios)}] {sc.id} ...", flush=True)
         t = time.perf_counter()
-        result = await measure(DockerRunner(run.cpus, sc.server.memory), sc, prefixes, run.cpus)
+        cpus = sc.server.cpus or run.cpus
+        result = await measure(DockerRunner(cpus, sc.server.memory, sc.server.platform), sc, prefixes, cpus)
         run.note_image(sc.server)
         run.add(result)
         r = result[0]
