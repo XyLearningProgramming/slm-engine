@@ -41,12 +41,17 @@ def build(args):
     A server with a platform is built for it with buildx (the engine's AVX2 kernels are x86_64, so it runs as a
     linux/amd64 image through Rosetta); the build stage then runs under emulation and is slow the first time."""
     root = HERE.parent
-    for image, platform in sorted({(s.image, s.platform) for s in servers(args.vllm_tag).values() if s.framework == "slm"}):
-        if platform:
-            docker("buildx", "build", "--platform", platform, "-t", image, "--load", "-f", "benchmark/server/Dockerfile", str(root), timeout=7200)
+    dockerfile = str(root / "benchmark/server/Dockerfile")
+    platforms_of: dict[str, set[str | None]] = {}
+    for s in servers(args.vllm_tag).values():
+        if s.framework == "slm":
+            platforms_of.setdefault(s.image, set()).add(s.platform)
+    for image, platforms in platforms_of.items():
+        for platform in sorted(p for p in platforms if p):
+            docker("buildx", "build", "--platform", platform, "-t", image, "--load", "-f", dockerfile, str(root), timeout=7200)
             print(f"built {image} for {platform}")
-        else:
-            print(docker("build", "-q", "-t", image, "-f", "benchmark/server/Dockerfile", str(root), timeout=3600))
+        if all(p is None for p in platforms):
+            print(docker("build", "-q", "-t", image, "-f", dockerfile, str(root), timeout=3600))
 
 
 def prepare(args):
