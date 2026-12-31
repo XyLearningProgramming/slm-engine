@@ -6,7 +6,6 @@ use crate::kernels::formats::Q8_0;
 use crate::kernels::isa::isa;
 use crate::kernels::pieces;
 
-#[cfg(target_arch = "x86_64")]
 use crate::kernels::isa::Isa;
 use crate::weights::Quant;
 use crate::weights::Tensor;
@@ -51,11 +50,11 @@ pub(super) fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor)
 }
 
 trait RowDot {
-    type Activations: Sync;
+    type Activations: Sync + Q8Values;
 
     fn activations(x: &[f32]) -> Self::Activations;
     fn dot(row: &[u8], activations: &Self::Activations) -> f32;
-    fn dots(row: &[u8], activations: &[Self::Activations], out: &mut [f32]);
+    fn dots(row: &[u8], activations: &[Self::Activations], packed: &[i8], out: &mut [f32]);
 }
 
 fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
@@ -64,6 +63,7 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
+    let packed = pack_pairs(&activations);
     if tokens == 0 || out_dim == 0 {
         return;
     }
@@ -97,7 +97,7 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
             &mut rows,
             |_, start, _, span| {
                 for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
-                    Q::dots(weight.row(base + start + i), &activations, outputs);
+                    Q::dots(weight.row(base + start + i), &activations, &packed, outputs);
                 }
             },
         );
@@ -118,6 +118,55 @@ pub(super) struct Q8K {
 pub(super) struct Q8_0Activations {
     pub(super) d: Vec<f16>,
     pub(super) qs: Vec<i8>,
+}
+
+/// The fewest tokens at which the AVX2 pair path serves a step (measured: parity at two and
+/// three, a win from four).
+pub(super) const MIN_PAIR_TOKENS: usize = 4;
+
+/// The quantized values of a token's activations, the only part the pair kernels read through
+/// the interleaved layout.
+pub(super) trait Q8Values {
+    fn qs(&self) -> &[i8];
+}
+
+impl Q8Values for Q8K {
+    fn qs(&self) -> &[i8] {
+        &self.qs
+    }
+}
+
+impl Q8Values for Q8_0Activations {
+    fn qs(&self) -> &[i8] {
+        &self.qs
+    }
+}
+
+/// Interleaves the quantized activations of each token pair: for pair `(t, t + 1)` and every
+/// 16-value group, token `t`'s 16 values then token `t + 1`'s, so a weight chunk's two halves
+/// for the pair are two contiguous vector loads.
+fn interleave<A: Q8Values>(ys: &[A]) -> Vec<i8> {
+    let values = ys.first().map_or(0, |y| y.qs().len());
+    let mut packed = vec![0i8; (ys.len() / 2) * 2 * values];
+    for p in 0..ys.len() / 2 {
+        let (a, b) = (ys[2 * p].qs(), ys[2 * p + 1].qs());
+        for g in 0..values / 16 {
+            let dst = p * 2 * values + g * 32;
+            packed[dst..dst + 16].copy_from_slice(&a[g * 16..g * 16 + 16]);
+            packed[dst + 16..dst + 32].copy_from_slice(&b[g * 16..g * 16 + 16]);
+        }
+    }
+    packed
+}
+
+/// The interleaved pairs for the AVX2 multi-token path, empty everywhere else: the scalar
+/// variant and the single-token dots read the per-token layout, and `isa()` reports `Avx2`
+/// only where the pair kernels run.
+pub(super) fn pack_pairs<A: Q8Values>(ys: &[A]) -> Vec<i8> {
+    if ys.len() < MIN_PAIR_TOKENS || !matches!(isa(), Isa::Avx2) {
+        return Vec::new();
+    }
+    interleave(ys)
 }
 
 fn nearest_int(fval: f32) -> i32 {
@@ -202,12 +251,14 @@ impl RowDot for Q8_0 {
         }
     }
 
-    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+    fn dots(row: &[u8], ys: &[Self::Activations], packed: &[i8], out: &mut [f32]) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = packed;
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe { super::avx2::q8_0_dots(row, ys, out) }
+                unsafe { super::avx2::q8_0_dots(row, ys, packed, out) }
             }
             _ => super::scalar::q8_0_dots(row, ys, out),
         }
@@ -232,12 +283,14 @@ impl RowDot for Q4K {
         }
     }
 
-    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+    fn dots(row: &[u8], ys: &[Self::Activations], packed: &[i8], out: &mut [f32]) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = packed;
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe { super::avx2::q4_k_dots(row, ys, out) }
+                unsafe { super::avx2::q4_k_dots(row, ys, packed, out) }
             }
             _ => super::scalar::q4_k_dots(row, ys, out),
         }
@@ -262,12 +315,14 @@ impl RowDot for Q5K {
         }
     }
 
-    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+    fn dots(row: &[u8], ys: &[Self::Activations], packed: &[i8], out: &mut [f32]) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = packed;
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe { super::avx2::q5_k_dots(row, ys, out) }
+                unsafe { super::avx2::q5_k_dots(row, ys, packed, out) }
             }
             _ => super::scalar::q5_k_dots(row, ys, out),
         }
@@ -292,12 +347,14 @@ impl RowDot for Q6K {
         }
     }
 
-    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+    fn dots(row: &[u8], ys: &[Self::Activations], packed: &[i8], out: &mut [f32]) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = packed;
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe { super::avx2::q6_k_dots(row, ys, out) }
+                unsafe { super::avx2::q6_k_dots(row, ys, packed, out) }
             }
             _ => super::scalar::q6_k_dots(row, ys, out),
         }
@@ -307,6 +364,38 @@ impl RowDot for Q6K {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interleaved_pairs_hold_each_two_tokens_values() {
+        let mut ys: Vec<Q8K> = (0..5)
+            .map(|t| {
+                let x: Vec<f32> = (0..4 * QK_K)
+                    .map(|v| (t * 7 + v % 13) as f32 * 0.25 - 2.0)
+                    .collect();
+                quantize_q8_k(&x)
+            })
+            .collect();
+        ys.truncate(4);
+        let packed = interleave(&ys);
+        assert_eq!(packed.len(), 2 * 2 * 4 * QK_K);
+        for p in 0..2 {
+            for g in 0..4 * QK_K / 16 {
+                let dst = p * 2 * 4 * QK_K + g * 32;
+                for v in 0..16 {
+                    let expected = ys[2 * p].qs[g * 16 + v];
+                    assert_eq!(packed[dst + v], expected, "pair {p} group {g} value {v}");
+                }
+                for v in 0..16 {
+                    let expected = ys[2 * p + 1].qs[g * 16 + v];
+                    assert_eq!(
+                        packed[dst + 16 + v],
+                        expected,
+                        "pair {p} group {g} second value {v}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn quantizes_activations_per_256_values() {
