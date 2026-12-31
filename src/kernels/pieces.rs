@@ -1,9 +1,13 @@
 use crate::kernels::count;
 
-/// The pieces each thread aims for, instead of the one it finishes before taking another: a
-/// thread that runs slowly, or is preempted, holds a fraction of its share while the others
-/// take the rest, instead of every thread waiting for it at the end of the step.
-const PIECES_PER_THREAD: usize = 4;
+/// The pieces each thread aims for, instead of the one it finishes before taking another: with
+/// four or more threads, a thread that runs slowly, or is preempted, then holds a fraction of
+/// its share while the others take the rest, instead of every thread waiting for it at the end
+/// of the step. With two threads there is nobody to take the rest, and finer pieces only cost
+/// a decode step 4 to 6% (measured in the x86_64 container at two CPUs).
+fn pieces_per_thread(threads: usize) -> usize {
+    if threads >= 4 { 4 } else { 1 }
+}
 
 /// The number of pieces to split `units` of work into, for the pool to hand out one at a time:
 /// a few per thread, each still at least `minimum` units so claiming costs nothing against the
@@ -18,7 +22,7 @@ pub fn pieces(units: usize, minimum: usize) -> usize {
         return 1;
     }
     let most = (units / minimum.max(1)).max(threads).min(units);
-    (threads * PIECES_PER_THREAD).min(most)
+    (threads * pieces_per_thread(threads)).min(most)
 }
 
 #[cfg(test)]
@@ -57,8 +61,8 @@ mod tests {
                     "{threads} threads, {units} units, {minimum} minimum"
                 );
             }
-            assert_eq!(pieces(4096, 1), threads * PIECES_PER_THREAD);
-            assert_eq!(pieces(4096, 32), threads * PIECES_PER_THREAD);
+            assert_eq!(pieces(4096, 1), threads * pieces_per_thread(threads));
+            assert_eq!(pieces(4096, 32), threads * pieces_per_thread(threads));
         }
         set_count(1);
     }
