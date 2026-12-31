@@ -7,7 +7,7 @@ key/value space it accepts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 LLAMA_CPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
 SLM_IMAGE = "slm-bench/slm-engine:phase5"  # built from this worktree for linux/amd64: slm-bench build
@@ -124,6 +124,9 @@ def servers(vllm_tag: str) -> dict[str, Server]:
         free.update(capacity_ctx=capacity_ctx, tags={"series": "free", **weights})
         out[f"llamacpp-{short}"] = Server(key=f"llamacpp-{short}", model=model, **{**llama, **pod})
         out[f"llamacpp-{short}-free"] = Server(key=f"llamacpp-{short}-free", model=model, **{**llama, **free})
+    # The fairness control: llama.cpp's own AVX2 build under the same Rosetta translation the engine's
+    # x86_64 image runs under, so the gate's ratios are like for like.
+    out["llamacpp-qwen35-x86"] = replace(out["llamacpp-qwen35"], key="llamacpp-qwen35-x86", platform="linux/amd64", port=8082)
     out["slm-qwen35"] = Server(
         key="slm-qwen35", framework="slm", image=SLM_IMAGE, port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
         memory="1g", tags={"series": "pod", "weights": "Q4_K_M"},
