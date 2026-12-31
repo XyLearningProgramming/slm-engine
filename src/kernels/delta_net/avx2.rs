@@ -5,8 +5,8 @@ use super::state::DeltaNetRead;
 use super::state::PageView;
 use super::state::StepPages;
 use super::state::split_views;
-use crate::kernels::count;
 use crate::kernels::for_pieces;
+use crate::kernels::pieces;
 use std::arch::x86_64::*;
 use std::sync::Mutex;
 
@@ -75,7 +75,7 @@ fn worker_views<'a>(
     head_dim: usize,
 ) -> Vec<PageView<'a>> {
     let rows = n_heads * head_dim;
-    let chunk = rows.div_ceil(count().max(1));
+    let chunk = rows.div_ceil(pieces(rows, 1).max(1));
     let mut cuts: Vec<usize> = (1..rows.div_ceil(chunk))
         .map(|c| c * chunk * head_dim)
         .collect();
@@ -117,7 +117,7 @@ unsafe fn token(
     let gates = &*gates;
     let jobs: Vec<Option<&mut PageView<'_>>> = workers.iter_mut().map(Some).collect();
     let jobs = Mutex::new(jobs);
-    for_pieces(count(), rows, 1, o, |c, start, end, out| {
+    for_pieces(pieces(rows, 1), rows, 1, o, |c, start, end, out| {
         let worker = jobs.lock().unwrap()[c].take().expect("one job per piece");
         for u in start..end {
             let h = u / hd;

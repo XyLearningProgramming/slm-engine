@@ -3,11 +3,19 @@ use crate::kernels::CacheFormat;
 use crate::kernels::Isa;
 use crate::kernels::KvLayout;
 use crate::kernels::KvView;
-use crate::kernels::count;
 use crate::kernels::for_pieces;
 use crate::kernels::isa;
+use crate::kernels::pieces;
 use crate::kernels::sigmoid;
 use half::f16;
+use std::cell::RefCell;
+
+thread_local! {
+    /// One scratch per thread, grown once to the largest head dimension and kept for the
+    /// thread's life: every piece borrows it instead of allocating, and each `attend` fills
+    /// both halves before reading them.
+    static WORK: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// One storage format of the key/value cache: how a token's keys and values are packed and read back.
 trait CacheValues {
@@ -322,41 +330,46 @@ pub fn attention(
         cache.layout.n_kv_heads
     );
     let scale = 1.0 / (hd as f32).sqrt();
-    // One head of one query token is a piece: each piece writes its own span of the output and
-    // works in its own buffer.
+    // One head of one query token is a unit: each piece writes its own span of the output and
+    // works in its thread's scratch buffer.
     let blocks = tokens * n_heads;
-    for_pieces(count(), blocks, hd, out, |_, start, end, span| {
-        let mut work = vec![0.0f32; 2 * hd];
-        for block in start..end {
-            let (i, h) = (block / n_heads, block % n_heads);
-            let b = query_start_loc.partition_point(|&start| start as usize <= i) - 1;
-            let end = seq_lens[b] as usize - (query_start_loc[b + 1] as usize - i);
-            let block_table = &block_tables[b * stride..][..stride];
-            let row = block * hd;
-            let output = &mut span[(block - start) * hd..][..hd];
-            match cache.layout.format {
-                CacheFormat::F16 => F16::attend(
-                    output,
-                    &q[row * 2..row * 2 + 2 * hd],
-                    cache,
-                    h / group,
-                    block_table,
-                    end,
-                    scale,
-                    &mut work,
-                ),
-                CacheFormat::Q4 => Q4::attend(
-                    output,
-                    &q[row * 2..row * 2 + 2 * hd],
-                    cache,
-                    h / group,
-                    block_table,
-                    end,
-                    scale,
-                    &mut work,
-                ),
+    for_pieces(pieces(blocks, 1), blocks, hd, out, |_, start, end, span| {
+        WORK.with_borrow_mut(|scratch| {
+            if scratch.len() < 2 * hd {
+                scratch.resize(2 * hd, 0.0);
             }
-        }
+            let work = &mut scratch[..2 * hd];
+            for block in start..end {
+                let (i, h) = (block / n_heads, block % n_heads);
+                let b = query_start_loc.partition_point(|&start| start as usize <= i) - 1;
+                let end = seq_lens[b] as usize - (query_start_loc[b + 1] as usize - i);
+                let block_table = &block_tables[b * stride..][..stride];
+                let row = block * hd;
+                let output = &mut span[(block - start) * hd..][..hd];
+                match cache.layout.format {
+                    CacheFormat::F16 => F16::attend(
+                        output,
+                        &q[row * 2..row * 2 + 2 * hd],
+                        cache,
+                        h / group,
+                        block_table,
+                        end,
+                        scale,
+                        work,
+                    ),
+                    CacheFormat::Q4 => Q4::attend(
+                        output,
+                        &q[row * 2..row * 2 + 2 * hd],
+                        cache,
+                        h / group,
+                        block_table,
+                        end,
+                        scale,
+                        work,
+                    ),
+                }
+            }
+        });
     });
 }
 
@@ -498,6 +511,70 @@ mod tests {
                     );
                 });
             assert_eq!(packed, separate);
+        }
+    }
+
+    #[test]
+    fn uneven_costs_give_the_same_output_for_any_thread_count() {
+        let layout = KvLayout {
+            n_kv_heads: 4,
+            head_dim: 128,
+            block_tokens: 16,
+            pages_per_block: 1,
+            format: CacheFormat::F16,
+        };
+        let heads = 16;
+        let stored = 100;
+        let table: Vec<u32> = (0..8).collect();
+        let mut k = vec![0u8; 8 * layout.block_bytes()];
+        let mut v = vec![0u8; 8 * layout.block_bytes()];
+        let row = layout.n_kv_heads * layout.head_dim;
+        let mut random = scenarios::Random::new(0x5eed);
+        let mut k_rows = Vec::with_capacity(stored * row);
+        let mut v_rows = Vec::with_capacity(stored * row);
+        for _ in 0..stored {
+            k_rows.extend((0..row).map(|_| random.next_f32()));
+            v_rows.extend((0..row).map(|_| random.next_f32()));
+        }
+        let slots: Vec<_> = (0..stored)
+            .map(|p| {
+                table[p / layout.block_tokens] as usize * layout.block_tokens
+                    + p % layout.block_tokens
+            })
+            .collect();
+        kv_store(&mut k, &mut v, &layout, &slots, &k_rows, &v_rows);
+        // A chunk of 64 query tokens over 100 positions: 1,024 units whose costs grow with the
+        // token's position, the last token reading more than twice what the first one does.
+        let tokens = 64;
+        let q: Vec<f32> = (0..tokens * heads * 2 * layout.head_dim)
+            .map(|_| random.next_f32())
+            .collect();
+        let cache = KvView {
+            k: &k,
+            v: &v,
+            layout,
+        };
+        let mut expected = Vec::new();
+        for threads in [1, 2, 3, 4, 10] {
+            let mut out = vec![0.0f32; tokens * heads * layout.head_dim];
+            crate::kernels::ThreadPool::new(threads)
+                .unwrap()
+                .install(|| {
+                    attention(
+                        &mut out,
+                        &q,
+                        &cache,
+                        heads,
+                        &[0, tokens as u32],
+                        &[stored as u32],
+                        &table,
+                    );
+                });
+            if expected.is_empty() {
+                expected = out;
+            } else {
+                assert_eq!(out, expected, "{threads} threads");
+            }
         }
     }
 

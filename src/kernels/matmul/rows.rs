@@ -1,10 +1,10 @@
-use crate::kernels::count;
 use crate::kernels::for_pieces;
 use crate::kernels::formats::Q4K;
 use crate::kernels::formats::Q5K;
 use crate::kernels::formats::Q6K;
 use crate::kernels::formats::Q8_0;
 use crate::kernels::isa::isa;
+use crate::kernels::pieces;
 
 #[cfg(target_arch = "x86_64")]
 use crate::kernels::isa::Isa;
@@ -14,6 +14,10 @@ use half::f16;
 
 pub(super) const QK_K: usize = 256;
 pub(super) const QK8_0: usize = 32;
+
+/// The fewest rows a piece holds: a row costs a few hundred nanoseconds, so a smaller piece
+/// would spend more on being claimed than on being worked.
+const MINIMUM_ROWS: usize = 32;
 
 pub(super) fn matmul(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
     let in_dim = weight.in_dim();
@@ -60,29 +64,43 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
     let activations: Vec<Q::Activations> = (0..tokens)
         .map(|t| Q::activations(&x[t * in_dim..][..in_dim]))
         .collect();
-    let threads = if out_dim < 32 { 1 } else { count() };
     if tokens == 0 || out_dim == 0 {
         return;
     }
     if tokens == 1 {
-        for_pieces(threads, out_dim, 1, out, |_, start, _, span| {
-            for (i, value) in span.iter_mut().enumerate() {
-                *value = Q::dot(weight.row(start + i), &activations[0]);
-            }
-        });
+        for_pieces(
+            pieces(out_dim, MINIMUM_ROWS),
+            out_dim,
+            1,
+            out,
+            |_, start, _, span| {
+                for (i, value) in span.iter_mut().enumerate() {
+                    *value = Q::dot(weight.row(start + i), &activations[0]);
+                }
+            },
+        );
         return;
     }
 
     // Tile wide projections so batched vocabulary logits never require a second full buffer.
+    // A tiled row costs `tokens` dots, so the minimum of rows shrinks by that factor: the
+    // piece keeps the same work, not the same row count.
     let tile = (65536 / tokens).clamp(1, out_dim);
+    let minimum = MINIMUM_ROWS.div_ceil(tokens);
     let mut rows = vec![0.0f32; tile * tokens];
     for base in (0..out_dim).step_by(tile) {
         let n = tile.min(out_dim - base);
-        for_pieces(threads, n, tokens, &mut rows, |_, start, _, span| {
-            for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
-                Q::dots(weight.row(base + start + i), &activations, outputs);
-            }
-        });
+        for_pieces(
+            pieces(n, minimum),
+            n,
+            tokens,
+            &mut rows,
+            |_, start, _, span| {
+                for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
+                    Q::dots(weight.row(base + start + i), &activations, outputs);
+                }
+            },
+        );
         for (t, output) in out.chunks_exact_mut(out_dim).enumerate() {
             for (i, value) in output[base..][..n].iter_mut().enumerate() {
                 *value = rows[i * tokens + t];
