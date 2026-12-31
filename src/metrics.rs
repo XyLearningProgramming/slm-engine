@@ -9,24 +9,26 @@ use std::sync::atomic::Ordering;
 
 use crate::engine::FinishReason;
 
-/// vLLM's `REQUEST_LATENCY_BUCKETS`, shared by the accumulated request phase-timing histograms.
+// The bucket lists are sized to what this engine measures, not copied from vLLM, whose defaults
+// cover GPU timings (a deployment sets its own there through `custom_histogram_buckets`). The
+// node's fast path is seconds: a new 1,000-token prompt's first token after 30 to 40 s, 0.13 to
+// 0.22 s per token. A request that waits behind others or reads its cache from a remote store
+// takes minutes, so the lists are dense from one second to a minute and thin out to an hour.
+
+/// The queue, prefill, decode, inference and end-to-end intervals of a request.
 const REQUEST_LATENCY_BUCKETS: &[f64] = &[
-    0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 60.0, 120.0, 240.0,
-    480.0, 960.0, 1920.0, 7680.0,
+    1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
 ];
 
-/// vLLM's `TIME_TO_FIRST_TOKEN_BUCKETS`.
+/// The wait for a request's first token, which includes its time in the queue.
 const TIME_TO_FIRST_TOKEN_BUCKETS: &[f64] = &[
-    0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
-    20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
+    1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 1800.0, 3600.0,
 ];
 
-/// vLLM's `INTER_TOKEN_LATENCY_BUCKETS`, which vLLM also draws the time-per-output-token
-/// histogram with.
-const INTER_TOKEN_LATENCY_BUCKETS: &[f64] = &[
-    0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0,
-    40.0, 80.0,
-];
+/// The time per generated token of a request, which vLLM also draws from its inter-token list;
+/// the steps are finest where the node's 0.13 to 0.22 s fall, and the tail is a throttled node.
+const INTER_TOKEN_LATENCY_BUCKETS: &[f64] =
+    &[0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0];
 
 /// The finished reasons of `vllm:request_success`, vLLM's own strings.
 const FINISHED_REASONS: [&str; 3] = ["stop", "length", "abort"];
