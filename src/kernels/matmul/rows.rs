@@ -51,6 +51,7 @@ trait RowDot {
 
     fn activations(x: &[f32]) -> Self::Activations;
     fn dot(row: &[u8], activations: &Self::Activations) -> f32;
+    fn dots(row: &[u8], activations: &[Self::Activations], out: &mut [f32]);
 }
 
 fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight: &Tensor) {
@@ -79,10 +80,7 @@ fn matmul_quantized<Q: RowDot>(out: &mut [f32], x: &[f32], tokens: usize, weight
         let n = tile.min(out_dim - base);
         for_pieces(threads, n, tokens, &mut rows, |_, start, _, span| {
             for (i, outputs) in span.chunks_exact_mut(tokens).enumerate() {
-                let row = weight.row(base + start + i);
-                for (output, activation) in outputs.iter_mut().zip(&activations) {
-                    *output = Q::dot(row, activation);
-                }
+                Q::dots(weight.row(base + start + i), &activations, outputs);
             }
         });
         for (t, output) in out.chunks_exact_mut(out_dim).enumerate() {
@@ -185,6 +183,17 @@ impl RowDot for Q8_0 {
             _ => super::scalar::q8_0(row, y),
         }
     }
+
+    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::q8_0_dots(row, ys, out) }
+            }
+            _ => super::scalar::q8_0_dots(row, ys, out),
+        }
+    }
 }
 
 impl RowDot for Q4K {
@@ -202,6 +211,17 @@ impl RowDot for Q4K {
                 unsafe { super::avx2::q4_k(row, y) }
             }
             _ => super::scalar::q4_k(row, y),
+        }
+    }
+
+    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::q4_k_dots(row, ys, out) }
+            }
+            _ => super::scalar::q4_k_dots(row, ys, out),
         }
     }
 }
@@ -223,6 +243,17 @@ impl RowDot for Q5K {
             _ => super::scalar::q5_k(row, y),
         }
     }
+
+    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::q5_k_dots(row, ys, out) }
+            }
+            _ => super::scalar::q5_k_dots(row, ys, out),
+        }
+    }
 }
 
 impl RowDot for Q6K {
@@ -240,6 +271,17 @@ impl RowDot for Q6K {
                 unsafe { super::avx2::q6_k(row, y) }
             }
             _ => super::scalar::q6_k(row, y),
+        }
+    }
+
+    fn dots(row: &[u8], ys: &[Self::Activations], out: &mut [f32]) {
+        match isa() {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
+                unsafe { super::avx2::q6_k_dots(row, ys, out) }
+            }
+            _ => super::scalar::q6_k_dots(row, ys, out),
         }
     }
 }

@@ -34,6 +34,16 @@ fn q4_nibble(qs: &[u8], v: usize) -> i32 {
     }
 }
 
+fn fold_dots(out: &mut [f32], sums: &[[f32; 8]], sumf: &[f32]) {
+    for ((o, lanes), &total) in out.iter_mut().zip(sums).zip(sumf) {
+        let mut sum = total;
+        for &s in lanes {
+            sum += s;
+        }
+        *o = sum;
+    }
+}
+
 fn q5_value(qs: &[u8], qh: &[u8], v: usize) -> i32 {
     let p = v / 64;
     let w = v % 64;
@@ -87,6 +97,47 @@ pub(super) fn q4_k(row: &[u8], y: &Q8K) -> f32 {
     sumf
 }
 
+/// The Q4_K multi-token dot: the row's nibbles and scales are unpacked once per super-block and
+/// applied to every token's activations; the lanes and the epilogue are the per-token dot's, so
+/// each output equals it bit for bit.
+pub(super) fn q4_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+    assert_eq!(out.len(), ys.len());
+    let mut sums = vec![[0.0f32; 8]; ys.len()];
+    let mut sumf = vec![0.0f32; ys.len()];
+    let blocks = ys.first().map_or(0, |y| y.d.len());
+    let mut nibbles = [0i32; QK_K];
+    for ib in 0..blocks {
+        let b = &row[ib * Quant::Q4K.block_bytes()..][..Quant::Q4K.block_bytes()];
+        let scales: &[u8; 12] = b[4..16].try_into().unwrap();
+        let qs = &b[16..];
+        let sub_scales: [i32; 8] = std::array::from_fn(|j| scale_min_k4(scales, j).0);
+        for (v, nibble) in nibbles.iter_mut().enumerate() {
+            *nibble = q4_nibble(qs, v);
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 0) * y.d[ib];
+            let dmin = f16_at(b, 2) * y.d[ib];
+            let mut aux32 = [0i32; 8];
+            for (j, &scale) in sub_scales.iter().enumerate() {
+                for g in 0..4 {
+                    let base = 32 * j + 8 * g;
+                    for l in 0..8 {
+                        let product = yqs[base + l] as i32 * nibbles[base + l];
+                        aux32[2 * g + l / 4] += scale * product;
+                    }
+                }
+            }
+            for (s, &a) in sums[t].iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+            let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
+            sumf[t] -= dmin * k_scales_and_mins(scales, bsums) as f32;
+        }
+    }
+    fold_dots(out, &sums, &sumf);
+}
+
 /// The Q5_K row dot; its lanes follow llama.cpp's `ggml_vec_dot_q5_K_q8_K` AVX2 kernel, one lane
 /// per four consecutive values of each 32-value sub-block.
 pub(super) fn q5_k(row: &[u8], y: &Q8K) -> f32 {
@@ -123,6 +174,47 @@ pub(super) fn q5_k(row: &[u8], y: &Q8K) -> f32 {
         sumf += s;
     }
     sumf
+}
+
+/// The Q5_K multi-token dot: the row's values and scales are unpacked once per super-block and
+/// applied to every token's activations; the lanes and the epilogue are the per-token dot's.
+pub(super) fn q5_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+    assert_eq!(out.len(), ys.len());
+    let mut sums = vec![[0.0f32; 8]; ys.len()];
+    let mut sumf = vec![0.0f32; ys.len()];
+    let blocks = ys.first().map_or(0, |y| y.d.len());
+    let mut values = [0i32; QK_K];
+    for ib in 0..blocks {
+        let b = &row[ib * Quant::Q5K.block_bytes()..][..Quant::Q5K.block_bytes()];
+        let scales: &[u8; 12] = b[4..16].try_into().unwrap();
+        let qh = &b[16..48];
+        let qs = &b[48..];
+        let sub_scales: [i32; 8] = std::array::from_fn(|j| scale_min_k4(scales, j).0);
+        for (v, value) in values.iter_mut().enumerate() {
+            *value = q5_value(qs, qh, v);
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 0) * y.d[ib];
+            let dmin = f16_at(b, 2) * y.d[ib];
+            let mut aux32 = [0i32; 8];
+            for (j, &scale) in sub_scales.iter().enumerate() {
+                for g in 0..4 {
+                    let base = 32 * j + 8 * g;
+                    for l in 0..8 {
+                        let product = yqs[base + l] as i32 * values[base + l];
+                        aux32[2 * g + l / 4] += scale * product;
+                    }
+                }
+            }
+            for (s, &a) in sums[t].iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+            let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
+            sumf[t] -= dmin * k_scales_and_mins(scales, bsums) as f32;
+        }
+    }
+    fold_dots(out, &sums, &sumf);
 }
 
 /// The Q6_K row dot; its lanes follow llama.cpp's `ggml_vec_dot_q6_K_q8_K` AVX2 kernel: lane
@@ -165,6 +257,49 @@ pub(super) fn q6_k(row: &[u8], y: &Q8K) -> f32 {
     sumf
 }
 
+/// The Q6_K multi-token dot: the row's 6-bit values and scales are unpacked once per super-block
+/// and applied to every token's activations; the lanes and the epilogue are the per-token dot's.
+pub(super) fn q6_k_dots(row: &[u8], ys: &[Q8K], out: &mut [f32]) {
+    assert_eq!(out.len(), ys.len());
+    let mut sums = vec![[0.0f32; 8]; ys.len()];
+    let sumf = vec![0.0f32; ys.len()];
+    let blocks = ys.first().map_or(0, |y| y.d.len());
+    let mut raw = [0i32; QK_K];
+    for ib in 0..blocks {
+        let b = &row[ib * Quant::Q6K.block_bytes()..][..Quant::Q6K.block_bytes()];
+        let ql = &b[0..128];
+        let qh = &b[128..192];
+        let sc = &b[192..208];
+        let scales: [i32; 16] = std::array::from_fn(|j| sc[j] as i8 as i32);
+        for (v, value) in raw.iter_mut().enumerate() {
+            *value = q6_int(ql, qh, v) + 32;
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let yqs = &y.qs[ib * QK_K..][..QK_K];
+            let d = f16_at(b, 208) * y.d[ib];
+            let bsums = &y.bsums[ib * QK_K / 16..][..QK_K / 16];
+            let mut aux32 = [0i32; 8];
+            for (j, &scale) in scales.iter().enumerate() {
+                let group = 4 * (j % 2);
+                for l in 0..16 {
+                    let v = 16 * j + l;
+                    let product = yqs[v] as i32 * raw[v];
+                    aux32[group + l / 4] += scale * product;
+                }
+            }
+            for (k, lane) in aux32.iter_mut().enumerate() {
+                let offset = scales[2 * k] * bsums[2 * k] as i32
+                    + scales[2 * k + 1] * bsums[2 * k + 1] as i32;
+                *lane -= 32 * offset;
+            }
+            for (s, &a) in sums[t].iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+        }
+    }
+    fold_dots(out, &sums, &sumf);
+}
+
 /// The Q8_0 row dot; its lanes follow llama.cpp's `ggml_vec_dot_q8_0_q8_0` AVX2 kernel: one lane
 /// per four consecutive values of each 32-value block, accumulated across the blocks.
 pub(super) fn q8_0(row: &[u8], y: &Q8_0Activations) -> f32 {
@@ -188,6 +323,34 @@ pub(super) fn q8_0(row: &[u8], y: &Q8_0Activations) -> f32 {
     sumf
 }
 
+/// The Q8_0 multi-token dot: the row's weights are unpacked once per block and applied to every
+/// token's activations; the lanes and the epilogue are the per-token dot's.
+pub(super) fn q8_0_dots(row: &[u8], ys: &[Q8_0Activations], out: &mut [f32]) {
+    assert_eq!(out.len(), ys.len());
+    let mut sums = vec![[0.0f32; 8]; ys.len()];
+    let sumf = vec![0.0f32; ys.len()];
+    let blocks = ys.first().map_or(0, |y| y.d.len());
+    let mut weights = [0i32; QK8_0];
+    for ib in 0..blocks {
+        let b = &row[ib * Quant::Q8_0.block_bytes()..][..Quant::Q8_0.block_bytes()];
+        let d_row = f16_at(b, 0);
+        for (j, weight) in weights.iter_mut().enumerate() {
+            *weight = (b[2 + j] as i8) as i32;
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let d = d_row * y.d[ib].to_f32();
+            let mut aux32 = [0i32; 8];
+            for j in 0..QK8_0 {
+                aux32[j / 4] += weights[j] * y.qs[ib * QK8_0 + j] as i32;
+            }
+            for (s, &a) in sums[t].iter_mut().zip(&aux32) {
+                *s += d * a as f32;
+            }
+        }
+    }
+    fold_dots(out, &sums, &sumf);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +360,158 @@ mod tests {
     use crate::kernels::fixtures::q6_k_block;
     use crate::kernels::matmul::rows::quantize_q8_0;
     use crate::kernels::matmul::rows::quantize_q8_k;
+    use crate::sampling::Rng;
+
+    fn byte(rng: &mut Rng) -> u8 {
+        (rng.next_f64() * 256.0) as u8
+    }
+
+    fn value(rng: &mut Rng) -> f32 {
+        ((rng.next_f64() * 2.0 - 1.0) * 3.0) as f32
+    }
+
+    fn activations(rng: &mut Rng, blocks: usize) -> Q8K {
+        let x: Vec<f32> = (0..blocks * QK_K).map(|_| value(rng)).collect();
+        quantize_q8_k(&x)
+    }
+
+    fn q4_k_row(rng: &mut Rng, blocks: usize, scales: u8, d: f32, dmin: f32) -> Vec<u8> {
+        let mut row = Vec::new();
+        for _ in 0..blocks {
+            row.extend_from_slice(&f16_bytes(d));
+            row.extend_from_slice(&f16_bytes(dmin));
+            row.extend((0..12).map(|_| scales).collect::<Vec<u8>>());
+            row.extend((0..128).map(|_| byte(rng)).collect::<Vec<u8>>());
+        }
+        row
+    }
+
+    fn q5_k_row(rng: &mut Rng, blocks: usize, scales: u8, d: f32, dmin: f32) -> Vec<u8> {
+        let mut row = Vec::new();
+        for _ in 0..blocks {
+            row.extend_from_slice(&f16_bytes(d));
+            row.extend_from_slice(&f16_bytes(dmin));
+            row.extend((0..12).map(|_| scales).collect::<Vec<u8>>());
+            row.extend((0..32).map(|_| byte(rng)).collect::<Vec<u8>>());
+            row.extend((0..128).map(|_| byte(rng)).collect::<Vec<u8>>());
+        }
+        row
+    }
+
+    fn q6_k_row(rng: &mut Rng, blocks: usize, d: f32) -> Vec<u8> {
+        let mut row = Vec::new();
+        for _ in 0..blocks {
+            row.extend((0..192).map(|_| byte(rng)).collect::<Vec<u8>>());
+            row.extend((0..16).map(|_| byte(rng)).collect::<Vec<u8>>());
+            row.extend_from_slice(&f16_bytes(d));
+        }
+        row
+    }
+
+    fn q8_0_row(rng: &mut Rng, blocks: usize, d: f32) -> Vec<u8> {
+        let mut row = Vec::new();
+        for _ in 0..blocks {
+            row.extend_from_slice(&f16_bytes(d));
+            row.extend((0..32).map(|_| byte(rng)).collect::<Vec<u8>>());
+        }
+        row
+    }
+
+    const TOKEN_COUNTS: [usize; 7] = [2, 3, 7, 8, 9, 33, 425];
+    const BLOCK_COUNTS: [usize; 3] = [4, 6, 12];
+
+    #[test]
+    fn q4_k_dots_equal_the_per_token_dots() {
+        for blocks in BLOCK_COUNTS {
+            let mut rng = Rng::new(101 + blocks as u64);
+            let scales = byte(&mut rng);
+            let d = value(&mut rng);
+            let dmin = value(&mut rng);
+            let row = q4_k_row(&mut rng, blocks, scales, d, dmin);
+            for tokens in TOKEN_COUNTS {
+                let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
+                let mut multi = vec![0.0f32; tokens];
+                q4_k_dots(&row, &ys, &mut multi);
+                for (t, y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        multi[t].to_bits(),
+                        q4_k(&row, y).to_bits(),
+                        "blocks {blocks} tokens {tokens} token {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q5_k_dots_equal_the_per_token_dots() {
+        for blocks in BLOCK_COUNTS {
+            let mut rng = Rng::new(202 + blocks as u64);
+            let scales = byte(&mut rng);
+            let d = value(&mut rng);
+            let dmin = value(&mut rng);
+            let row = q5_k_row(&mut rng, blocks, scales, d, dmin);
+            for tokens in TOKEN_COUNTS {
+                let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
+                let mut multi = vec![0.0f32; tokens];
+                q5_k_dots(&row, &ys, &mut multi);
+                for (t, y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        multi[t].to_bits(),
+                        q5_k(&row, y).to_bits(),
+                        "blocks {blocks} tokens {tokens} token {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q6_k_dots_equal_the_per_token_dots() {
+        for blocks in BLOCK_COUNTS {
+            let mut rng = Rng::new(303 + blocks as u64);
+            let d = value(&mut rng);
+            let row = q6_k_row(&mut rng, blocks, d);
+            for tokens in TOKEN_COUNTS {
+                let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
+                let mut multi = vec![0.0f32; tokens];
+                q6_k_dots(&row, &ys, &mut multi);
+                for (t, y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        multi[t].to_bits(),
+                        q6_k(&row, y).to_bits(),
+                        "blocks {blocks} tokens {tokens} token {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_0_dots_equal_the_per_token_dots() {
+        for blocks in BLOCK_COUNTS {
+            let mut rng = Rng::new(404 + blocks as u64);
+            let d = value(&mut rng);
+            let row = q8_0_row(&mut rng, blocks, d);
+            for tokens in TOKEN_COUNTS {
+                let ys: Vec<Q8_0Activations> = (0..tokens)
+                    .map(|_| {
+                        let x: Vec<f32> = (0..blocks * QK8_0).map(|_| value(&mut rng)).collect();
+                        quantize_q8_0(&x)
+                    })
+                    .collect();
+                let mut multi = vec![0.0f32; tokens];
+                q8_0_dots(&row, &ys, &mut multi);
+                for (t, y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        multi[t].to_bits(),
+                        q8_0(&row, y).to_bits(),
+                        "blocks {blocks} tokens {tokens} token {t}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn dots_q4_k_against_dequantized_values() {
