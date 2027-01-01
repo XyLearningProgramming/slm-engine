@@ -230,11 +230,11 @@ impl RecurrentStateManager {
                 .is_some_and(|c| c.owner.is_none());
         let owner = (!shared).then_some(sequence.request_id);
         if !shared
-            && let Some(old) = sequence.replaceable_checkpoint.replace(hash)
+            && let Some(old) = sequence.replaceable_checkpoint.take()
             && let Some(previous) = self.checkpoints.get(&old)
             && previous.owner == owner
         {
-            if previous.before_tail && kind == Boundary::Latest {
+            if previous.before_tail && kind == Boundary::Latest && self.fallback != Some(hash) {
                 self.checkpoint_order.retain(|&h| h != old);
                 if let Some(stale) = self.fallback.replace(old) {
                     self.drop_checkpoint(pool, stale);
@@ -242,6 +242,14 @@ impl RecurrentStateManager {
             } else {
                 self.drop_checkpoint(pool, old);
             }
+        }
+        if !shared {
+            // A sibling admitted earlier may catch up to the same fallback. Its next
+            // boundary must not retire the pool's copy. A learned junction can promote it.
+            if self.fallback == Some(hash) {
+                return;
+            }
+            sequence.replaceable_checkpoint = Some(hash);
         }
         self.drop_checkpoint(pool, hash);
         let mut pages = Vec::with_capacity(sequence.state.len());

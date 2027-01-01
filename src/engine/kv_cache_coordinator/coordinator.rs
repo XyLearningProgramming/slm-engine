@@ -766,6 +766,45 @@ mod tests {
     }
 
     #[test]
+    fn a_lagging_sibling_cannot_retire_the_fallback_by_crossing_it() {
+        let (_, mut cache) =
+            KVCacheCoordinator::new(&[kv(), state()], &shared(256), false).unwrap();
+        let sibling = |id: u64| {
+            let mut prompt = vec![1; 384];
+            prompt[320] = id as u32;
+            let mut seq = Sequence::new(id, prompt, SamplingParams::default(), Rng::new(0));
+            seq.set_block_size(4);
+            seq
+        };
+        let advance = |cache: &mut KVCacheCoordinator, seq: &mut Sequence| {
+            let start = seq.num_computed_tokens;
+            assert!(cache.prepare_step(seq, 128));
+            seq.steps += 1;
+            seq.num_computed_tokens += 128;
+            cache.cache_blocks(seq, start..start + 128, seq.steps);
+        };
+
+        let mut first = sibling(1);
+        assert!(cache.admit(&mut first, Vec::new(), 0));
+        advance(&mut cache, &mut first);
+        let mut other = sibling(2);
+        let (hits, tokens, _) = cache.get_computed_blocks(&other);
+        assert_eq!(tokens, 128);
+        assert!(cache.admit(&mut other, hits, 0));
+
+        // The leader leaves a fallback at 256. The sibling later publishes that same
+        // boundary as an ordinary step and then moves into its own private suffix.
+        for seq in [&mut first, &mut other] {
+            advance(&mut cache, seq);
+            advance(&mut cache, seq);
+            cache.free_sequence(seq);
+        }
+        let (_, tokens, junction) = cache.get_computed_blocks(&sibling(3));
+        assert_eq!((tokens, junction), (256, 320));
+        assert_eq!(cache.usage(), 0.0);
+    }
+
+    #[test]
     fn only_one_fallback_survives_and_it_leaves_before_an_older_shared_junction() {
         let (_, mut cache) = KVCacheCoordinator::new(&[kv(), state()], &shared(16), false).unwrap();
         let mut learned = with_pages(&mut cache, 0);
