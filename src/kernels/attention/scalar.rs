@@ -106,7 +106,31 @@ impl CacheValues for Q4 {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe { super::avx2::attend_q4(out, q, cache, kv, block_table, end, scale, work) }
+                unsafe {
+                    if out.len() == 4 * cache.layout.head_dim {
+                        super::avx2::attend_q4::<4>(
+                            out,
+                            q,
+                            cache,
+                            kv,
+                            block_table,
+                            end,
+                            scale,
+                            work,
+                        )
+                    } else {
+                        super::avx2::attend_q4::<1>(
+                            out,
+                            q,
+                            cache,
+                            kv,
+                            block_table,
+                            end,
+                            scale,
+                            work,
+                        )
+                    }
+                }
             }
             _ => attend_q4(out, q, cache, kv, block_table, end, scale, work),
         }
@@ -330,26 +354,41 @@ pub fn attention(
         cache.layout.n_kv_heads
     );
     let scale = 1.0 / (hd as f32).sqrt();
-    // One head of one query token is a unit: each piece writes its own span of the output and
-    // works in its thread's scratch buffer.
-    let blocks = tokens * n_heads;
-    for_pieces(pieces(blocks, 1), blocks, hd, out, |_, start, end, span| {
+    // Share each Q4 unpack across the four query heads of a KV head. Decode keeps the
+    // finer head split so a single token can still occupy every worker.
+    let together = if tokens >= 4
+        && group == 4
+        && cache.layout.format == CacheFormat::Q4
+        && matches!(isa(), crate::kernels::Isa::Avx2)
+    {
+        4
+    } else {
+        1
+    };
+    let width = together * hd;
+    let blocks = tokens * (n_heads / together);
+    let mut by = pieces(blocks, 1);
+    // A fresh prompt's last query reads the whole chunk. Let earlier pieces take more work.
+    if tokens >= 32 && by > 1 {
+        by = by.max(crate::kernels::count() * 8);
+    }
+    for_pieces(by, blocks, width, out, |_, start, end, span| {
         WORK.with_borrow_mut(|scratch| {
-            if scratch.len() < 2 * hd {
-                scratch.resize(2 * hd, 0.0);
+            if scratch.len() < 2 * width {
+                scratch.resize(2 * width, 0.0);
             }
-            let work = &mut scratch[..2 * hd];
+            let work = &mut scratch[..2 * width];
             for block in start..end {
-                let (i, h) = (block / n_heads, block % n_heads);
+                let (i, h) = (block * together / n_heads, block * together % n_heads);
                 let b = query_start_loc.partition_point(|&start| start as usize <= i) - 1;
                 let end = seq_lens[b] as usize - (query_start_loc[b + 1] as usize - i);
                 let block_table = &block_tables[b * stride..][..stride];
-                let row = block * hd;
-                let output = &mut span[(block - start) * hd..][..hd];
+                let row = block * width;
+                let output = &mut span[(block - start) * width..][..width];
                 match cache.layout.format {
                     CacheFormat::F16 => F16::attend(
                         output,
-                        &q[row * 2..row * 2 + 2 * hd],
+                        &q[row * 2..row * 2 + 2 * width],
                         cache,
                         h / group,
                         block_table,
@@ -359,7 +398,7 @@ pub fn attention(
                     ),
                     CacheFormat::Q4 => Q4::attend(
                         output,
-                        &q[row * 2..row * 2 + 2 * hd],
+                        &q[row * 2..row * 2 + 2 * width],
                         cache,
                         h / group,
                         block_table,
