@@ -8,7 +8,7 @@ description = "The benchmark's HTTP face for slm-engine: the library stays serve
 [workspace]
 
 [dependencies]
-slm-engine = { path = "../.." }
+slm-engine = { features = ["chat"], path = "../.." }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

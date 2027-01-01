@@ -2,8 +2,8 @@
 //! same streaming `/v1/chat/completions` that llama.cpp and vLLM serve, plus `/health` and `/metrics`, so the
 //! harness measures the engine under the pod's limits like the other servers.
 //!
-//! The chat template is Qwen's (the model the engine targets). The counters on `/metrics` are the adapter's own
-//! accounting of the engine's outputs, named `slm_bench_*`, until the engine's metrics module lands.
+//! The adapter uses the model's GGUF chat template. Its `slm_bench_*` counters track the
+//! prompt and output tokens observed at the serving boundary.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +17,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use slm_engine::chat::{ChatOptions, ChatTemplate};
 use slm_engine::config::{Config, cgroup_memory_limit};
 use slm_engine::engine::AsyncLLM;
 use slm_engine::gguf::Gguf;
@@ -76,21 +77,31 @@ struct Counters {
 }
 
 struct App {
+    template: ChatTemplate,
     engine: Mutex<AsyncLLM>,
     counters: Counters,
     memory: slm_engine::engine::MemoryUsage,
     kernels: &'static str,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Message {
     role: String,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatTemplateKwargs {
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct ChatRequest {
     messages: Vec<Message>,
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     temperature: f32,
     #[serde(default = "default_max_tokens")]
@@ -103,6 +114,19 @@ struct ChatRequest {
     stream_options: StreamOptions,
 }
 
+impl ChatRequest {
+    fn prompt(&self, template: &ChatTemplate) -> slm_engine::Result<String> {
+        let options = ChatOptions {
+            enable_thinking: self
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|kwargs| kwargs.enable_thinking),
+            ..ChatOptions::default()
+        };
+        template.render(&self.messages, options)
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct StreamOptions {
     #[serde(default)]
@@ -111,18 +135,6 @@ struct StreamOptions {
 
 fn default_max_tokens() -> u32 {
     16
-}
-
-fn chat_prompt(messages: &[Message]) -> String {
-    let mut prompt = String::new();
-    for message in messages {
-        prompt.push_str(&format!(
-            "<|im_start|>{}\n{}<|im_end|>\n",
-            message.role, message.content
-        ));
-    }
-    prompt.push_str("<|im_start|>assistant\n");
-    prompt
 }
 
 #[tokio::main]
@@ -139,6 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = hub::model_path(&args.model)?;
     let gguf = Gguf::open(&path)?;
+    let template = ChatTemplate::from_gguf(&gguf)?;
     let weights = Weights::from_gguf(&gguf)?;
     let model = models::from_config(models::ModelConfig::from_gguf(&gguf)?, &weights)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
@@ -164,6 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved.num_threads
     );
     let app = Arc::new(App {
+        template,
         engine: Mutex::new(engine),
         counters: Counters::default(),
         memory,
@@ -205,7 +219,10 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
 }
 
 async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> Response {
-    let prompt = chat_prompt(&request.messages);
+    let prompt = match request.prompt(&app.template) {
+        Ok(prompt) => prompt,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
     let params = SamplingParams {
         temperature: request.temperature,
         max_tokens: request.max_tokens,
@@ -332,6 +349,29 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_settings_only_accept_the_supported_thinking_option() {
+        let body = json!({"messages": [{"role": "user", "content": "hello"}]});
+        let request: ChatRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(request.chat_template_kwargs.is_none());
+        assert_eq!(
+            serde_json::to_value(request.messages).unwrap(),
+            body["messages"]
+        );
+        for thinking in [false, true] {
+            let mut body = body.clone();
+            body["chat_template_kwargs"] = json!({"enable_thinking":thinking});
+            let request: ChatRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                request.chat_template_kwargs.unwrap().enable_thinking,
+                Some(thinking)
+            );
+        }
+        let mut bad = body;
+        bad["chat_template_kwargs"] = json!({"enable_thinking": "false"});
+        assert!(serde_json::from_value::<ChatRequest>(bad).is_err());
+    }
 
     #[test]
     fn one_gib_is_only_a_fallback_outside_a_limited_cgroup() {

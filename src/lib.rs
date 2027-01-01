@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+#[cfg(feature = "chat")]
+pub mod chat;
 pub mod config;
 pub mod engine;
 pub mod error;

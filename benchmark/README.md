@@ -70,6 +70,12 @@ Each scenario drops the Docker VM's page cache, starts a fresh container, waits 
 | Memory after load, peak | cgroup `memory.current` right after `/health`, and the larger of the sampled maximum and `memory.peak` |
 | Load | container start to `/health` |
 
+### Chat formatting
+
+The speed harness sends the same message text and `chat_template_kwargs: {"enable_thinking": false}` to slm-engine, llama.cpp and vLLM. Each server applies its model's chat template. The Rust adapter compiles the GGUF template once at startup and renders each text conversation before admission. A template rejection returns HTTP 400 and leaves the inference queue untouched. The adapter streams the generated text without a separate reasoning parser.
+
+New `scenarios.jsonl` entries and summaries record the thinking setting. Older runs are retained as measured speed baselines. Their prompt framing varied across servers, including a hand-written ChatML prefix for the Rust adapter. Check actual input token counts before comparing them with a new run. Prefix lengths describe the source text, while request counts include the template and suffix.
+
 The adapter includes the cache format in its startup line and reports reused tokens in `usage.prompt_tokens_details.cached_tokens`. The report shows median TTFT and mean reused tokens per request for each wave in `summary.md` and `waves.csv`. Wave 1 is cold, wave 2 is the first chance to reuse a prefix, and wave 3 can use a learned junction. A prompt that fits in one prefill chunk can have zero hits on wave 2. Missing counters appear as unknown.
 
 Cache reuse is read from the servers: llama.cpp reports `timings.cache_n` and `prompt_n` per request (tokens reused, tokens read again); vLLM reports `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total`, read per wave. A client never guesses.

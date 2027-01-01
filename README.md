@@ -6,6 +6,34 @@ CPU-only Rust inference library for small language models, structured like vLLM 
 - **CPU**: AMD EPYC-Genoa, 2 cores in the pod, 256-bit AVX2 + FMA; no AVX-512 or VNNI.
 - **Details**: see [AGENTS.md](AGENTS.md).
 
+## Chat and raw prompts
+
+Use `slm chat` for a user message. It applies the model's Jinja template from `tokenizer.chat_template` before generation. Use `slm generate` for a raw completion or a prompt you already formatted.
+
+```sh
+slm chat model.gguf --system "Answer briefly." --prompt "What is 2 + 2?"
+slm chat model.gguf --prompt "What is 2 + 2?" --enable-thinking false
+slm generate model.gguf --prompt "The capital of France is"
+```
+
+For Rust callers, enable the optional `chat` feature on `slm-engine`. Build one renderer alongside the tokenizer before dropping the GGUF header. Pass the result of `render` directly to `AsyncLLM`. The engine tokenizes it once, including the special tokens supplied by the template.
+
+```rust
+use slm_engine::chat::{ChatOptions, ChatTemplate};
+
+let template = ChatTemplate::from_gguf(&gguf)?;
+let messages = [
+    serde_json::json!({"role": "system", "content": "Answer briefly."}),
+    serde_json::json!({"role": "user", "content": "What is 2 + 2?"}),
+];
+let prompt = template.render(&messages, ChatOptions::default())?;
+let answer = engine.generate_all(&prompt, params)?;
+```
+
+Messages can be any serializable type with the fields the model expects. The default adds the assistant generation prompt and leaves thinking to the model template. The pinned Qwen3.5 GGUF starts with thinking disabled unless you set `enable_thinking` to `Some(true)`. Pass `add_generation_prompt: false` to format history alone. Tool definitions, if supplied, are template data. The caller handles execution and output parsing.
+
+Chat requires a compatible, nonempty Jinja template in the GGUF. Template errors are returned to the caller. Applications that only use raw prompts can leave the feature disabled.
+
 ## Attention cache precision
 
 Q4 is the default for Qwen3.5. Each group of 16 keys or values uses 10 bytes. This increases the number of tokens the cache pool can hold within the same memory budget. The model weights and recurrent state keep their own formats.

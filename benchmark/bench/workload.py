@@ -16,6 +16,9 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from .servers import COUNTERS
 
+# Use the model template and the same reasoning policy on each Qwen server.
+CHAT_TEMPLATE_KWARGS = {"enable_thinking": False}
+
 
 def scrape(base: str) -> dict[str, float]:
     """Every counter and gauge of the server's /metrics, summed over labels; histogram sums and counts stay separate."""
@@ -41,6 +44,7 @@ async def chat(client: httpx.AsyncClient, base: str, model: str, framework: str,
     body = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
+        "chat_template_kwargs": CHAT_TEMPLATE_KWARGS,
         "temperature": 0,
         "max_tokens": max_tokens,
         "stream": True,

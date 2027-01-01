@@ -20,6 +20,7 @@ from .mlflow_log import index
 from .plot import plot
 from .report import write_summary
 from .servers import Server, servers
+from .workload import CHAT_TEMPLATE_KWARGS
 
 HERE = Path(__file__).resolve().parent.parent
 CACHE = Path.home() / ".cache" / "slm-bench"
@@ -91,7 +92,7 @@ async def probe(args):
     runner = DockerRunner(args.cpus, args.memory)
     server = all_servers["llamacpp-qwen35"]
     base = f"http://127.0.0.1:{server.port}"
-    findings = {}
+    findings = {"chat_template_kwargs": CHAT_TEMPLATE_KWARGS}
     for kv in ("q8_0", "q4_0"):
         from dataclasses import replace
 
@@ -115,7 +116,14 @@ async def probe(args):
         toks = httpx.post(f"{base}/tokenize", json={"content": "Hello, world!", "add_special": False}).json()
         back = httpx.post(f"{base}/detokenize", json={"tokens": toks["tokens"]}).json()
         findings["tokenize_roundtrip"] = {"tokens": toks, "content": back}
-        body = {"model": server.model_name, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8, "stream": False, "cache_prompt": True}
+        body = {
+            "model": server.model_name,
+            "messages": [{"role": "user", "content": "Say hi."}],
+            "chat_template_kwargs": CHAT_TEMPLATE_KWARGS,
+            "max_tokens": 8,
+            "stream": False,
+            "cache_prompt": True,
+        }
         r = httpx.post(f"{base}/v1/chat/completions", json=body, timeout=600)
         findings["chat_nonstream_keys"] = sorted(r.json().keys())
         findings["chat_usage"] = r.json().get("usage")

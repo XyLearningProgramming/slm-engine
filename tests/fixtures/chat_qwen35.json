@@ -1,0 +1,32 @@
+[
+  {
+    "messages": [{"role": "user", "content": "  What is 2+2?  "}],
+    "enable_thinking": false,
+    "prompt": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "tokens": [248045, 846, 198, 3710, 369, 220, 17, 10, 17, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+  },
+  {
+    "messages": [{"role": "user", "content": "  What is 2+2?  "}],
+    "enable_thinking": true,
+    "prompt": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "tokens": [248045, 846, 198, 3710, 369, 220, 17, 10, 17, 30, 248046, 198, 248045, 74455, 198, 248068, 198]
+  },
+  {
+    "messages": [{"role": "system", "content": "  Keep it brief.  "}, {"role": "user", "content": "  Say hi!  "}],
+    "enable_thinking": false,
+    "prompt": "<|im_start|>system\nKeep it brief.<|im_end|>\n<|im_start|>user\nSay hi!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "tokens": [248045, 8678, 198, 18844, 424, 9522, 13, 248046, 198, 248045, 846, 198, 44240, 15131, 0, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+  },
+  {
+    "messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "<think>secret</think>\n\nHi!"}, {"role": "user", "content": "  你好\nnext  "}],
+    "enable_thinking": false,
+    "prompt": "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHi!<|im_end|>\n<|im_start|>user\n你好\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "tokens": [248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 12675, 0, 248046, 198, 248045, 846, 198, 109266, 198, 3480, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+  },
+  {
+    "messages": [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Who are you?"}, {"role": "assistant", "content": "I am helpful."}, {"role": "user", "content": "How?"}],
+    "enable_thinking": false,
+    "prompt": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nWho are you?<|im_end|>\n<|im_start|>assistant\nI am helpful.<|im_end|>\n<|im_start|>user\nHow?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "tokens": [248045, 8678, 198, 2523, 513, 10631, 13, 248046, 198, 248045, 846, 198, 14749, 513, 488, 30, 248046, 198, 248045, 74455, 198, 40, 1044, 10631, 13, 248046, 198, 248045, 846, 198, 4199, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+  }
+]
