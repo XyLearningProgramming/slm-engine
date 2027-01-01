@@ -33,9 +33,4 @@ jobs:
           key: huggingface-hub
 
       - name: Test
-        run: cargo test --release --workspace --all-features
-
-      - name: Chat benchmark adapter
-        run: cargo test --locked --manifest-path benchmark/server/Cargo.toml
-        env:
-          CARGO_TARGET_DIR: target
+        run: cargo test --release

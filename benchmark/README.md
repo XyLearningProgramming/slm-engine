@@ -8,6 +8,7 @@ Benchmarks of the two existing CPU servers on the model this engine targets (Qwe
 cd benchmark
 uv sync
 uv run python -m unittest discover -s tests  # benchmark accounting, no containers needed
+cargo test --locked --manifest-path server/Cargo.toml  # adapter, including the pinned GGUF prompt fixtures
 uv run slm-bench prepare            # model files into the Docker volume (Qwen3.5-0.8B and Qwen3-0.6B Q4_K_M GGUF)
 uv run slm-bench prepare --safetensors   # Qwen3-0.6B safetensors, for vLLM
 uv run slm-bench corpus && uv run slm-bench prompts   # once: corpus and prompts cut to exact token counts
@@ -72,7 +73,7 @@ Each scenario drops the Docker VM's page cache, starts a fresh container, waits 
 
 ### Chat formatting
 
-The speed harness sends the same message text and `chat_template_kwargs: {"enable_thinking": false}` to slm-engine, llama.cpp and vLLM. Each server applies its model's chat template. The Rust adapter compiles the GGUF template once at startup and renders each text conversation before admission. A template rejection returns HTTP 400 and leaves the inference queue untouched. The adapter streams the generated text without a separate reasoning parser.
+The speed harness sends the same message text and `chat_template_kwargs: {"enable_thinking": false}` to slm-engine, llama.cpp and vLLM. Each server applies its model's chat template. The Rust adapter uses MiniJinja to compile `tokenizer.chat_template` once at startup. It renders each text conversation before admission, just as vLLM renders the conversation before handing it to the engine. The library receives a raw prompt and has no template dependency. A template rejection returns HTTP 400 and leaves the inference queue untouched. The adapter streams the generated text without a separate reasoning parser.
 
 New `scenarios.jsonl` entries and summaries record the thinking setting. Older runs are retained as measured speed baselines. Their prompt framing varied across servers, including a hand-written ChatML prefix for the Rust adapter. Check actual input token counts before comparing them with a new run. Prefix lengths describe the source text, while request counts include the template and suffix.
 

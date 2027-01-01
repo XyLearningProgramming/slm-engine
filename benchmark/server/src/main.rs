@@ -17,9 +17,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
+use minijinja::{Environment, ErrorKind, Value, context};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use slm_engine::chat::{ChatOptions, ChatTemplate};
 use slm_engine::config::{Config, cgroup_memory_limit};
 use slm_engine::engine::AsyncLLM;
 use slm_engine::gguf::Gguf;
@@ -77,7 +79,7 @@ struct Counters {
 }
 
 struct App {
-    template: ChatTemplate,
+    template: Environment<'static>,
     engine: Mutex<AsyncLLM>,
     counters: Counters,
     memory: slm_engine::engine::MemoryUsage,
@@ -114,16 +116,50 @@ struct ChatRequest {
     stream_options: StreamOptions,
 }
 
+const TEMPLATE: &str = "tokenizer.chat_template";
+
+fn chat_template(gguf: &Gguf) -> Result<Environment<'static>, Box<dyn std::error::Error>> {
+    let source = gguf.string(TEMPLATE)?;
+    if source.trim().is_empty() {
+        return Err("empty tokenizer.chat_template".into());
+    }
+    // Qwen uses Jinja whitespace trimming, Python string methods and raise_exception.
+    let mut env = Environment::new();
+    env.set_syntax(
+        SyntaxConfig::builder()
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()?,
+    );
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function(
+        "raise_exception",
+        |message: String| -> Result<(), minijinja::Error> {
+            Err(minijinja::Error::new(ErrorKind::InvalidOperation, message))
+        },
+    );
+    env.set_fuel(Some(500_000));
+    env.add_template_owned(TEMPLATE, source.to_owned())?;
+    Ok(env)
+}
+
 impl ChatRequest {
-    fn prompt(&self, template: &ChatTemplate) -> slm_engine::Result<String> {
-        let options = ChatOptions {
-            enable_thinking: self
-                .chat_template_kwargs
-                .as_ref()
-                .and_then(|kwargs| kwargs.enable_thinking),
-            ..ChatOptions::default()
-        };
-        template.render(&self.messages, options)
+    fn prompt(&self, env: &Environment<'_>) -> Result<String, minijinja::Error> {
+        if self.messages.is_empty() {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                "chat requires at least one message",
+            ));
+        }
+        let thinking = self
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.enable_thinking);
+        env.get_template(TEMPLATE)?.render(context! {
+            messages => Serde(&self.messages),
+            add_generation_prompt => true,
+            enable_thinking => thinking.map_or(Value::UNDEFINED, Value::from),
+        })
     }
 }
 
@@ -151,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = hub::model_path(&args.model)?;
     let gguf = Gguf::open(&path)?;
-    let template = ChatTemplate::from_gguf(&gguf)?;
+    let template = chat_template(&gguf)?;
     let weights = Weights::from_gguf(&gguf)?;
     let model = models::from_config(models::ModelConfig::from_gguf(&gguf)?, &weights)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
@@ -349,6 +385,40 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Captured with llama.cpp b13880 /apply-template and /tokenize on the pinned GGUF.
+    #[test]
+    fn chat_prompts_and_token_ids_match_llama_cpp() {
+        let path = hub::model_path(models::qwen35::MODEL_QWEN3_5_0_8B).unwrap();
+        let gguf = Gguf::open(path).unwrap();
+        let env = chat_template(&gguf).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        drop(gguf);
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/chat_qwen35.json")).unwrap();
+        for case in cases {
+            let mut request: ChatRequest = serde_json::from_value(json!({
+                "messages": case["messages"],
+                "chat_template_kwargs": {"enable_thinking":case["enable_thinking"]},
+            }))
+            .unwrap();
+            let prompt = request.prompt(&env).unwrap();
+            assert_eq!(prompt, case["prompt"]);
+            assert_eq!(json!(tokenizer.encode(&prompt).unwrap()), case["tokens"]);
+            if case["enable_thinking"] == false {
+                request.chat_template_kwargs = None;
+                assert_eq!(request.prompt(&env).unwrap(), prompt);
+            }
+        }
+        for messages in [
+            json!([]),
+            json!([{"role":"user","content":"hi"},{"role":"system","content":"late"}]),
+        ] {
+            let request: ChatRequest =
+                serde_json::from_value(json!({"messages":messages})).unwrap();
+            assert!(request.prompt(&env).is_err());
+        }
+    }
 
     #[test]
     fn chat_settings_only_accept_the_supported_thinking_option() {

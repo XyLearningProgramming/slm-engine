@@ -17,17 +17,10 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/XyLearningProgramming/slm-engine"
 
-[features]
-chat = ["dep:minijinja", "dep:minijinja-contrib", "dep:serde", "dep:serde_json"]
-
 [dependencies]
 half = { version = "2", default-features = false }
 log = { version = "0.4", features = ["std"] }
 memmap2 = "0.9"
-minijinja = { version = "3.1", optional = true, default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "loop_controls", "json", "serde", "fuel"] }
-minijinja-contrib = { version = "3.1", optional = true, features = ["pycompat"] }
-serde = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
 sha2 = "0.10"
 tempfile = "3"
 tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "regex"] }

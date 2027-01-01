@@ -26,7 +26,6 @@ slm-engine/
 │   ├── gguf.rs                 # GGUF metadata and tensor headers
 │   ├── hub.rs                  # Hugging Face cache and download
 │   ├── tokenizer.rs            # Tokenizer from GGUF metadata; the table of splitting rules
-│   ├── chat.rs                 # optional ChatTemplate and ChatOptions for GGUF chat prompts
 │   ├── weights.rs              # memory-mapped tensors, Quant
 │   ├── models.rs               # Model trait, ModelConfig, from_config
 │   ├── models/
@@ -58,12 +57,11 @@ slm-engine/
 │   │   ├── model_runner.rs         # ModelRunner on the executor thread: Batch, execute and sample
 │   │   └── output_processor.rs     # step outputs to request outputs; the per-request collector
 ├── slm-cli/
-│   └── src/main.rs             # slm generate for raw completion, slm chat for a user message
+│   └── src/main.rs             # test CLI: slm generate <model> --prompt <text> --max-tokens <n>
 └── tests/
     ├── common/                 # helpers shared by the integration tests
     ├── fixtures/               # llama.cpp's tokens and answers, and its tokenizer output
     ├── generation.rs           # the next token matches llama.cpp's
-    ├── chat.rs                 # rendered prompts and IDs match llama.cpp with thinking on and off
     ├── tokenizer.rs            # the tokenizer matches llama.cpp's
     ├── qwen35_config.rs        # the Qwen3.5 config read from the file
     ├── batching.rs             # chunked and mixed steps equal one-token steps
@@ -163,9 +161,7 @@ Conventions:
 
 ### Files and tokenizer
 - A model file is a local GGUF path, used as it is, or `owner/repo:file.gguf` or `owner/repo@commit:file.gguf`, downloaded once into the Hugging Face cache and reused. Tests use `models::qwen35::MODEL_QWEN3_5_0_8B`, pinned to one commit.
-- `Tokenizer::from_gguf` builds a byte-level BPE tokenizer (`encode`, `decode`) from the file's tokenizer metadata and the splitting rule named in `tokenizer.ggml.pre`; `tokenizer.rs` keeps the table of rules (`qwen35` only), because the GGUF stores the rule's name and not the rule.
-- Chat rendering stays with the caller. Like vLLM v1's `vllm/renderers/hf.py` and `vllm/renderers/params.py`, prepare structured messages before inference. The optional `chat` feature offers `chat::ChatTemplate::from_gguf`. It compiles the GGUF's `tokenizer.chat_template` once using MiniJinja with Python string methods and a per-render work limit. Only the template and special-token strings survive the header. We have no Python tokenizer dependency or implicit ChatML fallback. A missing or invalid template fails chat. Raw `AsyncLLM` requests and `slm generate` require no template.
-- `ChatTemplate::render` takes serializable messages and `ChatOptions`. The default requests a new assistant turn and leaves `enable_thinking` undefined. Pass the rendered prompt directly to the engine for tokenization once. `slm chat` and the benchmark adapter share this renderer. The speed harness sends `chat_template_kwargs.enable_thinking=false` to every Qwen server and records it for new runs. Historical results retain their original prompt formatting and timing measurements.
+- `Tokenizer::from_gguf` builds a byte-level BPE tokenizer (`encode`, `decode`) from the file's tokenizer metadata and the splitting rule named in `tokenizer.ggml.pre`; `tokenizer.rs` keeps the table of rules (`qwen35` only), because the GGUF stores the rule's name and not the rule. Chat templates are rendered by the caller.
 
 ## Working process
 
