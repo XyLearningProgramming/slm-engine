@@ -165,23 +165,25 @@ pub(super) unsafe fn q4_k_dots(row: &[u8], ys: &[Q8K], packed: &[i8], out: &mut 
                 let q4bits = _mm256_loadu_si256(b[16 + 32 * j..].as_ptr() as *const __m256i);
                 let q4l = _mm256_and_si256(q4bits, m4);
                 let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
-                for &(q4, scale, base) in &[(q4l, scale_l, 0usize), (q4h, scale_h, 32)] {
-                    // The broadcast weight vector serves every pair of the chunk (four tokens
-                    // at the least), as llama.cpp's tiled kernels apply one tile to many rows.
-                    let w0 = both_halves(_mm256_castsi256_si128(q4));
-                    let w1 = both_halves(_mm256_extracti128_si256(q4, 1));
-                    let g = (ib * QK_K + 64 * j + base) / 16;
-                    for p in 0..pairs {
-                        let pair0 =
-                            _mm256_loadu_si256(packed[g * pairs + p].as_ptr() as *const __m256i);
-                        let p16_0 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w0, pair0));
-                        acc_lo[p] = _mm256_add_epi32(acc_lo[p], p16_0);
-                        let pair1 = _mm256_loadu_si256(
-                            packed[(g + 1) * pairs + p].as_ptr() as *const __m256i
-                        );
-                        let p16_1 = _mm256_madd_epi16(scale, _mm256_maddubs_epi16(w1, pair1));
-                        acc_hi[p] = _mm256_add_epi32(acc_hi[p], p16_1);
-                    }
+                // The low and high nibbles use different scales. Sum their
+                // integer products before updating each accumulator once.
+                let wl0 = both_halves(_mm256_castsi256_si128(q4l));
+                let wl1 = both_halves(_mm256_extracti128_si256(q4l, 1));
+                let wh0 = both_halves(_mm256_castsi256_si128(q4h));
+                let wh1 = both_halves(_mm256_extracti128_si256(q4h, 1));
+                let start = (ib * QK_K / 16 + 4 * j) * pairs;
+                let tile = &packed[start..][..4 * pairs];
+                for p in 0..pairs {
+                    let l0 = _mm256_loadu_si256(tile[p].as_ptr().cast());
+                    let l1 = _mm256_loadu_si256(tile[pairs + p].as_ptr().cast());
+                    let h0 = _mm256_loadu_si256(tile[2 * pairs + p].as_ptr().cast());
+                    let h1 = _mm256_loadu_si256(tile[3 * pairs + p].as_ptr().cast());
+                    let a0 = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(wl0, l0));
+                    let a1 = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(wl1, l1));
+                    let b0 = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(wh0, h0));
+                    let b1 = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(wh1, h1));
+                    acc_lo[p] = _mm256_add_epi32(acc_lo[p], _mm256_add_epi32(a0, b0));
+                    acc_hi[p] = _mm256_add_epi32(acc_hi[p], _mm256_add_epi32(a1, b1));
                 }
             }
             for p in 0..pairs {
@@ -918,10 +920,15 @@ mod tests {
         }
         for blocks in BLOCK_COUNTS {
             let mut rng = Rng::new(501 + blocks as u64);
-            let scales = byte(&mut rng);
             let d = value(&mut rng);
             let dmin = value(&mut rng);
-            let row = q4_k_row(&mut rng, blocks, scales, d, dmin);
+            let mut row = q4_k_row(&mut rng, blocks, 0, d, dmin);
+            // Different scales catch swapped low and high nibble contributions.
+            for block in row.as_chunks_mut::<{ Quant::Q4K.block_bytes() }>().0 {
+                for scale in &mut block[4..16] {
+                    *scale = byte(&mut rng);
+                }
+            }
             for tokens in TOKEN_COUNTS {
                 let ys: Vec<Q8K> = (0..tokens).map(|_| activations(&mut rng, blocks)).collect();
                 let mut avx = vec![0.0f32; tokens];
