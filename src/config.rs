@@ -68,9 +68,10 @@ pub struct Config {
     /// start with the same tokens. Default: on.
     pub enable_prefix_caching: Option<bool>,
     /// Also keeps the state at a shared-prefix junction, where an earlier request with the
-    /// same tokens stopped beyond what this one can resume from. The checkpoint occupies pool
-    /// blocks like a cached key/value block and leaves them under pressure, least recently
-    /// used first. Default: on; needs `enable_prefix_caching`.
+    /// same tokens stopped beyond what this one can resume from. A long cold prompt may
+    /// leave one earlier checkpoint across the pool until a junction is known. Under
+    /// pressure this fallback leaves before the least recently used regular checkpoint.
+    /// Enabled by default with `enable_prefix_caching` and requires it.
     pub enable_mamba_shared_prefix_checkpoint: Option<bool>,
     /// The memory the process may use. Default: the cgroup limit; an error where none is set.
     pub memory_limit_bytes: Option<u64>,

@@ -106,31 +106,7 @@ impl CacheValues for Q4 {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 // SAFETY: `isa()` returns `Avx2` only when the CPU reports avx2, fma and f16c.
-                unsafe {
-                    if out.len() == 4 * cache.layout.head_dim {
-                        super::avx2::attend_q4::<4>(
-                            out,
-                            q,
-                            cache,
-                            kv,
-                            block_table,
-                            end,
-                            scale,
-                            work,
-                        )
-                    } else {
-                        super::avx2::attend_q4::<1>(
-                            out,
-                            q,
-                            cache,
-                            kv,
-                            block_table,
-                            end,
-                            scale,
-                            work,
-                        )
-                    }
-                }
+                unsafe { super::avx2::attend_q4(out, q, cache, kv, block_table, end, scale, work) }
             }
             _ => attend_q4(out, q, cache, kv, block_table, end, scale, work),
         }
@@ -354,12 +330,11 @@ pub fn attention(
         cache.layout.n_kv_heads
     );
     let scale = 1.0 / (hd as f32).sqrt();
-    // Share each Q4 unpack across the four query heads of a KV head. Decode keeps the
-    // finer head split so a single token can still occupy every worker.
-    let together = if tokens >= 4
-        && group == 4
-        && cache.layout.format == CacheFormat::Q4
+    // One read serves four queries when there is still a whole KV group per worker.
+    let together = if group == 4
+        && hd.is_multiple_of(16)
         && matches!(isa(), crate::kernels::Isa::Avx2)
+        && tokens * cache.layout.n_kv_heads >= crate::kernels::count()
     {
         4
     } else {

@@ -57,7 +57,7 @@ class Server:
                 *(["--threads", str(self.threads)] if self.threads is not None else []),
                 "--max-model-len", str(per_sequence), "--max-num-seqs", str(conc),
                 *(["--prefix-caching", "true"] if cache else ["--prefix-caching", "false"]),
-                "--kernels", self.kernels,
+                "--kernels", self.kernels, "--kv-cache-dtype", self.kv,
             ]
         if self.framework == "llamacpp":
             return [
@@ -131,19 +131,22 @@ def servers(vllm_tag: str) -> dict[str, Server]:
     out["llamacpp-qwen35-x86"] = replace(out["llamacpp-qwen35"], key="llamacpp-qwen35-x86", platform="linux/amd64", port=8082)
     # Separate tags keep the native scalar image on the Mac distinct from the amd64 build.
     out["slm-qwen35-scalar"] = Server(
-        key="slm-qwen35-scalar", framework="slm", image="slm-bench/slm-engine:scalar", port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
+        key="slm-qwen35-scalar", framework="slm", kv="f16", image="slm-bench/slm-engine:scalar", port=8091, model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench",
         memory="1g", kernels="scalar", tags={"series": "pod", "weights": "Q4_K_M", "kernels": "scalar"},
     )
     # The engine's fast kernels are x86_64 only, so it runs as a linux/amd64 image under Rosetta; the second
     # server leaves everything at the engine's defaults: its own thread count (the cgroup's CPU quota) and no
     # memory limit, with every CPU of this Mac.
     out["slm-qwen35-x86"] = Server(
-        key="slm-qwen35-x86", framework="slm", image=SLM_IMAGE, platform="linux/amd64", port=8092,
+        key="slm-qwen35-x86", framework="slm", kv="f16", image=SLM_IMAGE, platform="linux/amd64", port=8092,
         model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench", memory="1g",
         kernels="avx2", tags={"series": "pod", "weights": "Q4_K_M", "kernels": "avx2"},
     )
+    out["slm-qwen35-x86-q4"] = replace(
+        out["slm-qwen35-x86"], key="slm-qwen35-x86-q4", port=8094, kv="q4",
+    )
     out["slm-qwen35-x86-default"] = Server(
-        key="slm-qwen35-x86-default", framework="slm", image=SLM_IMAGE, platform="linux/amd64", port=8093,
+        key="slm-qwen35-x86-default", framework="slm", kv="f16", image=SLM_IMAGE, platform="linux/amd64", port=8093,
         model="Qwen3.5-0.8B-Q4_K_M.gguf", model_name="bench", memory=None, threads=None, cpus=10,
         kernels="avx2", tags={"series": "default", "weights": "Q4_K_M", "kernels": "avx2"},
     )

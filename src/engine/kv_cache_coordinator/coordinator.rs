@@ -11,6 +11,7 @@ use super::super::block_pool::StatePage;
 use super::super::kv_bytes::KVBytes;
 
 use super::full_attention::FullAttentionManager;
+use super::recurrent_state::Boundary;
 use super::recurrent_state::RecurrentStateManager;
 use super::recurrent_state::StateBlocks;
 use super::spec::CacheSpec;
@@ -303,9 +304,23 @@ impl KVCacheCoordinator {
         completed_steps: usize,
     ) {
         let hash = sequence.block_hashes[boundary / self.block_size() - 1];
-        let shared = self.shared_prefix_checkpoint && boundary == sequence.shared_prefix_boundary;
+        // Allow for a private suffix before we know the true junction. Use only natural
+        // prompt boundaries so a cold request never runs an extra forward for this hint.
+        const PRIVATE_TAIL: usize = 128;
+        let kind = if self.shared_prefix_checkpoint && boundary == sequence.shared_prefix_boundary {
+            Boundary::Shared
+        } else if self.shared_prefix_checkpoint
+            && sequence.shared_prefix_boundary == 0
+            && sequence.num_cached_tokens == 0
+            && boundary >= PRIVATE_TAIL
+            && sequence.num_prompt_tokens().saturating_sub(boundary) >= PRIVATE_TAIL
+        {
+            Boundary::BeforeTail
+        } else {
+            Boundary::Latest
+        };
         self.recurrent
-            .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, shared);
+            .keep_checkpoint(&mut self.pool, sequence, hash, completed_steps, kind);
     }
 
     pub(crate) fn release_except_prefix(&mut self, sequence: &mut Sequence, keep: usize) {
@@ -748,6 +763,87 @@ mod tests {
         cache.release_blocks(&table);
         assert_eq!(cache.num_free_blocks(), 8);
         assert_eq!(cache.num_cached(), (0, 0));
+    }
+
+    #[test]
+    fn a_lagging_sibling_cannot_retire_the_fallback_by_crossing_it() {
+        let (_, mut cache) =
+            KVCacheCoordinator::new(&[kv(), state()], &shared(256), false).unwrap();
+        let sibling = |id: u64| {
+            let mut prompt = vec![1; 384];
+            prompt[320] = id as u32;
+            let mut seq = Sequence::new(id, prompt, SamplingParams::default(), Rng::new(0));
+            seq.set_block_size(4);
+            seq
+        };
+        let advance = |cache: &mut KVCacheCoordinator, seq: &mut Sequence| {
+            let start = seq.num_computed_tokens;
+            assert!(cache.prepare_step(seq, 128));
+            seq.steps += 1;
+            seq.num_computed_tokens += 128;
+            cache.cache_blocks(seq, start..start + 128, seq.steps);
+        };
+
+        let mut first = sibling(1);
+        assert!(cache.admit(&mut first, Vec::new(), 0));
+        advance(&mut cache, &mut first);
+        let mut other = sibling(2);
+        let (hits, tokens, _) = cache.get_computed_blocks(&other);
+        assert_eq!(tokens, 128);
+        assert!(cache.admit(&mut other, hits, 0));
+
+        // The leader leaves a fallback at 256. The sibling later publishes that same
+        // boundary as an ordinary step and then moves into its own private suffix.
+        for seq in [&mut first, &mut other] {
+            advance(&mut cache, seq);
+            advance(&mut cache, seq);
+            cache.free_sequence(seq);
+        }
+        let (_, tokens, junction) = cache.get_computed_blocks(&sibling(3));
+        assert_eq!((tokens, junction), (256, 320));
+        assert_eq!(cache.usage(), 0.0);
+    }
+
+    #[test]
+    fn only_one_fallback_survives_and_it_leaves_before_an_older_shared_junction() {
+        let (_, mut cache) = KVCacheCoordinator::new(&[kv(), state()], &shared(16), false).unwrap();
+        let mut learned = with_pages(&mut cache, 0);
+        let junction = learned.block_hashes()[0];
+        learned.shared_prefix_boundary = 4;
+        cache.keep_checkpoint(&mut learned, 4, 1);
+        cache.free_sequence(&mut learned);
+
+        let mut earlier = Vec::new();
+        for id in 2..=3 {
+            let mut seq = Sequence::new(
+                id,
+                vec![id as u32; 384],
+                SamplingParams::default(),
+                Rng::new(0),
+            );
+            seq.set_block_size(4);
+            seq.state.resize(1, StateBlocks::default());
+            assert!(cache.allocate_pages(&mut seq.state));
+            cache.keep_checkpoint(&mut seq, 256, 1);
+            cache.keep_checkpoint(&mut seq, 384, 2);
+            earlier.push(seq.block_hashes()[63]);
+            cache.free_sequence(&mut seq);
+        }
+        // One junction, two tips and the more recent fallback, each spanning two blocks.
+        assert_eq!(cache.num_cached(), (0, 4));
+        assert_eq!(cache.usage(), 0.0);
+        assert!(cache.find_checkpoint(earlier[0]).is_none());
+        let held = cache.find_checkpoint(earlier[1]).unwrap();
+        cache.release_blocks(&held[0]);
+        assert_eq!(cache.num_free_blocks(), 8);
+        let mut table = Vec::new();
+        assert!(!cache.allocate_table(&mut table, 0, 17 * 4));
+        assert_eq!(cache.num_cached(), (0, 4));
+        assert!(cache.allocate_table(&mut table, 0, 10 * 4));
+        assert!(cache.find_checkpoint(earlier[1]).is_none());
+        let held = cache.find_checkpoint(junction).unwrap();
+        cache.release_blocks(&held[0]);
+        cache.release_blocks(&table);
     }
 
     #[test]

@@ -23,9 +23,17 @@ impl StateBlocks {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Boundary {
+    BeforeTail,
+    Latest,
+    Shared,
+}
+
 struct Checkpoint {
     /// The only request that can retire this checkpoint. A shared junction has no owner.
     owner: Option<u64>,
+    before_tail: bool,
     pages: Vec<StatePage>,
 }
 
@@ -40,6 +48,8 @@ pub(super) struct RecurrentStateManager {
     zero: Vec<StatePage>,
     checkpoints: HashMap<BlockHash, Checkpoint>,
     checkpoint_order: VecDeque<BlockHash>,
+    /// One unproven prefix across the pool, evicted before the regular LRU.
+    fallback: Option<BlockHash>,
 }
 
 impl RecurrentStateManager {
@@ -50,6 +60,7 @@ impl RecurrentStateManager {
             zero: Vec::new(),
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
+            fallback: None,
         }
     }
 
@@ -86,8 +97,8 @@ impl RecurrentStateManager {
             .map_or(0, |i| i + 1)
     }
 
-    /// Makes room for `needed` blocks in the whole pool, evicting checkpoints least recently
-    /// used first; `false` when even every checkpoint is not enough. The check runs before
+    /// Makes room for `needed` blocks by evicting the fallback, then regular checkpoints in
+    /// LRU order. Returns `false` when even every checkpoint is not enough. The check runs before
     /// anything is evicted. An evicted hold on the current write slot may avoid a copy even
     /// when it does not free the block.
     pub(super) fn ensure_pool_capacity(
@@ -103,7 +114,7 @@ impl RecurrentStateManager {
             return true;
         }
         let mut evict = Vec::new();
-        for &hash in &self.checkpoint_order {
+        for &hash in self.fallback.iter().chain(&self.checkpoint_order) {
             if Some(hash) == protected {
                 continue;
             }
@@ -209,20 +220,36 @@ impl RecurrentStateManager {
         sequence: &mut Sequence,
         hash: BlockHash,
         completed_steps: usize,
-        shared: bool,
+        kind: Boundary,
     ) {
         // A request admitted before a junction was discovered can publish it again.
-        let shared = shared
+        let shared = kind == Boundary::Shared
             || self
                 .checkpoints
                 .get(&hash)
                 .is_some_and(|c| c.owner.is_none());
         let owner = (!shared).then_some(sequence.request_id);
         if !shared
-            && let Some(old) = sequence.replaceable_checkpoint.replace(hash)
-            && self.checkpoints.get(&old).is_some_and(|c| c.owner == owner)
+            && let Some(old) = sequence.replaceable_checkpoint.take()
+            && let Some(previous) = self.checkpoints.get(&old)
+            && previous.owner == owner
         {
-            self.drop_checkpoint(pool, old);
+            if previous.before_tail && kind == Boundary::Latest && self.fallback != Some(hash) {
+                self.checkpoint_order.retain(|&h| h != old);
+                if let Some(stale) = self.fallback.replace(old) {
+                    self.drop_checkpoint(pool, stale);
+                }
+            } else {
+                self.drop_checkpoint(pool, old);
+            }
+        }
+        if !shared {
+            // A sibling admitted earlier may catch up to the same fallback. Its next
+            // boundary must not retire the pool's copy. A learned junction can promote it.
+            if self.fallback == Some(hash) {
+                return;
+            }
+            sequence.replaceable_checkpoint = Some(hash);
         }
         self.drop_checkpoint(pool, hash);
         let mut pages = Vec::with_capacity(sequence.state.len());
@@ -235,7 +262,14 @@ impl RecurrentStateManager {
             }
             pages.push(page.to_vec());
         }
-        self.checkpoints.insert(hash, Checkpoint { owner, pages });
+        self.checkpoints.insert(
+            hash,
+            Checkpoint {
+                owner,
+                before_tail: kind == Boundary::BeforeTail,
+                pages,
+            },
+        );
         self.checkpoint_order.push_back(hash);
     }
 
@@ -245,8 +279,10 @@ impl RecurrentStateManager {
         hash: BlockHash,
     ) -> Option<Vec<StatePage>> {
         let pages = self.checkpoints.get(&hash)?.pages.clone();
-        self.checkpoint_order.retain(|&h| h != hash);
-        self.checkpoint_order.push_back(hash);
+        if self.fallback != Some(hash) {
+            self.checkpoint_order.retain(|&h| h != hash);
+            self.checkpoint_order.push_back(hash);
+        }
         for &block in pages.iter().flatten() {
             pool.touch(block as usize);
         }
@@ -255,6 +291,9 @@ impl RecurrentStateManager {
 
     fn drop_checkpoint(&mut self, pool: &mut BlockPool, hash: BlockHash) {
         if let Some(checkpoint) = self.checkpoints.remove(&hash) {
+            if self.fallback == Some(hash) {
+                self.fallback = None;
+            }
             self.checkpoint_order.retain(|&h| h != hash);
             for page in checkpoint.pages {
                 Self::free_page(pool, &page);

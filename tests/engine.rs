@@ -608,3 +608,34 @@ fn qwen35_reuses_disk_state_with_the_ram_prefix_cache_off() {
     assert_eq!(engine.memory().connector_bytes, 6 << 20);
     assert!(engine.memory().total_bytes() < 1 << 30);
 }
+
+#[test]
+fn q4_siblings_resume_from_a_fallback_then_the_exact_junction() {
+    let gguf = Gguf::open(model_path(qwen35::MODEL_QWEN3_5_0_8B).unwrap()).unwrap();
+    let weights = Weights::from_gguf(&gguf).unwrap();
+    let make_engine = |cache| {
+        let model =
+            models::from_config(models::ModelConfig::from_gguf(&gguf).unwrap(), &weights).unwrap();
+        let cfg = Config {
+            kv_cache_dtype: Some(slm_engine::kernels::CacheFormat::Q4),
+            enable_prefix_caching: Some(cache),
+            ..config(Some(128))
+        };
+        AsyncLLM::new(model, Tokenizer::from_gguf(&gguf).unwrap(), &cfg).unwrap()
+    };
+    let prompt = |word: &str| format!("{} {word}{}", " hello".repeat(256), " world".repeat(18));
+    let mut cached = make_engine(true);
+    let first = cached.generate_all(&prompt("one"), greedy(2)).unwrap();
+    assert_eq!(first.num_cached_tokens, 0);
+    let second = cached.generate_all(&prompt("two"), greedy(2)).unwrap();
+    assert_eq!(second.num_cached_tokens, 128);
+    let third = cached.generate_all(&prompt("three"), greedy(2)).unwrap();
+    assert_eq!(third.num_cached_tokens, 256);
+    drop(cached);
+
+    let mut cold = make_engine(false);
+    for (word, hit) in [("two", second), ("three", third)] {
+        let answer = cold.generate_all(&prompt(word), greedy(2)).unwrap();
+        assert_eq!(tokens(&hit), tokens(&answer));
+    }
+}

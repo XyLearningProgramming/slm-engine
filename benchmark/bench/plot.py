@@ -29,6 +29,8 @@ LABELS = {
     "llamacpp-qwen06": "llama.cpp · Qwen3-0.6B · 1 GiB",
     "llamacpp-qwen06-free": "llama.cpp · Qwen3-0.6B · 3 GiB",
     "vllm-qwen06": "vLLM CPU · Qwen3-0.6B · 6 GiB",
+    "slm-qwen35-x86": "slm-engine amd64 · Qwen3.5-0.8B · F16 KV",
+    "slm-qwen35-x86-q4": "slm-engine amd64 · Qwen3.5-0.8B · Q4 KV",
     "slm-qwen35-scalar": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",
     "slm-qwen35": "slm-engine · scalar kernels · Qwen3.5-0.8B · 1 GiB",  # the key before the kernel tag existed
 }

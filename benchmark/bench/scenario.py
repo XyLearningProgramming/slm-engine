@@ -180,7 +180,7 @@ def summarize(scenario: Scenario, requests: list[dict], waves: list[dict], sampl
         "length": scenario.length,
         "conc": scenario.conc,
         "cache": scenario.cache,
-        "kv": server.kv if server.framework == "llamacpp" else None,
+        "kv": server.kv if server.framework in ("llamacpp", "slm") else None,
         "dtype": server.dtype if server.framework == "vllm" else None,
         "k": scenario.k,
         "rep": scenario.rep,
