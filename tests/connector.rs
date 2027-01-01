@@ -276,6 +276,76 @@ fn without_the_checkpoint_the_third_request_resumes_from_nothing() {
     assert_eq!(cached, 0);
 }
 
+fn long_prompt_core(blocks: usize, shared: bool) -> EngineCore {
+    let mut settings = shared_config(blocks, shared);
+    settings.max_num_batched_tokens = Some(128);
+    *settings.memory_limit_bytes.as_mut().unwrap() += (128 - 16) * 8;
+    let config = settings.resolve(&MockModel).unwrap();
+    assert_eq!(config.cache.num_blocks, blocks);
+    EngineCore::new(Box::new(MockModel), config).unwrap()
+}
+
+fn long_prompt(prefix: usize, tail: usize, marker: u32) -> Vec<u32> {
+    let mut tokens: Vec<_> = (0..prefix).map(|i| (i % 7) as u32).collect();
+    tokens.push(marker);
+    tokens.resize(prefix + tail, 0);
+    tokens
+}
+
+#[test]
+fn a_cold_prompt_leaves_one_earlier_boundary_then_the_sibling_learns_the_junction() {
+    for (prefix, tail, fallback) in [(512, 30, 384), (493, 40, 384), (430, 26, 256)] {
+        let mut core = long_prompt_core(512, true);
+        let mut off = long_prompt_core(512, false);
+        for (id, expected) in [0, fallback, prefix / 4 * 4].into_iter().enumerate() {
+            let prompt = long_prompt(prefix, tail, 20 + id as u32);
+            let mut cold = long_prompt_core(512, false);
+            cold.add_request(request(0, prompt.clone())).unwrap();
+            let (answer, _, cold_steps) = to_the_end_counted(&mut cold, 0);
+            // Reuse the request ID to exercise ownership across retirement.
+            core.add_request(request(0, prompt.clone())).unwrap();
+            let (tokens, cached, steps) = to_the_end_counted(&mut core, 0);
+            assert_eq!(cached, expected);
+            assert_eq!(tokens, answer);
+            if id == 0 {
+                assert_eq!(steps, cold_steps);
+            }
+            off.add_request(request(0, prompt)).unwrap();
+            assert_eq!(to_the_end(&mut off, 0), (answer, 0));
+        }
+    }
+}
+
+#[test]
+fn a_shorter_sibling_cannot_borrow_state_beyond_its_last_shared_block() {
+    let mut core = long_prompt_core(512, true);
+    core.add_request(request(1, long_prompt(512, 30, 21)))
+        .unwrap();
+    to_the_end(&mut core, 1);
+    for (id, hit) in [(2, 0), (3, 300)] {
+        let prompt = long_prompt(301, 29, 21 + id as u32);
+        let mut alone = long_prompt_core(512, false);
+        alone.add_request(request(id, prompt.clone())).unwrap();
+        core.add_request(request(id, prompt)).unwrap();
+        assert_eq!(
+            to_the_end(&mut core, id),
+            (to_the_end(&mut alone, id).0, hit)
+        );
+    }
+}
+
+#[test]
+fn long_prompts_still_fit_when_only_two_live_pages_and_the_prompt_fit() {
+    let mut tight = long_prompt_core(140, true);
+    for id in 0..3 {
+        let prompt = long_prompt(512, 30, 20 + id as u32);
+        let mut alone = long_prompt_core(512, false);
+        alone.add_request(request(id, prompt.clone())).unwrap();
+        tight.add_request(request(id, prompt)).unwrap();
+        assert_eq!(to_the_end(&mut tight, id).0, to_the_end(&mut alone, id).0);
+    }
+}
+
 #[test]
 fn a_prompt_stops_at_the_junction_and_shares_its_state_there() {
     let (a, b, c) = shared_tails(12);
