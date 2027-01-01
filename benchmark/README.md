@@ -7,6 +7,7 @@ Benchmarks of the two existing CPU servers on the model this engine targets (Qwe
 ```bash
 cd benchmark
 uv sync
+uv run python -m unittest discover -s tests  # benchmark accounting, no containers needed
 uv run slm-bench prepare            # model files into the Docker volume (Qwen3.5-0.8B and Qwen3-0.6B Q4_K_M GGUF)
 uv run slm-bench prepare --safetensors   # Qwen3-0.6B safetensors, for vLLM
 uv run slm-bench corpus && uv run slm-bench prompts   # once: corpus and prompts cut to exact token counts

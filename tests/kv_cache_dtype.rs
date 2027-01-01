@@ -21,8 +21,7 @@ use slm_engine::tokenizer::Tokenizer;
 const STEPS: usize = 32;
 
 struct Step {
-    logits: Vec<f32>,
-    /// The step's greedy choice, its log-probability and the gap to the runner-up.
+    /// Greedy choice, log-probability of the token fed back and the greedy decision margin.
     id: u32,
     logprob: f64,
     gap: f64,
@@ -48,15 +47,13 @@ fn top_choice(logits: &[f32]) -> (u32, f64, f64) {
     (id as u32, best, best - second)
 }
 
-fn row_logprob(logits: &[f32], id: u32) -> f64 {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f64 = logits.iter().map(|&l| (l as f64 - max as f64).exp()).sum();
-    logits[id as usize] as f64 - max as f64 - sum.ln()
-}
-
-/// One fresh engine over the model in one cache format, run for `STEPS` greedy tokens from the
-/// prompt's tokens: the logits row and the greedy choice of every step.
-fn run(gguf: &Gguf, weights: &Weights, format: CacheFormat, prompt_ids: Vec<u32>) -> Vec<Step> {
+fn run(
+    gguf: &Gguf,
+    weights: &Weights,
+    format: CacheFormat,
+    prompt_ids: Vec<u32>,
+    history: Option<&[Step]>,
+) -> Vec<Step> {
     let model = models::from_config(ModelConfig::from_gguf(gguf).unwrap(), weights).unwrap();
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
@@ -70,17 +67,17 @@ fn run(gguf: &Gguf, weights: &Weights, format: CacheFormat, prompt_ids: Vec<u32>
     let mut sequence = sequence(prompt_ids);
     let mut logits_row = prefill(&mut runner, &mut sequence);
     let mut steps = Vec::with_capacity(STEPS);
-    for _ in 0..STEPS {
-        let logits = runner.logits(logits_row).to_vec();
-        let (id, logprob, gap) = top_choice(&logits);
-        steps.push(Step {
-            logits,
-            id,
-            logprob,
-            gap,
-        });
-        sequence.push(id);
-        logits_row = run_step(&mut runner, std::slice::from_mut(&mut sequence), &[(0, 1)])[0].1;
+    for i in 0..STEPS {
+        let logits = runner.logits(logits_row);
+        let (id, best, gap) = top_choice(logits);
+        let token = history.map_or(id, |reference| reference[i].id);
+        let logprob = best + (logits[token as usize] as f64 - logits[id as usize] as f64);
+        assert!(logprob.is_finite());
+        steps.push(Step { id, logprob, gap });
+        if i + 1 < STEPS {
+            sequence.push(token);
+            logits_row = run_step(&mut runner, std::slice::from_mut(&mut sequence), &[(0, 1)])[0].1;
+        }
     }
     runner.free(&mut sequence);
     steps
@@ -145,10 +142,13 @@ fn q4_against_f16_answers_on_the_fixed_prompts() {
     let mut total_same = 0;
     let mut total_steps = 0;
     let mut identical = 0;
+    let mut aligned_same = 0;
+    let mut clear = 0;
+    let mut changed = 0;
     let mut all_drifts = Vec::new();
     let mut largest_gap_at_difference = 0.0f64;
     println!(
-        "\n| prompt | identical | same first token | first differing step | drift median | drift largest | gap at the first differing choice |"
+        "\n| prompt | identical | free-run agreement | first differing step | aligned drift median | aligned drift largest | gap at the first differing choice |"
     );
     println!("|---|---|---|---|---|---|---|");
     for (p, case) in cases.iter().enumerate() {
@@ -158,32 +158,44 @@ fn q4_against_f16_answers_on_the_fixed_prompts() {
             .iter()
             .map(|id| id.as_u64().unwrap() as u32)
             .collect();
-        let f16 = run(&gguf, &weights, CacheFormat::F16, prompt_ids.clone());
-        let q4 = run(&gguf, &weights, CacheFormat::Q4, prompt_ids);
-        assert_eq!(f16.len(), STEPS);
-        assert_eq!(q4.len(), STEPS);
-
-        let same = f16.iter().zip(&q4).filter(|(a, b)| a.id == b.id).count();
+        let f16 = run(&gguf, &weights, CacheFormat::F16, prompt_ids.clone(), None);
+        let aligned = run(
+            &gguf,
+            &weights,
+            CacheFormat::Q4,
+            prompt_ids.clone(),
+            Some(&f16),
+        );
         let first_diff = f16
             .iter()
-            .zip(&q4)
+            .zip(&aligned)
             .position(|(a, b)| a.id != b.id)
             .unwrap_or(STEPS);
-        // While the runs still choose the same tokens, their logits answer the same tokens:
-        // the clean cache-only drift. The gap is the 16-bit run's decision margin that the
-        // 4-bit run crossed at the first differing choice.
-        let drifts: Vec<f64> = f16[..first_diff]
-            .iter()
-            .zip(&q4[..first_diff])
-            .map(|(a, b)| (a.logprob - row_logprob(&b.logits, a.id)).abs())
-            .collect();
-        let (median, largest) = if drifts.is_empty() {
-            (0.0, 0.0)
+        let mut drifts = Vec::with_capacity(STEPS);
+        for (a, b) in f16.iter().zip(&aligned) {
+            aligned_same += usize::from(a.id == b.id);
+            if a.gap >= 0.3 {
+                clear += 1;
+                changed += usize::from(a.id != b.id);
+            }
+            drifts.push((a.logprob - b.logprob).abs());
+        }
+        // After the first disagreement a free run measures agreement between answers.
+        let same = if first_diff == STEPS {
+            STEPS
         } else {
-            let mut sorted = drifts.clone();
-            sorted.sort_by(f64::total_cmp);
-            (sorted[sorted.len() / 2], sorted[sorted.len() - 1])
+            let free = run(&gguf, &weights, CacheFormat::Q4, prompt_ids, None);
+            assert_eq!(
+                first_diff,
+                f16.iter()
+                    .zip(&free)
+                    .position(|(a, b)| a.id != b.id)
+                    .unwrap()
+            );
+            f16.iter().zip(&free).filter(|(a, b)| a.id == b.id).count()
         };
+        drifts.sort_by(f64::total_cmp);
+        let (median, largest) = (drifts[STEPS / 2], drifts[STEPS - 1]);
         let gap = if first_diff < STEPS {
             f16[first_diff].gap
         } else {
@@ -210,9 +222,10 @@ fn q4_against_f16_answers_on_the_fixed_prompts() {
         all_drifts.extend(drifts);
         largest_gap_at_difference = largest_gap_at_difference.max(gap);
     }
+    assert_eq!(all_drifts.len(), cases.len() * STEPS);
     all_drifts.sort_by(f64::total_cmp);
     println!(
-        "\ntotal: {identical}/8 prompts identical, {total_same}/{total_steps} steps choose the same first token, aligned-prefix log-probability drift median {:.4}, largest {:.4}, largest gap at a first differing choice {:.4}",
+        "\ntotal: {identical}/8 prompts identical, {total_same}/{total_steps} free-run choices match, {aligned_same}/{total_steps} aligned choices match, {changed}/{clear} clear F16 choices change, aligned log-probability drift median {:.4}, largest {:.4}, largest gap at a first differing choice {:.4}",
         all_drifts[all_drifts.len() / 2],
         all_drifts[all_drifts.len() - 1],
         largest_gap_at_difference

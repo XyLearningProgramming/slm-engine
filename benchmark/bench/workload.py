@@ -49,6 +49,7 @@ async def chat(client: httpx.AsyncClient, base: str, model: str, framework: str,
     }
     if framework == "llamacpp":
         body["cache_prompt"] = cache_prompt
+    started = time.time()
     t0 = time.perf_counter()
     ttft = None
     last = None
@@ -95,11 +96,16 @@ async def chat(client: httpx.AsyncClient, base: str, model: str, framework: str,
         "output_tokens": (usage or {}).get("completion_tokens"),
         "generated": text,
         "reasoning": reasoning,
-        "t_start": time.time(),
+        "t_start": started,
     }
     if record["output_tokens"] is None:
         record["output_tokens"] = len(itl) + 1
     if timings and "prompt_n" in timings:
         record["prompt_evaluated"] = timings["prompt_n"]
         record["prompt_cached"] = timings.get("cache_n")
+    elif framework == "slm" and record["prompt_tokens"] is not None:
+        cached = ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+        if cached is not None:
+            record["prompt_cached"] = cached
+            record["prompt_evaluated"] = record["prompt_tokens"] - cached
     return record

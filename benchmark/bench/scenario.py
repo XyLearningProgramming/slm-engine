@@ -149,9 +149,23 @@ def summarize(scenario: Scenario, requests: list[dict], waves: list[dict], sampl
         wall = (hi.t_ns - lo.t_ns) / 1e9
         cpu_s = (hi.cpu_usec - lo.cpu_usec) / 1e6
     keys = [key for key in (waves[0] if waves else {}) if key not in ("wave", "n", "errors")]
-    counter_sum = {key: sum(w.get(key, 0) for w in waves) for key in keys}
+    counter_sum = {key: sum(w.get(key, 0) for w in waves) for key in keys if all(key in w for w in waves)}
     evaluated = [r["prompt_evaluated"] for r in ok if r.get("prompt_evaluated") is not None]
     prompt_total = sum(r.get("prompt_tokens") or 0 for r in ok)
+    if evaluated and len(evaluated) == len(ok):
+        computed = sum(evaluated)
+        source = "usage minus cached_tokens" if server.framework == "slm" else "timings.prompt_n"
+    elif server.framework == "slm":
+        # The adapter counts the entire prompt, including tokens restored from cache.
+        computed = None
+        if "hits" in counter_sum and counter_sum.get("prompt_tokens") == prompt_total and len(ok) == len(requests):
+            computed = counter_sum["prompt_tokens"] - counter_sum["hits"]
+        source = "prompt_tokens_total minus cached_tokens_total delta"
+    else:
+        computed = counter_sum.get("prompt_tokens")
+        source = "prompt_tokens_total delta"
+    if computed is None or computed < 0 or (prompt_total and computed > prompt_total):
+        computed, source = None, None
     return {
         "id": scenario.id,
         "t_start": t_start,
@@ -180,12 +194,12 @@ def summarize(scenario: Scenario, requests: list[dict], waves: list[dict], sampl
         "waves": waves,
         "counters": counter_sum,
         "prompt_tokens_total": prompt_total,
-        "prompt_evaluated_total": sum(evaluated) if evaluated else counter_sum.get("prompt_tokens"),
-        "prompt_evaluated_source": "timings.prompt_n" if evaluated else "prompt_tokens_total delta",
+        "prompt_evaluated_total": computed,
+        "prompt_evaluated_source": source,
         "cache_hit_tokens": counter_sum.get("hits"),
         "cache_query_tokens": counter_sum.get("queries"),
         "output_tokens_total": out_tokens,
-        "reused_tokens": prompt_total - (sum(evaluated) if evaluated else counter_sum.get("prompt_tokens", 0)) if prompt_total else None,
+        "reused_tokens": prompt_total - computed if prompt_total and computed is not None else None,
         "requests": grouped,
         "cpu_seconds": cpu_s,
         "wall_seconds": wall,

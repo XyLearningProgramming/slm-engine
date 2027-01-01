@@ -38,6 +38,17 @@ pub struct ThreadPool(Option<Arc<Board>>);
 
 impl ThreadPool {
     pub fn new(num_threads: usize) -> Result<Self> {
+        Self::with_spawn(num_threads, |index, worker| {
+            thread::Builder::new()
+                .name(format!("slm-kernel-{index}"))
+                .spawn(move || work(worker, num_threads))
+        })
+    }
+
+    fn with_spawn(
+        num_threads: usize,
+        mut spawn: impl FnMut(usize, Arc<Board>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self> {
         if num_threads <= 1 {
             return Ok(Self(None));
         }
@@ -53,18 +64,18 @@ impl ThreadPool {
             drained: Condvar::new(),
             workers: Mutex::new(Vec::new()),
         });
-        let mut workers = Vec::with_capacity(num_threads - 1);
-        for index in 0..num_threads - 1 {
-            let worker = board.clone();
-            workers.push(
-                thread::Builder::new()
-                    .name(format!("slm-kernel-{index}"))
-                    .spawn(move || work(worker, num_threads))
-                    .map_err(|e| Error::Engine(format!("creating kernel workers: {e}")))?,
-            );
+        // Install the owner before spawning so a partial startup also stops and joins.
+        let pool = Self(Some(board.clone()));
+        {
+            let mut workers = board.workers.lock().unwrap();
+            for index in 0..num_threads - 1 {
+                workers.push(
+                    spawn(index, board.clone())
+                        .map_err(|e| Error::Engine(format!("creating kernel workers: {e}")))?,
+                );
+            }
         }
-        *board.workers.lock().unwrap() = workers;
-        Ok(Self(Some(board)))
+        Ok(pool)
     }
 
     pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
@@ -457,6 +468,20 @@ fn run_piece(job: &Job, piece: usize) {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn failed_startup_joins_the_workers_already_started() {
+        let mut started = std::sync::Weak::new();
+        let result = ThreadPool::with_spawn(3, |index, board| {
+            if index == 1 {
+                return Err(std::io::Error::other("injected failure"));
+            }
+            started = Arc::downgrade(&board);
+            Ok(thread::spawn(move || work(board, 3)))
+        });
+        assert!(result.is_err());
+        assert!(started.upgrade().is_none());
+    }
 
     #[test]
     fn runner_counts_are_independent_of_the_caller_and_each_other() {
