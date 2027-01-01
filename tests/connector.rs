@@ -277,10 +277,20 @@ fn without_the_checkpoint_the_third_request_resumes_from_nothing() {
 }
 
 fn long_prompt_core(blocks: usize, shared: bool) -> EngineCore {
+    prompt_core(blocks, shared, 128)
+}
+
+fn prompt_config(blocks: usize, shared: bool, budget: usize) -> Config {
     let mut settings = shared_config(blocks, shared);
-    settings.max_num_batched_tokens = Some(128);
-    *settings.memory_limit_bytes.as_mut().unwrap() += (128 - 16) * 8;
-    let config = settings.resolve(&MockModel).unwrap();
+    settings.max_num_batched_tokens = Some(budget);
+    *settings.memory_limit_bytes.as_mut().unwrap() += ((budget - 16) * 8) as u64;
+    settings
+}
+
+fn prompt_core(blocks: usize, shared: bool, budget: usize) -> EngineCore {
+    let config = prompt_config(blocks, shared, budget)
+        .resolve(&MockModel)
+        .unwrap();
     assert_eq!(config.cache.num_blocks, blocks);
     EngineCore::new(Box::new(MockModel), config).unwrap()
 }
@@ -341,6 +351,47 @@ fn a_cold_prompt_leaves_one_earlier_boundary_then_the_sibling_learns_the_junctio
             off.add_request(request(0, prompt)).unwrap();
             assert_eq!(to_the_end(&mut off, 0), (answer, 0));
         }
+    }
+}
+
+#[test]
+fn a_prompt_that_fits_the_budget_leaves_a_fallback_and_its_latest_state() {
+    let mut core = prompt_core(256, true, 425);
+    for (id, hit) in [(0, 0), (1, 160), (2, 256), (3, 288)] {
+        // At block size four, 290 tokens leave room for a fallback at 160
+        // and a final whole block at 288. The last request repeats its sibling.
+        let prompt = long_prompt(257, 33, 20 + id.min(2) as u32);
+        let mut cold = prompt_core(256, false, 425);
+        cold.add_request(request(id, prompt.clone())).unwrap();
+        let (expected, _, cold_steps) = to_the_end_counted(&mut cold, id);
+        core.add_request(request(id, prompt)).unwrap();
+        let (answer, cached, steps) = to_the_end_counted(&mut core, id);
+        assert_eq!(cached, hit);
+        assert_eq!(answer, expected);
+        if id == 0 {
+            assert_eq!(steps, cold_steps + 1);
+        }
+    }
+}
+
+#[test]
+fn an_early_checkpoint_preserves_the_connectors_last_full_boundary() {
+    for connector in [None, Some("memory_store")] {
+        let mut settings = prompt_config(80, true, 300);
+        settings.kv_connector = connector.map(str::to_owned);
+        let mut core =
+            EngineCore::new(Box::new(MockModel), settings.resolve(&MockModel).unwrap()).unwrap();
+        let prompt = long_prompt(257, 33, 20);
+        core.add_request(request(0, prompt.clone())).unwrap();
+        let expected = to_the_end(&mut core, 0).0;
+
+        // 75 KV blocks and four live state blocks evict both checkpoints.
+        core.add_request(request(1, vec![31; 300])).unwrap();
+        to_the_end(&mut core, 1);
+        core.add_request(request(2, prompt)).unwrap();
+        let (answer, cached) = to_the_end(&mut core, 2);
+        assert_eq!(answer, expected);
+        assert_eq!(cached, if connector.is_some() { 288 } else { 0 });
     }
 }
 

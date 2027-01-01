@@ -17,6 +17,9 @@ use super::recurrent_state::StateBlocks;
 use super::spec::CacheSpec;
 use super::spec::cache_layout;
 
+// Minimum useful prefix and allowance for a still unknown private suffix.
+const PRIVATE_TAIL: usize = 128;
+
 /// The cache policy over the block pool, as vLLM v1's `KVCacheCoordinator`; the bytes stay
 /// with the model runner.
 pub(crate) struct KVCacheCoordinator {
@@ -297,6 +300,25 @@ impl KVCacheCoordinator {
         }
     }
 
+    fn before_tail(&self, sequence: &Sequence, boundary: usize) -> bool {
+        self.shared_prefix_checkpoint
+            && sequence.shared_prefix_boundary == 0
+            && sequence.num_cached_tokens == 0
+            && boundary >= PRIVATE_TAIL
+            && sequence.num_prompt_tokens().saturating_sub(boundary) >= PRIVATE_TAIL
+    }
+
+    /// Last eligible fallback. Only split if a full set of replacement pages
+    /// fits after reserving the prompt and both live states.
+    pub(crate) fn prefill_checkpoint(&self, sequence: &Sequence) -> Option<usize> {
+        let limit = sequence.num_prompt_tokens().saturating_sub(PRIVATE_TAIL);
+        let boundary = limit - limit % self.block_size();
+        (self.before_tail(sequence, boundary)
+            && !self.recurrent.is_empty()
+            && self.pool.num_free() >= self.num_state_groups() * self.blocks_per_page())
+        .then_some(boundary)
+    }
+
     fn keep_checkpoint(
         &mut self,
         sequence: &mut Sequence,
@@ -304,17 +326,9 @@ impl KVCacheCoordinator {
         completed_steps: usize,
     ) {
         let hash = sequence.block_hashes[boundary / self.block_size() - 1];
-        // Allow for a private suffix before we know the true junction. Use only natural
-        // prompt boundaries so a cold request never runs an extra forward for this hint.
-        const PRIVATE_TAIL: usize = 128;
         let kind = if self.shared_prefix_checkpoint && boundary == sequence.shared_prefix_boundary {
             Boundary::Shared
-        } else if self.shared_prefix_checkpoint
-            && sequence.shared_prefix_boundary == 0
-            && sequence.num_cached_tokens == 0
-            && boundary >= PRIVATE_TAIL
-            && sequence.num_prompt_tokens().saturating_sub(boundary) >= PRIVATE_TAIL
-        {
+        } else if self.before_tail(sequence, boundary) {
             Boundary::BeforeTail
         } else {
             Boundary::Latest
