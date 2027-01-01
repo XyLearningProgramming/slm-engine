@@ -37,7 +37,7 @@ uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
 | `slm-qwen35-x86-q4` | slm-engine, AVX2, VPS profile | Qwen3.5-0.8B Q4_K_M | `--kv-cache-dtype q4` | 2 CPUs, 1 GiB |
 | `slm-qwen35-x86` | slm-engine, AVX2, parity control | Same weights | `--kv-cache-dtype f16` | 2 CPUs, 1 GiB |
 
-On the Mac, the native scalar image and the `linux/amd64` image have separate tags. Use `slm-qwen35-x86` and `llamacpp-qwen35-x86` for the two-CPU comparison. The `slm-qwen35-x86-default` control runs with ten CPUs and no container memory cap. The adapter checks `--kernels` against the implementation selected at runtime. On a native AVX2 host use the x86 key. Plots still recognize the historical `slm-qwen35` key.
+On the Mac, the native scalar image and the `linux/amd64` image have separate tags. Use `slm-qwen35-x86` and `llamacpp-qwen35-x86` for the two-CPU comparison. The `slm-qwen35-x86-default` control runs with ten CPUs and no container memory cap. The adapter sizes the engine from the cgroup memory limit when available and falls back to a 1 GiB engine budget when the container is uncapped. The adapter checks `--kernels` against the implementation selected at runtime. On a native AVX2 host use the x86 key. Plots still recognize the historical `slm-qwen35` key.
 
 The pod series is what the pod gets; the free series lifts the memory cap so llama.cpp's compute speed can be read without it. vLLM cannot fit the pod (about 5 GiB anonymous for this model), so it has its own limit. Production's settings (2 threads, context 2,048, batch 512, concurrency 1, mmap with mlock) are mirrored by the thread count, batch size and mapped-and-locked weights.
 

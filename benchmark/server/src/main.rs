@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::json;
-use slm_engine::config::Config;
+use slm_engine::config::{Config, cgroup_memory_limit};
 use slm_engine::engine::AsyncLLM;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
@@ -51,6 +51,20 @@ struct Args {
     /// Expected runtime kernels. Refuse to record a run under the wrong label.
     #[arg(long)]
     kernels: Option<String>,
+}
+
+impl Args {
+    fn engine_config(&self, cgroup_limit: Option<u64>) -> Config {
+        Config {
+            memory_limit_bytes: cgroup_limit.or(Some(1 << 30)),
+            num_threads: self.threads,
+            kv_cache_dtype: Some(self.kv_cache_dtype),
+            max_model_len: self.max_model_len,
+            max_num_seqs: Some(self.max_num_seqs),
+            enable_prefix_caching: Some(self.prefix_caching),
+            ..Config::default()
+        }
+    }
 }
 
 fn cache_format(value: &str) -> Result<CacheFormat, &'static str> {
@@ -137,16 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = models::from_config(models::ModelConfig::from_gguf(&gguf)?, &weights)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     drop(gguf);
-    // The engine reads the cgroup's memory limit itself, as it will in the pod; the setting is a fallback elsewhere.
-    let config = Config {
-        memory_limit_bytes: Some(1 << 30),
-        num_threads: args.threads,
-        kv_cache_dtype: Some(args.kv_cache_dtype),
-        max_model_len: args.max_model_len,
-        max_num_seqs: Some(args.max_num_seqs),
-        enable_prefix_caching: Some(args.prefix_caching),
-        ..Config::default()
-    };
+    let config = args.engine_config(cgroup_memory_limit());
     let engine = AsyncLLM::new(model, tokenizer, &config)?;
     let resolved = engine.config();
     let memory = engine.memory();
@@ -335,6 +340,18 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_gib_is_only_a_fallback_outside_a_limited_cgroup() {
+        let args = Args::try_parse_from(["bench", "--model", "model.gguf"]).unwrap();
+        for limit in [896 << 20, 2 << 30] {
+            assert_eq!(
+                args.engine_config(Some(limit)).memory_limit_bytes,
+                Some(limit)
+            );
+        }
+        assert_eq!(args.engine_config(None).memory_limit_bytes, Some(1 << 30));
+    }
 
     #[test]
     fn cache_format_is_independent_of_model_quantization() {
