@@ -24,10 +24,6 @@ impl<'a, 'b> DeltaNetState<'a, 'b> {
         }
     }
 
-    pub(super) fn set(&mut self, offset: usize, value: f32) {
-        self.chunks[offset / self.chunk][offset % self.chunk] = value;
-    }
-
     pub(super) fn row_mut(&mut self, offset: usize) -> (&mut [f32], &mut [f32]) {
         let (block, at) = (offset / self.chunk, offset % self.chunk);
         let first_len = (self.chunk - at).min(self.head_dim);
@@ -39,10 +35,6 @@ impl<'a, 'b> DeltaNetState<'a, 'b> {
             &mut []
         };
         (first, rest)
-    }
-
-    pub(super) fn at(&self, offset: usize) -> f32 {
-        self.chunks[offset / self.chunk][offset % self.chunk]
     }
 
     pub(super) fn row(&self, offset: usize) -> (&[f32], &[f32]) {
@@ -59,9 +51,8 @@ impl<'a, 'b> DeltaNetState<'a, 'b> {
     }
 }
 
-/// Part of a state page as one worker of the AVX2 variant sees it, or the history tail: whole
-/// pieces or splits of them covering a contiguous range of the page that starts `base`
-/// floats in. Piece lengths are arbitrary; a row may straddle two consecutive pieces.
+/// A worker sees a contiguous range starting at `base` floats into the page.
+/// A row may straddle two consecutive pieces.
 #[cfg(target_arch = "x86_64")]
 pub(super) struct PageView<'a> {
     pieces: Vec<&'a mut [f32]>,
@@ -103,18 +94,6 @@ impl<'a> PageView<'a> {
             &mut []
         };
         (first, rest)
-    }
-
-    pub(super) fn at(&self, offset: usize) -> f32 {
-        let at = offset - self.base;
-        let piece = self.bounds.partition_point(|&bound| bound <= at) - 1;
-        self.pieces[piece][at - self.bounds[piece]]
-    }
-
-    pub(super) fn set(&mut self, offset: usize, value: f32) {
-        let at = offset - self.base;
-        let piece = self.bounds.partition_point(|&bound| bound <= at) - 1;
-        self.pieces[piece][at - self.bounds[piece]] = value;
     }
 }
 

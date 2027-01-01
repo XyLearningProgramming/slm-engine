@@ -1,5 +1,6 @@
 use super::preamble::Gates;
 use super::preamble::preamble;
+use super::preamble::save_history;
 use super::state::DeltaNetLayer;
 use super::state::DeltaNetRead;
 use super::state::DeltaNetState;
@@ -32,12 +33,18 @@ pub(crate) fn delta_net(
         }
         let (read, write) = pages.sequence(seq);
         let previous = DeltaNetRead::new(read, layer.head_dim);
+        save_history(
+            &layer,
+            &previous,
+            write,
+            &mixed_qkv[first * width..last * width],
+        );
         let mut state = DeltaNetState::new(write, layer.head_dim);
         for i in first..last {
             layer.token(
                 &mut state,
                 (&previous, i == first),
-                &mixed_qkv[i * width..][..width],
+                &mixed_qkv[first * width..(i + 1) * width],
                 &b[i * heads..][..heads],
                 &a[i * heads..][..heads],
                 &mut core_attn_out[i * value_dim..][..value_dim],
@@ -62,16 +69,7 @@ impl DeltaNetLayer<'_> {
         let hd = self.head_dim;
         let key_dim = self.n_k_heads * hd;
         let (previous, starts_the_step) = previous;
-        preamble(
-            self,
-            state,
-            previous,
-            starts_the_step,
-            qkv,
-            betas,
-            alphas,
-            gates,
-        );
+        preamble(self, previous, qkv, betas, alphas, gates);
         let scale = 1.0 / (hd as f32).sqrt();
         let conv = &self.conv[..];
         for h in 0..self.n_heads {
@@ -176,6 +174,41 @@ mod tests {
             fixtures::reference(&shape, &read, &qkv, &b, &a, &dt_bias, &ssm_a, &conv_weight);
         fixtures::close(&out, &want_out);
         fixtures::close(&pages[0], &want_page);
+    }
+
+    #[test]
+    fn prefill_and_repeated_decode_leave_identical_fragmented_history() {
+        for kernel in [2, 3, 4, 5] {
+            let mut shape = fixtures::small();
+            shape.kernel = kernel;
+            let len = shape.state_floats();
+            shape.pieces = (0..len).step_by(65).map(|at| (len - at).min(65)).collect();
+            let mut seed = 53;
+            let steps = kernel + 3;
+            let read = fixtures::random_vec(&mut seed, len);
+            let (qkv, b, a) = fixtures::rows(&shape, &mut seed, steps);
+            let (bias, decay, weights) = fixtures::weights(&shape, 9);
+            let run = |page: &[f32], start: usize, end: usize| {
+                let rows = &qkv[start * shape.width()..end * shape.width()];
+                let heads = start * shape.heads..end * shape.heads;
+                fixtures::run(
+                    delta_net,
+                    &shape,
+                    &[(page, rows, &b[heads.clone()], &a[heads])],
+                    &bias,
+                    &decay,
+                    &weights,
+                )
+            };
+            let (expected, pages) = run(&read, 0, steps);
+            for cut in 1..steps {
+                let (mut out, prefix) = run(&read, 0, cut);
+                let (suffix, final_pages) = run(&prefix[0], cut, steps);
+                out.extend(suffix);
+                assert_eq!(out, expected, "kernel {kernel}, cut {cut}");
+                assert_eq!(final_pages, pages, "kernel {kernel}, cut {cut}");
+            }
+        }
     }
 
     #[test]
