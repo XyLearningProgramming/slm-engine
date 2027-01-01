@@ -13,6 +13,7 @@ uv run slm-bench prepare --safetensors   # Qwen3-0.6B safetensors, for vLLM
 uv run slm-bench corpus && uv run slm-bench prompts   # once: corpus and prompts cut to exact token counts
 uv run slm-bench run --servers llamacpp-qwen35,llamacpp-qwen35-free,llamacpp-qwen06,llamacpp-qwen06-free,vllm-qwen06 --reps 2 --sweeps
 uv run slm-bench build               # the slm-engine adapter image, from this worktree's engine source
+uv run slm-bench pilot --server slm-qwen35-x86-q4 --length 1024 --conc 1
 uv run slm-bench run --servers slm-qwen35-scalar --quick   # the engine under the pod's limits (256 and 1,024 tokens, 1 and 2 slots)
 uv run slm-bench report results/<run id>
 uv run slm-bench mlflow results/<run id>     # browsable index (SQLite store), then:
@@ -33,6 +34,8 @@ uv run mlflow ui --backend-store-uri sqlite:///results/<run id>/mlflow.db
 | `llamacpp-qwen06-free` | same | same | as the free series | 2 CPUs, 3 GiB |
 | `vllm-qwen06` | vLLM 0.36.0 CPU (`vllm/vllm-openai-cpu:v0.36.0-arm64`) | Qwen3-0.6B FP16 safetensors | `VLLM_CPU_KVCACHE_SPACE=1 VLLM_CPU_OMP_THREADS_BIND=0-1`, `--dtype float16 --max-model-len (prompt + 128) --max-num-seqs N --enable-prefix-caching` | 2 CPUs, 6 GiB |
 | `slm-qwen35-scalar` | this engine, scalar kernels, through `benchmark/server` (an adapter that gives `AsyncLLM` the same streaming chat API, `/health` and `/metrics`; the library stays serverless) | Qwen3.5-0.8B Q4_K_M (532 MB) | `--threads 2 --max-model-len (prompt + 128) --max-num-seqs N --prefix-caching true --kernels scalar`; the engine reads the cgroup's memory limit and sizes its pool from it | 2 CPUs, 1 GiB (the pod) |
+| `slm-qwen35-x86-q4` | slm-engine, AVX2, VPS profile | Qwen3.5-0.8B Q4_K_M | `--kv-cache-dtype q4` | 2 CPUs, 1 GiB |
+| `slm-qwen35-x86` | slm-engine, AVX2, parity control | Same weights | `--kv-cache-dtype f16` | 2 CPUs, 1 GiB |
 
 On the Mac, the native scalar image and the `linux/amd64` image have separate tags. Use `slm-qwen35-x86` and `llamacpp-qwen35-x86` for the two-CPU comparison. The `slm-qwen35-x86-default` control runs with ten CPUs and no container memory cap. The adapter checks `--kernels` against the implementation selected at runtime. On a native AVX2 host use the x86 key. Plots still recognize the historical `slm-qwen35` key.
 
@@ -66,6 +69,8 @@ Each scenario drops the Docker VM's page cache, starts a fresh container, waits 
 | Cores used | Δ `cpu.stat usage_usec` over the request window / its wall time (2.0 = the whole quota) |
 | Memory after load, peak | cgroup `memory.current` right after `/health`, and the larger of the sampled maximum and `memory.peak` |
 | Load | container start to `/health` |
+
+The adapter includes the cache format in its startup line and reports reused tokens in `usage.prompt_tokens_details.cached_tokens`. The report shows median TTFT and mean reused tokens per request for each wave in `summary.md` and `waves.csv`. Wave 1 is cold, wave 2 is the first chance to reuse a prefix, and wave 3 can use a learned junction. A prompt that fits in one prefill chunk can have zero hits on wave 2. Missing counters appear as unknown.
 
 Cache reuse is read from the servers: llama.cpp reports `timings.cache_n` and `prompt_n` per request (tokens reused, tokens read again); vLLM reports `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total`, read per wave. A client never guesses.
 

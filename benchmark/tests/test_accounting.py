@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import httpx
 
+from bench.report import markdown_tables, prompt_waves, rows_main
 from bench.scenario import Scenario, summarize
 from bench.servers import servers
 from bench.workload import chat
@@ -56,3 +57,29 @@ class Accounting(unittest.IsolatedAsyncioTestCase):
         result = summary([dict(record(2), prompt_evaluated=30)], [], "llamacpp-qwen35")
         self.assertEqual(result["reused_tokens"], 1024)
         self.assertEqual(result["prompt_evaluated_source"], "timings.prompt_n")
+
+    def test_kv_profiles_and_three_distinct_waves(self):
+        for profile, dtype in [("slm-qwen35-x86", "f16"), ("slm-qwen35-x86-q4", "q4")]:
+            records = [
+                dict(record(i), prompt_cached=hit, prompt_evaluated=1054 - hit, ttft_ms=ms, e2el_ms=ms+10)
+                for i, (hit, ms) in enumerate([(0, 17000), (832, 3900), (1024, 500)], 1)
+            ]
+            scenario = summary(records, [], profile)
+            self.assertEqual(scenario["kv"], dtype)
+            flags = scenario["flags"]
+            self.assertEqual(flags[flags.index("--kv-cache-dtype") + 1], dtype)
+            tagged = [dict(r, scenario=scenario["id"]) for r in records]
+            row, = rows_main([scenario], tagged)
+            self.assertEqual([w["cached_tokens"] for w in row["prompt_waves"]], [0, 832, 1024])
+            report = markdown_tables([scenario], tagged)
+            self.assertIn("| 2 | 1 | 3.900 | 832.0 |", report)
+            self.assertIn("| 3 | 1 | 0.500 | 1024.0 |", report)
+
+    def test_wave_counters_cover_all_repetitions_or_stay_unknown(self):
+        rs = [record(2), record(2), {"wave": 2, "error": "timeout"}]
+        one = {"waves": [dict(wave=2, n=1, hits=832)]}
+        two = {"waves": [dict(wave=2, n=1, hits=1024)]}
+        result, = prompt_waves([one, two], rs)
+        self.assertEqual(result["cached_tokens"], 928)
+        result, = prompt_waves([one], rs)
+        self.assertIsNone(result["cached_tokens"])

@@ -23,7 +23,7 @@ use slm_engine::config::Config;
 use slm_engine::engine::AsyncLLM;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
-use slm_engine::kernels::{self, Isa};
+use slm_engine::kernels::{self, CacheFormat, Isa};
 use slm_engine::models;
 use slm_engine::sampling::SamplingParams;
 use slm_engine::tokenizer::Tokenizer;
@@ -45,9 +45,20 @@ struct Args {
     max_num_seqs: usize,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     prefix_caching: bool,
+    /// KV storage is independent of GGUF weight quantization.
+    #[arg(long, default_value = "f16", value_parser = cache_format)]
+    kv_cache_dtype: CacheFormat,
     /// Expected runtime kernels. Refuse to record a run under the wrong label.
     #[arg(long)]
     kernels: Option<String>,
+}
+
+fn cache_format(value: &str) -> Result<CacheFormat, &'static str> {
+    match value {
+        "f16" => Ok(CacheFormat::F16),
+        "q4" => Ok(CacheFormat::Q4),
+        _ => Err("expected f16 or q4"),
+    }
 }
 
 #[derive(Default)]
@@ -99,7 +110,10 @@ fn default_max_tokens() -> u32 {
 fn chat_prompt(messages: &[Message]) -> String {
     let mut prompt = String::new();
     for message in messages {
-        prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", message.role, message.content));
+        prompt.push_str(&format!(
+            "<|im_start|>{}\n{}<|im_end|>\n",
+            message.role, message.content
+        ));
     }
     prompt.push_str("<|im_start|>assistant\n");
     prompt
@@ -127,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config {
         memory_limit_bytes: Some(1 << 30),
         num_threads: args.threads,
+        kv_cache_dtype: Some(args.kv_cache_dtype),
         max_model_len: args.max_model_len,
         max_num_seqs: Some(args.max_num_seqs),
         enable_prefix_caching: Some(args.prefix_caching),
@@ -135,7 +150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = AsyncLLM::new(model, tokenizer, &config)?;
     let resolved = engine.config();
     let memory = engine.memory();
-    eprintln!("slm-bench-server: kernels {kernels}");
+    eprintln!(
+        "slm-bench-server: kernels {kernels}, KV {:?}",
+        resolved.cache.kv_cache_dtype
+    );
     eprintln!(
         "slm-bench-server: weights {:.0} MiB, cache pool {:.0} MiB ({} blocks of {} B), step buffers {:.0} MiB; max_model_len {}, max_num_seqs {}, step budget {} tokens, {} threads",
         memory.model_bytes as f64 / 1048576.0,
@@ -148,7 +166,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved.scheduler.max_num_batched_tokens,
         resolved.num_threads
     );
-    let app = Arc::new(App { engine: Mutex::new(engine), counters: Counters::default(), memory, kernels });
+    let app = Arc::new(App {
+        engine: Mutex::new(engine),
+        counters: Counters::default(),
+        memory,
+        kernels,
+    });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/health", get(health))
@@ -223,12 +246,22 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
                         if output.finished {
                             let sent_tokens = completion.token_ids.len();
                             if let Some(p) = prompt_tokens {
-                                app.counters.prompt_tokens.fetch_add(p as u64, Ordering::Relaxed);
-                                app.counters.cached_tokens.fetch_add(cached as u64, Ordering::Relaxed);
+                                app.counters
+                                    .prompt_tokens
+                                    .fetch_add(p as u64, Ordering::Relaxed);
+                                app.counters
+                                    .cached_tokens
+                                    .fetch_add(cached as u64, Ordering::Relaxed);
                             }
-                            app.counters.output_tokens.fetch_add(sent_tokens as u64, Ordering::Relaxed);
+                            app.counters
+                                .output_tokens
+                                .fetch_add(sent_tokens as u64, Ordering::Relaxed);
                             if request.stream_options.include_usage {
-                                let _ = tx.send(Ok(Event::default().data(usage_json(prompt_tokens, sent_tokens, cached))));
+                                let _ = tx.send(Ok(Event::default().data(usage_json(
+                                    prompt_tokens,
+                                    sent_tokens,
+                                    cached,
+                                ))));
                             }
                             let _ = tx.send(Ok(Event::default().data("[DONE]")));
                             break;
@@ -236,7 +269,9 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        let _ = tx.send(Ok(Event::default().data(json!({"error": e.to_string()}).to_string())));
+                        let _ = tx.send(Ok(
+                            Event::default().data(json!({"error": e.to_string()}).to_string())
+                        ));
                         break;
                     }
                 }
@@ -244,8 +279,8 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
             }
         });
         Sse::new(UnboundedReceiverStream::new(rx))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+            .keep_alive(KeepAlive::default())
+            .into_response()
     } else {
         let output = loop {
             match collector.try_get_nowait() {
@@ -257,9 +292,15 @@ async fn chat(State(app): State<Arc<App>>, Json(request): Json<ChatRequest>) -> 
         };
         let completion = &output.outputs[0];
         let n_out = completion.token_ids.len();
-        app.counters.prompt_tokens.fetch_add(output.prompt_token_ids.len() as u64, Ordering::Relaxed);
-        app.counters.cached_tokens.fetch_add(output.num_cached_tokens as u64, Ordering::Relaxed);
-        app.counters.output_tokens.fetch_add(n_out as u64, Ordering::Relaxed);
+        app.counters
+            .prompt_tokens
+            .fetch_add(output.prompt_token_ids.len() as u64, Ordering::Relaxed);
+        app.counters
+            .cached_tokens
+            .fetch_add(output.num_cached_tokens as u64, Ordering::Relaxed);
+        app.counters
+            .output_tokens
+            .fetch_add(n_out as u64, Ordering::Relaxed);
         Json(json!({
             "choices": [{"index": 0, "message": {"role": "assistant", "content": completion.text}, "finish_reason": finish(completion)}],
             "usage": {"prompt_tokens": output.prompt_token_ids.len(), "completion_tokens": n_out, "total_tokens": output.prompt_token_ids.len() + n_out},
@@ -284,5 +325,31 @@ fn usage_json(prompt_tokens: Option<usize>, completion_tokens: usize, cached: us
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({"error": {"message": message, "type": "invalid_request_error"}}))).into_response()
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": "invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_format_is_independent_of_model_quantization() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                ["bench", "--model", "Q4_K_M.gguf"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert_eq!(parse(&[]).unwrap().kv_cache_dtype, CacheFormat::F16);
+        assert_eq!(
+            parse(&["--kv-cache-dtype", "q4"]).unwrap().kv_cache_dtype,
+            CacheFormat::Q4
+        );
+        assert!(parse(&["--kv-cache-dtype", "q8_0"]).is_err());
+    }
 }
