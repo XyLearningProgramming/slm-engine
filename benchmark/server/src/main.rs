@@ -46,8 +46,8 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     prefix_caching: bool,
     /// KV storage is independent of GGUF weight quantization.
-    #[arg(long, default_value = "f16", value_parser = cache_format)]
-    kv_cache_dtype: CacheFormat,
+    #[arg(long, value_name = "q4|f16")]
+    kv_cache_dtype: Option<CacheFormat>,
     /// Expected runtime kernels. Refuse to record a run under the wrong label.
     #[arg(long)]
     kernels: Option<String>,
@@ -58,20 +58,12 @@ impl Args {
         Config {
             memory_limit_bytes: cgroup_limit.or(Some(1 << 30)),
             num_threads: self.threads,
-            kv_cache_dtype: Some(self.kv_cache_dtype),
+            kv_cache_dtype: self.kv_cache_dtype,
             max_model_len: self.max_model_len,
             max_num_seqs: Some(self.max_num_seqs),
             enable_prefix_caching: Some(self.prefix_caching),
             ..Config::default()
         }
-    }
-}
-
-fn cache_format(value: &str) -> Result<CacheFormat, &'static str> {
-    match value {
-        "f16" => Ok(CacheFormat::F16),
-        "q4" => Ok(CacheFormat::Q4),
-        _ => Err("expected f16 or q4"),
     }
 }
 
@@ -362,10 +354,14 @@ mod tests {
                     .chain(extra.iter().copied()),
             )
         };
-        assert_eq!(parse(&[]).unwrap().kv_cache_dtype, CacheFormat::F16);
+        assert_eq!(parse(&[]).unwrap().engine_config(None).kv_cache_dtype, None);
+        assert_eq!(
+            parse(&["--kv-cache-dtype", "f16"]).unwrap().kv_cache_dtype,
+            Some(CacheFormat::F16)
+        );
         assert_eq!(
             parse(&["--kv-cache-dtype", "q4"]).unwrap().kv_cache_dtype,
-            CacheFormat::Q4
+            Some(CacheFormat::Q4)
         );
         assert!(parse(&["--kv-cache-dtype", "q8_0"]).is_err());
     }

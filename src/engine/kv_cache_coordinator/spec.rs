@@ -30,7 +30,7 @@ pub enum CacheSpec {
 pub(crate) fn cache_layout(
     specs: &[CacheSpec],
     block_tokens: usize,
-    format: CacheFormat,
+    format: Option<CacheFormat>,
 ) -> Result<(KvLayout, Vec<StateGroup>)> {
     let mut attention = specs.iter().filter_map(|spec| match *spec {
         CacheSpec::FullAttention {
@@ -42,7 +42,7 @@ pub(crate) fn cache_layout(
             head_dim,
             block_tokens,
             pages_per_block: layers,
-            format,
+            format: format.unwrap_or_else(|| CacheFormat::for_head_dim(head_dim)),
         }),
         CacheSpec::RecurrentState { .. } => None,
     });

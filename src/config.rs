@@ -62,7 +62,8 @@ pub struct Config {
     /// Tokens per key/value page before the groups' pages are unified; the key/value block of
     /// the pool is a multiple of it. Default: 16.
     pub block_size: Option<usize>,
-    /// The storage format of the key/value cache. Default: 16-bit.
+    /// Storage for attention keys and values. Defaults to Q4 for head dimensions
+    /// divisible by 16, otherwise F16. Explicit Q4 requires a whole number of groups.
     pub kv_cache_dtype: Option<CacheFormat>,
     /// Keeps full key/value blocks and the state at block boundaries for later requests that
     /// start with the same tokens. Default: on.
@@ -206,7 +207,6 @@ impl Config {
                 "max_num_seqs and block_size must be above zero".into(),
             ));
         }
-        let kv_cache_dtype = self.kv_cache_dtype.unwrap_or(CacheFormat::F16);
         let enable_prefix_caching = self.enable_prefix_caching.unwrap_or(true);
         // The junction checkpoint is part of the local prefix cache, so it follows it unless
         // the client says otherwise.
@@ -272,7 +272,7 @@ impl Config {
             ))
         })?;
 
-        let (layout, groups) = cache_layout(&specs, block_size, kv_cache_dtype)?;
+        let (layout, groups) = cache_layout(&specs, block_size, self.kv_cache_dtype)?;
         let bytes_per_block = layout.pool_block_bytes().ok_or_else(overflow)?;
         let pages = groups
             .iter()
@@ -324,7 +324,7 @@ impl Config {
         let cache = CacheConfig {
             bytes_per_block,
             block_size,
-            kv_cache_dtype,
+            kv_cache_dtype: layout.format,
             num_blocks,
             enable_prefix_caching,
             enable_mamba_shared_prefix_checkpoint,
@@ -441,31 +441,38 @@ mod tests {
 
     #[test]
     fn unifies_the_pages_of_a_hybrid_model() {
-        let (layout, groups) = cache_layout(&specs(), 16, CacheFormat::F16).unwrap();
+        let (layout, groups) = cache_layout(&specs(), 16, Some(CacheFormat::F16)).unwrap();
         assert_eq!(layout.pool_block_bytes(), Some(196_608));
         assert_eq!(groups.len(), 18);
         assert!(groups.iter().all(|g| g.blocks_per_page == 6));
-        let (layout, groups) = cache_layout(&specs()[..1], 16, CacheFormat::F16).unwrap();
+        let (layout, groups) = cache_layout(&specs()[..1], 16, Some(CacheFormat::F16)).unwrap();
         assert_eq!(layout.pool_block_bytes(), Some(196_608));
         assert!(groups.is_empty());
-        assert!(cache_layout(&specs(), usize::MAX, CacheFormat::F16).is_err());
-        assert!(cache_layout(&all_layers_in_one_group(), 16, CacheFormat::F16).is_err());
+        assert!(cache_layout(&specs(), usize::MAX, Some(CacheFormat::F16)).is_err());
+        assert!(cache_layout(&all_layers_in_one_group(), 16, Some(CacheFormat::F16)).is_err());
     }
 
     #[test]
     fn sizes_one_pool_from_the_memory_limit() {
         let config = resolve(&one_gibibyte()).unwrap();
-        assert_eq!(config.cache.bytes_per_block, 196_608);
+        assert_eq!(config.cache.kv_cache_dtype, CacheFormat::Q4);
+        assert_eq!(config.cache.bytes_per_block, 61_440);
         assert_eq!(config.cache.block_size, 16);
         assert!(config.scheduler.max_num_batched_tokens >= 16, "{config:?}");
-        // Four sequences hold 1,300 blocks; the pool has a little room left.
-        assert!(config.cache.num_blocks >= 1_300, "{config:?}");
-        // One sequence holds the pool minus two live pages per group (18 groups of
-        // 6 blocks); the page kept at a boundary is reclaimed under pressure.
-        assert_eq!(
-            config.scheduler.max_model_len as usize,
-            (config.cache.num_blocks - 2 * 18 * 6) * 16
-        );
+        let f16 = resolve(&Config {
+            kv_cache_dtype: Some(CacheFormat::F16),
+            ..one_gibibyte()
+        })
+        .unwrap();
+        assert_eq!(f16.cache.bytes_per_block, 196_608);
+        assert!(config.cache.num_blocks >= 3 * f16.cache.num_blocks);
+        // Two live state pages per group. Boundary pages are reclaimable.
+        for (resolved, blocks) in [(&config, 19), (&f16, 6)] {
+            assert_eq!(
+                resolved.scheduler.max_model_len as usize,
+                (resolved.cache.num_blocks - 2 * 18 * blocks) * 16
+            );
+        }
         assert_eq!(config.scheduler.max_num_seqs, 4);
         assert_eq!(config.scheduler.long_prefill_token_threshold, 8);
         assert!(config.num_threads >= 1);
@@ -496,6 +503,15 @@ mod tests {
         };
         // No state groups, so every block holds key/value rows.
         let config = memory.resolve(&tiny).unwrap();
+        assert_eq!(config.cache.kv_cache_dtype, CacheFormat::F16);
+        assert!(
+            Config {
+                kv_cache_dtype: Some(CacheFormat::Q4),
+                ..memory.clone()
+            }
+            .resolve(&tiny)
+            .is_err()
+        );
         let capacity = config.cache.num_blocks * config.cache.block_size;
         assert_eq!(config.scheduler.max_model_len as usize, capacity);
         assert!((2..8192).contains(&capacity), "{config:?}");

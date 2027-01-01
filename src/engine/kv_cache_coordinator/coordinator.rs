@@ -49,7 +49,7 @@ impl KVCacheCoordinator {
         {
             return Err(Error::Cache("invalid cache pool dimensions".into()));
         }
-        let (layout, groups) = cache_layout(specs, config.block_size, config.kv_cache_dtype)?;
+        let (layout, groups) = cache_layout(specs, config.block_size, Some(config.kv_cache_dtype))?;
         if layout.pool_block_bytes() != Some(config.bytes_per_block) {
             return Err(Error::Cache(
                 "pool block does not match the attention layout".into(),
