@@ -574,9 +574,10 @@ impl EngineCore {
         batch.add_zero_pages(self.cache.take_zero_pages());
         batch.set_connector_meta(self.connector.build_connector_meta());
         let entries = batch.entries().to_vec();
+        // Inline submission runs the entire forward and sampler on this thread.
+        let schedule = started.elapsed();
         self.execute.submit(batch)?;
         Scheduler::update_after_schedule(&mut self.sequences, &entries);
-        let schedule = started.elapsed();
         self.in_flight.push_back((id, entries, schedule));
         Ok(())
     }
