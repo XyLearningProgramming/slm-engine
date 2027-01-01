@@ -57,7 +57,7 @@ slm-engine/
 │   │   ├── model_runner.rs         # ModelRunner on the executor thread: Batch, execute and sample
 │   │   └── output_processor.rs     # step outputs to request outputs; the per-request collector
 ├── slm-cli/
-│   └── src/main.rs             # test CLI: slm generate <model> --prompt <text> --max-tokens <n>
+│   └── src/main.rs             # slm generate for raw completion, slm chat for one user turn
 └── tests/
     ├── common/                 # helpers shared by the integration tests
     ├── fixtures/               # llama.cpp's tokens and answers, and its tokenizer output
@@ -162,6 +162,7 @@ Conventions:
 ### Files and tokenizer
 - A model file is a local GGUF path, used as it is, or `owner/repo:file.gguf` or `owner/repo@commit:file.gguf`, downloaded once into the Hugging Face cache and reused. Tests use `models::qwen35::MODEL_QWEN3_5_0_8B`, pinned to one commit.
 - `Tokenizer::from_gguf` builds a byte-level BPE tokenizer (`encode`, `decode`) from the file's tokenizer metadata and the splitting rule named in `tokenizer.ggml.pre`; `tokenizer.rs` keeps the table of rules (`qwen35` only), because the GGUF stores the rule's name and not the rule. Chat templates are rendered by the caller.
+- Like vLLM v1's `vllm/renderers/hf.py`, prepare chat messages before inference. The CLI and benchmark adapter use MiniJinja directly in their own packages. The engine accepts raw prompts and has no template dependency. `slm chat` uses the GGUF's `tokenizer.chat_template` and leaves thinking to the template unless overridden. `slm generate` takes raw text. The speed harness explicitly requests `enable_thinking=false` across servers.
 
 ## Working process
 

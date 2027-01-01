@@ -6,6 +6,18 @@ CPU-only Rust inference library for small language models, structured like vLLM 
 - **CPU**: AMD EPYC-Genoa, 2 cores in the pod, 256-bit AVX2 + FMA; no AVX-512 or VNNI.
 - **Details**: see [AGENTS.md](AGENTS.md).
 
+## Chat and raw prompts
+
+`slm chat` formats a user message with the Jinja template stored in the GGUF's `tokenizer.chat_template`. It requests a new assistant turn. The pinned Qwen3.5-0.8B template defaults to thinking off. Use `--enable-thinking` or `--enable-thinking false` to override the template.
+
+```sh
+slm chat model.gguf --system "Answer briefly." --prompt "What is 2 + 2?"
+slm chat model.gguf --prompt "What is 2 + 2?" --enable-thinking
+slm generate model.gguf --prompt "The capital of France is"
+```
+
+Use `slm generate` for raw text and prompts that already have delimiters. Chat requires a compatible template. The CLI and benchmark adapter each handle their own formatting. Library callers prepare their prompts before calling `AsyncLLM`.
+
 ## Attention cache precision
 
 Q4 is the default for Qwen3.5. Each group of 16 keys or values uses 10 bytes. This increases the number of tokens the cache pool can hold within the same memory budget. The model weights and recurrent state keep their own formats.
