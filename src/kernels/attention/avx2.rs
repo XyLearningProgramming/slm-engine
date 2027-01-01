@@ -182,8 +182,7 @@ unsafe fn accumulate(acc: &mut [f32], values: &[u8], weight: f32) {
     }
 }
 
-/// Attention of one query token and head over the 16-bit cache: the scalar variant's arithmetic
-/// in the scalar variant's order, except the score dot product's `f64` partial sums.
+/// A group of four heads shares whole blocks. The single-head path also handles a partial block.
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn attend_f16(
@@ -197,6 +196,11 @@ pub(super) unsafe fn attend_f16(
     work: &mut [f32],
 ) {
     let hd = cache.layout.head_dim;
+    if out.len() == 4 * hd {
+        return unsafe {
+            attend_blocks::<4, F16_BYTES>(out, q, cache, kv, block_table, end, scale, work)
+        };
+    }
     let (query, gate) = q.split_at(hd);
     let (vkq, rounded) = work.split_at_mut(hd);
     unsafe { round_query(rounded, query) };
@@ -247,14 +251,37 @@ unsafe fn dequant_block(bytes: &[u8]) -> (__m256, __m256) {
     }
 }
 
+// Bytes per group of 16 consecutive values in the cache.
+const Q4_BYTES: usize = 10;
+const F16_BYTES: usize = 32;
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn unpack<const BYTES: usize>(bytes: &[u8; BYTES]) -> (__m256, __m256) {
+    match BYTES {
+        Q4_BYTES => unsafe { dequant_block(bytes) },
+        // SAFETY: the two unaligned loads each cover half of the 32-byte block.
+        F16_BYTES => unsafe {
+            (
+                _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().cast())),
+                _mm256_cvtph_ps(_mm_loadu_si128(bytes[16..].as_ptr().cast())),
+            )
+        },
+        _ => unreachable!(),
+    }
+}
+
 /// Each KV block serves all N queries before advancing. The reduction within a head
 /// stays in the same lane and token order as the single-head kernel.
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q4<const N: usize>(keys: &[u8], rounded: &[f32], hd: usize) -> [f32; N] {
+unsafe fn dot_blocks<const N: usize, const BYTES: usize>(
+    keys: &[u8],
+    rounded: &[f32],
+    hd: usize,
+) -> [f32; N] {
     let mut low = [_mm256_setzero_pd(); N];
     let mut high = [_mm256_setzero_pd(); N];
-    for (b, bytes) in keys.as_chunks::<10>().0.iter().enumerate() {
-        let (first, second) = unsafe { dequant_block(bytes) };
+    for (b, bytes) in keys.as_chunks::<BYTES>().0.iter().enumerate() {
+        let (first, second) = unsafe { unpack(bytes) };
         for h in 0..N {
             let q = &rounded[h * hd + b * 16..][..16];
             let products = unsafe {
@@ -281,14 +308,14 @@ unsafe fn dot_q4<const N: usize>(keys: &[u8], rounded: &[f32], hd: usize) -> [f3
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn accumulate_q4<const N: usize>(
+unsafe fn accumulate_blocks<const N: usize, const BYTES: usize>(
     acc: &mut [f32],
     values: &[u8],
     weights: [f32; N],
     hd: usize,
 ) {
-    for (b, bytes) in values.as_chunks::<10>().0.iter().enumerate() {
-        let (first, second) = unsafe { dequant_block(bytes) };
+    for (b, bytes) in values.as_chunks::<BYTES>().0.iter().enumerate() {
+        let (first, second) = unsafe { unpack(bytes) };
         for (h, &weight) in weights.iter().enumerate() {
             let by = _mm256_set1_ps(weight);
             let dst = &mut acc[h * hd + b * 16..][..16];
@@ -306,7 +333,28 @@ unsafe fn accumulate_q4<const N: usize>(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn attend_q4<const N: usize>(
+pub(super) unsafe fn attend_q4(
+    out: &mut [f32],
+    q: &[f32],
+    cache: &KvView,
+    kv: usize,
+    block_table: &[u32],
+    end: usize,
+    scale: f32,
+    work: &mut [f32],
+) {
+    unsafe {
+        if out.len() == 4 * cache.layout.head_dim {
+            attend_blocks::<4, Q4_BYTES>(out, q, cache, kv, block_table, end, scale, work)
+        } else {
+            attend_blocks::<1, Q4_BYTES>(out, q, cache, kv, block_table, end, scale, work)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attend_blocks<const N: usize, const BYTES: usize>(
     out: &mut [f32],
     q: &[f32],
     cache: &KvView,
@@ -317,6 +365,8 @@ pub(super) unsafe fn attend_q4<const N: usize>(
     work: &mut [f32],
 ) {
     let hd = cache.layout.head_dim;
+    debug_assert!(hd.is_multiple_of(16));
+    debug_assert_eq!(cache.layout.format.head_bytes(16), BYTES);
     let (vkq, rounded) = work.split_at_mut(N * hd);
     for h in 0..N {
         unsafe { round_query(&mut rounded[h * hd..][..hd], &q[h * 2 * hd..][..hd]) };
@@ -328,7 +378,7 @@ pub(super) unsafe fn attend_q4<const N: usize>(
     for t in 0..=end {
         let offset = cache.layout.row_offset(block_table, t) + kv * head_bytes;
         let keys = &cache.k[offset..][..head_bytes];
-        let scores = unsafe { dot_q4::<N>(keys, rounded, hd) };
+        let scores = unsafe { dot_blocks::<N, BYTES>(keys, rounded, hd) };
         let mut weights = [0.0; N];
         for h in 0..N {
             let score = scores[h] * scale;
@@ -344,7 +394,7 @@ pub(super) unsafe fn attend_q4<const N: usize>(
             sums[h] += weights[h];
         }
         let values = &cache.v[offset..][..head_bytes];
-        unsafe { accumulate_q4(vkq, values, weights, hd) };
+        unsafe { accumulate_blocks::<N, BYTES>(vkq, values, weights, hd) };
     }
     for (h, sum) in sums.into_iter().enumerate() {
         let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
@@ -362,6 +412,7 @@ mod tests {
     use crate::kernels::CacheFormat;
     use crate::kernels::Isa;
     use crate::kernels::KvLayout;
+    use crate::kernels::ThreadPool;
     use crate::kernels::isa;
 
     /// Which variant a comparison runs.
@@ -437,7 +488,7 @@ mod tests {
                         &mut work,
                     ),
                     (Variant::Avx2, CacheFormat::Q4) => unsafe {
-                        attend_q4::<1>(
+                        attend_q4(
                             output,
                             query,
                             &cache,
@@ -635,10 +686,17 @@ mod tests {
             skipped();
             return;
         }
-        for format in [CacheFormat::F16, CacheFormat::Q4] {
+        let pools = [2, 4].map(|n| ThreadPool::new(n).unwrap());
+        for (format, n_kv_heads, head_dim) in [
+            (CacheFormat::F16, 4, 128),
+            (CacheFormat::Q4, 4, 128),
+            (CacheFormat::F16, 2, 256),
+            (CacheFormat::Q4, 2, 256),
+            (CacheFormat::F16, 2, 19),
+        ] {
             let layout = KvLayout {
-                n_kv_heads: 4,
-                head_dim: 128,
+                n_kv_heads,
+                head_dim,
                 block_tokens: 16,
                 pages_per_block: 1,
                 format,
@@ -666,8 +724,8 @@ mod tests {
                     assert_eq!(scalar_bytes, avx2_bytes, "token {t}");
                 }
             }
-            let heads = 16;
-            for rows in [1, 40] {
+            let heads = 4 * n_kv_heads;
+            for rows in [1, 2, 40] {
                 let q: Vec<f32> = (0..rows * heads * 2 * layout.head_dim)
                     .map(|_| random.next_f32())
                     .collect();
@@ -681,16 +739,22 @@ mod tests {
                     k: &k,
                     v: &v,
                 };
-                scalar::attention(
-                    &mut dispatched,
-                    &q,
-                    &cache,
-                    heads,
-                    &[0, rows as u32],
-                    &[tokens as u32],
-                    &table,
-                );
-                assert_same_bits(&dispatched, &expected);
+                // With two KV heads and a single token only the smaller pool can group.
+                for pool in &pools {
+                    dispatched.fill(f32::NAN);
+                    pool.install(|| {
+                        scalar::attention(
+                            &mut dispatched,
+                            &q,
+                            &cache,
+                            heads,
+                            &[0, rows as u32],
+                            &[tokens as u32],
+                            &table,
+                        );
+                    });
+                    assert_same_bits(&dispatched, &expected);
+                }
             }
         }
     }
