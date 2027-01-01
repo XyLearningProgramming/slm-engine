@@ -67,9 +67,9 @@ pub struct Sequence {
     /// The boundary this request may retire on its next publication. Shared junctions
     /// remain in the cache independently.
     pub(super) replaceable_checkpoint: Option<BlockHash>,
-    /// Whole tokens of a shared prefix whose blocks this sequence found but cannot resume
-    /// from, where an earlier request with the same tokens stopped; as vLLM's
-    /// `Request.shared_prefix_boundary`, zero when there is none.
+    /// Block-aligned junction to keep for another request, discovered from
+    /// cached KV blocks or an overlapping prompt. Zero means no known junction,
+    /// as in vLLM's `Request.shared_prefix_boundary`.
     pub shared_prefix_boundary: usize,
     /// Tokens a prefix cache hit spared this sequence.
     pub num_cached_tokens: usize,

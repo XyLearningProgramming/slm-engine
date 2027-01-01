@@ -376,3 +376,141 @@ fn an_invalid_connector_prefix_length_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_cold_sibling_waits_without_reserving_blocks_or_blocking_unrelated_work() {
+    let other = Sequence::new(
+        2,
+        vec![3; 8],
+        SamplingParams::default(),
+        slm_engine::sampling::Rng::new(0),
+    );
+    let mut sequences = [sequence(0, 224), sequence(1, 193), other];
+    let mut scheduler = new_scheduler(228, 4);
+    let mut cache = new_hybrid_cache(80, true);
+    for index in 0..3 {
+        scheduler.add(index);
+    }
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&first), [(0, 192), (2, 8)]);
+    assert_eq!(first.prefix_cache_queries, 232);
+    assert_eq!(first.prefix_cache_hits, 0);
+    assert_eq!(sequences[1].status, SequenceStatus::Waiting);
+    assert_eq!(scheduler.num_waiting(&sequences), 1);
+    advance(&mut sequences, &mut cache, &first);
+    let next = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&next), [(0, 8), (1, 1)]);
+    assert_eq!(next.prefix_cache_queries, 193);
+    assert_eq!(next.prefix_cache_hits, 192);
+    assert_eq!(sequences[1].num_computed_tokens, 192);
+}
+
+#[test]
+fn lookahead_only_reuses_a_confirmed_boundary_and_replays_the_final_block() {
+    let mut sequences = [sequence(0, 256), sequence(1, 256)];
+    let mut scheduler = new_scheduler(130, 2);
+    let mut cache = new_hybrid_cache(160, true);
+    scheduler.add(0);
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&first), [(0, 128)]);
+    let first = [BatchEntry::new(0, 128, &sequences[0])];
+    Scheduler::update_after_schedule(&mut sequences, &first);
+    scheduler.add(1);
+    let second = scheduler
+        .schedule(
+            &mut sequences,
+            &mut cache,
+            false,
+            &mut *NOOP.lock().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(scheduled(&second), [(0, 124)]);
+    let second = [BatchEntry::new(0, 124, &sequences[0])];
+    Scheduler::update_after_schedule(&mut sequences, &second);
+    Scheduler::update_from_output(&mut sequences, &first, &[], &mut cache);
+    let third = scheduler
+        .schedule(
+            &mut sequences,
+            &mut cache,
+            false,
+            &mut *NOOP.lock().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(scheduled(&third), [(0, 4)]);
+    assert_eq!(sequences[1].num_computed_tokens, 0);
+    let third = [BatchEntry::new(0, 4, &sequences[0])];
+    Scheduler::update_after_schedule(&mut sequences, &third);
+    Scheduler::update_from_output(&mut sequences, &second, &[], &mut cache);
+    let next = scheduler
+        .schedule(
+            &mut sequences,
+            &mut cache,
+            false,
+            &mut *NOOP.lock().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(scheduled(&next), [(0, 1), (1, 4)]);
+    assert_eq!(next.prefix_cache_hits, 252);
+}
+
+#[test]
+fn short_or_disabled_prefixes_and_submitted_chunks_are_left_alone() {
+    for (length, enabled) in [(128, true), (196, false)] {
+        let mut sequences = [sequence(0, length), sequence(1, length)];
+        let mut scheduler = new_scheduler(256, 2);
+        let mut cache = new_hybrid_cache(160, enabled);
+        scheduler.add(0);
+        scheduler.add(1);
+        let output = scheduler
+            .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+            .unwrap();
+        assert_eq!(scheduled(&output), [(0, length), (1, 8)]);
+    }
+    let mut sequences = [sequence(0, 224), sequence(1, 192)];
+    let mut scheduler = new_scheduler(256, 2);
+    let mut cache = new_hybrid_cache(160, true);
+    scheduler.add(0);
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&first), [(0, 224)]);
+    let entry = BatchEntry::new(0, 224, &sequences[0]);
+    Scheduler::update_after_schedule(&mut sequences, &[entry]);
+    scheduler.add(1);
+    let next = scheduler
+        .schedule(
+            &mut sequences,
+            &mut cache,
+            false,
+            &mut *NOOP.lock().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(scheduled(&next), [(0, 1), (1, 8)]);
+    assert_eq!(sequences[0].shared_prefix_boundary, 0);
+}
+
+#[test]
+fn a_connector_hit_takes_priority_over_an_overlapping_prompt() {
+    let mut sequences = [sequence(0, 320), sequence(1, 320)];
+    let mut scheduler = new_scheduler(130, 2);
+    let mut cache = new_hybrid_cache(200, true);
+    scheduler.add(0);
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    advance(&mut sequences, &mut cache, &first);
+    scheduler.add(1);
+    let mut connector = lookup::FirstLookup(Matched::Tokens(160));
+    let next = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut connector)
+        .unwrap();
+    assert_eq!(scheduled(&next), [(0, 128), (1, 2)]);
+    assert_eq!(sequences[0].shared_prefix_boundary, 0);
+    assert_eq!(sequences[1].num_computed_tokens, 288);
+}
