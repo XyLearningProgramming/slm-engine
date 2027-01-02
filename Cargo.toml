@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 description = "CPU-only inference engine for small language models"
 readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
 keywords = ["llm", "inference", "cpu"]
 
 [workspace]

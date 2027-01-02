@@ -1,10 +1,19 @@
-# Running the benchmark on the VPS node
+# VPS target
 
-Not run yet. These are the commands for the node recorded in slm-server issues #19 and #22 (AMD EPYC Genoa, 3 cores, 2 GiB; pod limits 2 CPUs and 1 GiB; model files under `/mnt/disks/ssd1/slm-data`).
+Checked read-only on 2027-01-02 through SSH and K3s. Both nodes expose three x86-64 AMD EPYC Genoa vCPUs and about 2 GiB of RAM. The model pod sees AVX2, FMA and F16C. The VM does not expose AVX-512 or VNNI.
 
-## What changes from the Mac run
+| Workload | CPU request | CPU limit | Memory request | Memory limit |
+|---|---:|---:|---:|---:|
+| Model server | 50m | 2 | 550 MiB | 1 GiB |
+| Chatty | 10m | 200m | 64 MiB | 384 MiB |
 
-| Item | Mac (this run) | VPS node |
+The model server's Helm values and live cgroup agree on the 2 CPU and 1 GiB limits. These are the limits used for the [local AVX2 benchmark](README.md). The node shares its CPUs and memory with other workloads. Local timings do not establish VPS performance.
+
+[Issue #10](https://github.com/XyLearningProgramming/slm-engine/issues/10) tracks a future target-node measurement. Record model page-ins, major faults, swap activity, memory peak and time to first token on each request. Use the same GGUF, template and output lengths as the local comparison.
+
+## Differences from the original Mac run
+
+| Item | Mac (archived run) | VPS node |
 |---|---|---|
 | Images | `ghcr.io/ggml-org/llama.cpp:server` (arm64), `vllm/vllm-openai-cpu:v0.36.0-arm64` | `ghcr.io/ggml-org/llama.cpp:server` (multi-arch), `vllm/vllm-openai-cpu:v0.36.0-x86_64` |
 | vLLM CPU requirements | NEON | vLLM's x86 docs recommend `avx512f`; the node has AVX2 and FMA only (#19), which vLLM lists as "limited features". If the image fails with an illegal instruction, build it from `docker/Dockerfile.cpu` in the vLLM source |

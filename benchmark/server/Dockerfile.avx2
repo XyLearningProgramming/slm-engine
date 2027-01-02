@@ -1,0 +1,9 @@
+# Native Linux run. Use the same userspace for the locally built adapter and llama.cpp b13880.
+FROM ghcr.io/ggml-org/llama.cpp@sha256:32ba20005892c83df1b9f609a27b5ccf58aa45e2f7539694a95c7dc971548461 AS llama
+# Restrict runtime dispatch even on hosts that expose AVX-512 or VNNI.
+RUN test -f /app/libggml-cpu-haswell.so && \
+    find /app -maxdepth 1 -name 'libggml-cpu-*.so' ! -name 'libggml-cpu-haswell.so' -delete
+
+FROM llama AS engine
+COPY slm-bench-server /usr/local/bin/
+ENTRYPOINT ["slm-bench-server"]

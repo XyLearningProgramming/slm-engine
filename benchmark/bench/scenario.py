@@ -19,7 +19,6 @@ import httpx
 import numpy as np
 
 from .prompts import suffix
-from .runner import drop_page_cache
 from .workload import CHAT_TEMPLATE_KWARGS, chat, counters, scrape
 
 
@@ -229,7 +228,7 @@ async def measure(runner, scenario: Scenario, prefixes: dict, cpus: int, http_ti
     metrics_text = ""
     limits = {}
     t_start = time.time()
-    drop_page_cache()
+    runner.prepare_cache()
     t0 = time.perf_counter()
     runner.start(name, server.image, server.command(scenario.conc, cache=scenario.cache, ctx=scenario.ctx), server.env(), server.port, shm=server.shm)
     try:
@@ -280,7 +279,7 @@ def write_artifacts(directory: Path, record: dict, requests: list[dict], samples
     (directory / f"{sid}.json").write_text(json.dumps(record, indent=1) + "\n")
     (directory / f"{sid}.requests.json").write_text(json.dumps(requests, indent=1) + "\n")
     with (directory / f"{sid}.samples.csv").open("w", newline="") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(["t_ns", "memory_current", "anon", "file", "cpu_usage_usec"])
         for s in samples:
             w.writerow([s.t_ns, s.mem, s.anon, s.file, s.cpu_usec])

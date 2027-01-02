@@ -1,12 +1,13 @@
 """Docker side of the harness: the model volume, the page cache, one server container at a time and its cgroup samples.
 
 Every scenario starts a fresh container, so a scenario's numbers describe one server start, as a pod start does.
-Model files live in a Docker volume, not a host bind mount, so the servers read them from the Linux VM's own disk and
-page cache. The page cache is dropped before every start, so each start reads the model from disk.
+The Docker Desktop profile uses a volume and clears the VM page cache. Native Linux can instead drop only
+the pages of a private model copy, which charges mapped weights to the new container without flushing the host.
 """
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ def docker(*args, check=True, timeout=900):
 
 
 def image_digest(image):
-    return docker("image", "inspect", image, "--format", "{{index .RepoDigests 0}}")
+    return docker("image", "inspect", image, "--format", "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}")
 
 
 def drop_page_cache():
@@ -69,10 +70,21 @@ class Sample:
 
 
 class DockerRunner:
-    def __init__(self, cpus: int, memory: str | None = None, platform: str | None = None):
+    def __init__(self, cpus: int, memory: str | None = None, platform: str | None = None, *,
+                 model_file: Path | None = None, cpuset: str | None = None):
         self.cpus = cpus
         self.memory = memory
         self.platform = platform
+        self.model_file = model_file
+        self.cpuset = cpuset
+
+    def prepare_cache(self):
+        if self.model_file is None:
+            drop_page_cache()
+        else:
+            with self.model_file.open("rb") as f:
+                os.fsync(f.fileno())
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
     def start(self, name, image, args, env, port, shm=None):
         docker("rm", "-f", name, check=False)
@@ -81,7 +93,10 @@ class DockerRunner:
             cmd += ["--platform", self.platform]
         if self.memory:
             cmd += ["--memory", self.memory, "--memory-swap", self.memory]
-        cmd += ["-v", f"{VOLUME}:{MODELS}:ro", "-p", f"127.0.0.1:{port}:{port}"]
+        if self.cpuset:
+            cmd += ["--cpuset-cpus", self.cpuset, "--ulimit", "memlock=-1:-1"]
+        source = self.model_file.parent if self.model_file else VOLUME
+        cmd += ["-v", f"{source}:{MODELS}:ro", "-p", f"127.0.0.1:{port}:{port}"]
         if shm:
             cmd += ["--shm-size", shm]
         for key, value in env.items():
@@ -107,7 +122,14 @@ class DockerRunner:
     def cgroup(self, name) -> dict:
         out = self.exec(name, "cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.current")
         lines = [line for line in out.splitlines() if line.strip()]
-        return {"cpu_max": lines[0], "memory_max": None if lines[1] == "max" else int(lines[1]), "memory_peak": int(lines[2]), "memory_current": int(lines[3])}
+        limits = {"cpu_max": lines[0], "memory_max": None if lines[1] == "max" else int(lines[1]), "memory_peak": int(lines[2]), "memory_current": int(lines[3])}
+
+        if self.cpuset:
+            cpus, swap = self.exec(name, "cat /sys/fs/cgroup/cpuset.cpus.effective /sys/fs/cgroup/memory.swap.max").splitlines()
+            maps = self.exec(name, "cat /proc/1/maps")
+            backends = sorted({Path(line.split()[-1]).name for line in maps.splitlines() if "libggml-cpu-" in line})
+            limits.update(cpuset=cpus, swap_max=int(swap), ggml_backends=backends)
+        return limits
 
     def logs(self, name) -> str:
         p = subprocess.run(["docker", "logs", name], capture_output=True, text=True)

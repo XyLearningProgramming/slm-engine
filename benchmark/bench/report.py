@@ -1,8 +1,4 @@
-"""Tables, dot plots and a `vllm bench serve`-shaped summary from one results directory.
-
-Every dot in a plot is one request: hollow for a cold request (wave 1 of a fresh server, nothing to reuse yet) and
-filled for a warm one. Summaries report medians; the raw per-request values stay in requests.jsonl.
-"""
+"""Summarize complete starts and retain per-request values in the raw data."""
 
 from __future__ import annotations
 
@@ -115,6 +111,10 @@ def prompt_waves(scenarios, requests):
         }
 
 
+def complete(scenario: dict) -> bool:
+    return not any(scenario.get(key) for key in ("error", "errors", "partial", "oom_killed"))
+
+
 def rows_main(scenarios, requests) -> list[dict]:
     """One row per server × length × concurrency: the median over the scenario starts of that cell."""
     cells: dict[tuple, list[dict]] = {}
@@ -123,20 +123,22 @@ def rows_main(scenarios, requests) -> list[dict]:
             cells.setdefault((s["server"], s.get("kind"), s.get("length"), s["conc"]), []).append(s)
     out = []
     for (server, kind, length, conc), ss in sorted(cells.items(), key=lambda kv: (ORDER.index(kv[0][0]) if kv[0][0] in ORDER else 99, kv[0][2], kv[0][3])):
-        reqs = [r for s in ss for r in scenario_requests(s, requests)]
+        # Incomplete starts retain their raw responses but cannot stand in for a complete workload.
+        oks = [s for s in ss if complete(s)]
+        failed = [s for s in ss if not complete(s)]
+        reqs = [r for s in oks for r in scenario_requests(s, requests)]
         g = lambda name, field: med([r[field] for r in reqs if group_of(ss[0], r) == name and field in r])  # noqa: E731
-        oks = [s for s in ss if "error" not in s]
-        failed = [s for s in ss if "error" in s]
         warm = [r for r in reqs if group_of(ss[0], r) == "warm"]
-        combined = {**ss[0], "waves": [w for s in ss for w in s.get("waves", [])]}
+        combined = {**ss[0], "waves": [w for s in oks for w in s.get("waves", [])]}
         out.append({
             "server": server, "kind": kind, "length": length, "conc": conc,
             "n_cold": sum(group_of(ss[0], r) == "cold" for r in reqs), "n_warm": len(warm), "n_off": sum(group_of(ss[0], r) == "off" for r in reqs),
             "ttft_cold": g("cold", "ttft_ms"), "ttft_warm": g("warm", "ttft_ms"), "ttft_off": g("off", "ttft_ms"),
             "reused_warm": reused_fraction(combined, reqs, "warm"),
-            "prompt_waves": list(prompt_waves(ss, reqs)) if kind == "main" else [],
+            "prompt_waves": list(prompt_waves(oks, reqs)) if kind == "main" else [],
             "tpot_cold": g("cold", "tpot_ms"), "tpot_warm": g("warm", "tpot_ms"), "tpot_off": g("off", "tpot_ms"),
             "e2el_cold": g("cold", "e2el_ms"), "e2el_warm": g("warm", "e2el_ms"), "e2el_off": g("off", "e2el_ms"),
+            "decode_tps": med([1000 / r["tpot_ms"] for r in reqs if "error" not in r and r.get("tpot_ms") and r.get("output_tokens", 0) > 1]),
             "out_tps_cold": med([1000 / r["tpot_ms"] for r in reqs if group_of(ss[0], r) == "cold" and r.get("tpot_ms")]),
             "out_tps_warm": med([1000 / r["tpot_ms"] for r in reqs if group_of(ss[0], r) == "warm" and r.get("tpot_ms")]),
             "prompt_tokens": med([r.get("prompt_tokens") for r in reqs if r.get("prompt_tokens")]),
@@ -144,6 +146,7 @@ def rows_main(scenarios, requests) -> list[dict]:
             "cores": med([s["cores_used"] for s in oks if s.get("cores_used")]),
             "mem_after_load": med([s["memory"]["after_load"] for s in oks if s.get("memory")]),
             "mem_peak": med([peak_of(s) for s in oks if peak_of(s) is not None]),
+            "oom": sum(bool(s.get("oom_killed")) for s in failed),
             "failed": len(failed), "failed_after": med([s.get("n_requests") for s in failed]) if failed else None,
             "starts": len(ss),
         })
@@ -155,14 +158,16 @@ def markdown_tables(scenarios, requests) -> str:
     lines = []
     if scenarios and all(s.get("chat_template_kwargs") == {"enable_thinking": False} for s in scenarios):
         lines += ["Requests use the server's model template and set `enable_thinking=false`.", ""]
-    lines += ["### Time to first token, time per token, end to end (medians over the starts of a cell)", "",
-             "| Server | Prompt | Slots | Starts | TTFT cold (s) | TTFT warm (s) | Reused (warm) | TPOT cold (ms) | TPOT warm (ms) | E2E cold (s) | E2E warm (s) | Out tok/s per request (warm) | Total out tok/s | Cores used |",
+    lines += ["### Time to first token, time per token, end to end (medians from complete starts)", "",
+             "| Server | Prompt | Slots | Starts | TTFT cold (s) | TTFT warm (s) | Reused (warm) | TPOT cold (ms) | TPOT warm (ms) | E2E cold (s) | E2E warm (s) | Decode tok/s (all waves) | Total out tok/s | Cores used |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if r["kind"] != "main":
             continue
-        note = "" if not r["failed"] else f" ({r['failed']} of {r['starts']} starts killed for memory)"
-        lines.append(f"| {LABELS.get(r['server'], r['server'])} | {fmt(r['prompt_tokens'], 0, unit=' tok')}{note} | {r['conc']} | {r['starts']} | {fmt(r['ttft_cold'], 2, scale=1000)} | {fmt(r['ttft_warm'], 2, scale=1000)} | {fmt(r['reused_warm'], 0, scale=0.01, unit='%') if r['reused_warm'] is not None else '–'} | {fmt(r['tpot_cold'], 0)} | {fmt(r['tpot_warm'], 0)} | {fmt(r['e2el_cold'], 1, scale=1000)} | {fmt(r['e2el_warm'], 1, scale=1000)} | {fmt(r['out_tps_warm'], 1)} | {fmt(r['total_out_tps'], 1)} | {fmt(r['cores'], 2)} |")
+        note = ""
+        if r["failed"]:
+            note = f" ({r['length']} prefix, {r['failed']} incomplete, {r['oom']} OOM)"
+        lines.append(f"| {LABELS.get(r['server'], r['server'])} | {fmt(r['prompt_tokens'], 0, unit=' tok')}{note} | {r['conc']} | {r['starts']} | {fmt(r['ttft_cold'], 2, scale=1000)} | {fmt(r['ttft_warm'], 2, scale=1000)} | {fmt(r['reused_warm'], 0, scale=0.01, unit='%') if r['reused_warm'] is not None else '–'} | {fmt(r['tpot_cold'], 0)} | {fmt(r['tpot_warm'], 0)} | {fmt(r['e2el_cold'], 1, scale=1000)} | {fmt(r['e2el_warm'], 1, scale=1000)} | {fmt(r['decode_tps'], 1)} | {fmt(r['total_out_tps'], 1)} | {fmt(r['cores'], 2)} |")
     lines += ["", "### First-token latency and prefix reuse by wave", "",
               "| Server | Prefix | Slots | Wave | Requests | Median TTFT (s) | Mean reused tokens per request |",
               "|---|---|---|---|---|---|---|"]
@@ -172,13 +177,14 @@ def markdown_tables(scenarios, requests) -> str:
                 f"| {LABELS.get(r['server'], r['server'])} | {r['length']} | {r['conc']} | {wave['wave']} "
                 f"| {wave['requests']} | {fmt(wave['ttft_ms'], 3, scale=1000)} | {fmt(wave['cached_tokens'], 1)} |"
             )
-    lines += ["", "### Memory and CPU (medians over the starts of a cell; the pod limit is 1,024 MiB)", "",
+    lines += ["", "### Memory and CPU (medians from complete starts, pod limit 1,024 MiB)", "",
               "| Server | Prompt | Slots | Memory after load (MiB) | Peak (MiB) | Anon at end (MiB) | Mapped file at end (MiB) | Load (s) |",
               "|---|---|---|---|---|---|---|---|"]
     for (server, kind, length, conc), ss in sorted({(s["server"], s.get("kind"), s.get("length"), s["conc"]): [x for x in scenarios if (x["server"], x.get("kind"), x.get("length"), x["conc"]) == (s["server"], s.get("kind"), s.get("length"), s["conc"])] for s in scenarios if s.get("kind") == "main"}.items(), key=lambda kv: (ORDER.index(kv[0][0]) if kv[0][0] in ORDER else 99, kv[0][2], kv[0][3])):
-        oks = [s for s in ss if "error" not in s]
-        ptok = med([r.get("prompt_tokens") for s in ss for r in scenario_requests(s, requests) if r.get("prompt_tokens")])
-        lines.append(f"| {LABELS.get(server, server)} | {fmt(ptok, 0, unit=' tok')} | {conc} | {fmt(med([s['memory']['after_load'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([peak_of(s) for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['anon_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['file_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['load_s'] for s in oks if s.get('load_s')]), 1)} |")
+        oks = [s for s in ss if complete(s)]
+        ptok = med([r.get("prompt_tokens") for s in oks for r in scenario_requests(s, requests) if r.get("prompt_tokens")])
+        prompt = fmt(ptok, 0, unit=" tok") if oks else f"{length} prefix (incomplete)"
+        lines.append(f"| {LABELS.get(server, server)} | {prompt} | {conc} | {fmt(med([s['memory']['after_load'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([peak_of(s) for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['anon_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['memory']['file_end'] for s in oks if s.get('memory')]), 0, 2**20)} | {fmt(med([s['load_s'] for s in oks if s.get('load_s')]), 1)} |")
     controls = [r for r in rows if r["kind"] == "control"]
     if controls:
         lines += ["", "### Control: caching off against a cold request with caching on (1,024-token prompt, 1 slot)", "",
@@ -272,24 +278,24 @@ def write_summary(run_dir: Path) -> Path:
     from .plot import plot
 
     scenarios, requests = load(run_dir)
-    plot([run_dir], run_dir / "graphs")
+    graphs = plot([run_dir], run_dir / "graphs")
     bench_serve_files(scenarios, requests, run_dir)
     rows = rows_main(scenarios, requests)
     with (run_dir / "summary.csv").open("w") as f:
-        keys = ["server", "kind", "length", "conc", "starts", "n_cold", "n_warm", "n_off", "prompt_tokens", "ttft_cold", "ttft_warm", "ttft_off", "reused_warm", "tpot_cold", "tpot_warm", "tpot_off", "e2el_cold", "e2el_warm", "e2el_off", "out_tps_cold", "out_tps_warm", "total_out_tps", "cores", "mem_after_load", "mem_peak", "failed", "failed_after"]
-        w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
+        keys = ["server", "kind", "length", "conc", "starts", "n_cold", "n_warm", "n_off", "prompt_tokens", "ttft_cold", "ttft_warm", "ttft_off", "reused_warm", "tpot_cold", "tpot_warm", "tpot_off", "e2el_cold", "e2el_warm", "e2el_off", "out_tps_cold", "out_tps_warm", "decode_tps", "total_out_tps", "cores", "mem_after_load", "mem_peak", "failed", "oom", "failed_after"]
+        w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore", lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     with (run_dir / "waves.csv").open("w", newline="") as f:
         keys = ["server", "length", "conc", "wave", "requests", "ttft_ms", "cached_tokens"]
-        writer = csv.DictWriter(f, fieldnames=keys)
+        writer = csv.DictWriter(f, fieldnames=keys, lineterminator="\n")
         writer.writeheader()
         for row in rows:
             for wave in row["prompt_waves"]:
                 writer.writerow({**{key: row[key] for key in ("server", "length", "conc")}, **wave})
     text = markdown_tables(scenarios, requests)
-    text += "\n### Graphs\n\n"
-    for g in ("ttft.png", "tpot.png", "e2el.png", "memory.png", "reuse.png"):
-        text += f"- `graphs/{g}`\n"
+    text += "\n### " + ("Chart" if len(graphs) == 1 else "Charts") + "\n\n"
+    for graph in graphs:
+        text += f"- [{graph.stem}](graphs/{graph.name})\n"
     (run_dir / "summary.md").write_text(text)
     return run_dir / "summary.md"

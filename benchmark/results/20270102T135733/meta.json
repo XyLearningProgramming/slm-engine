@@ -1,0 +1,60 @@
+{
+ "run_id": "20270102T135733",
+ "started": "2027-01-02T13:57:33+0800",
+ "host": {
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+  "machine": "x86_64",
+  "python": "3.13.3",
+  "docker": "28.0.4 linux/amd64",
+  "docker_vm": "NCPU=16 MemTotal=67339362304 Kernel=6.18.58.1-microsoft-standard-WSL2",
+  "cpu": "11th Gen Intel(R) Core(TM) i7-11700K @ 3.60GHz"
+ },
+ "cpus": 2,
+ "git": {
+  "rev": "4cf7fa3af6fbedf661a66286afce90bd67fc3fdc",
+  "branch": "bench/avx2-crates-release"
+ },
+ "cpuset": "2,4",
+ "isa": "AVX2",
+ "model_sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+ "file_cache": "POSIX_FADV_DONTNEED on a private copy before each start",
+ "images": {
+  "slm-bench/slm-engine:4cf7fa3": "sha256:9fc06ebcbdeda4ade57758f303dd9505290a9ac821e7c11a598db143773e6374",
+  "slm-bench/llama.cpp:b13880-avx2": "sha256:a7825bb2d21c1c275e679a1530ec275c84efe8124599b08eaf940f67a11eb7e7"
+ },
+ "scenarios": [
+  "slm-qwen35-x86-q4_main_L256_c1_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L256_c1_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L1024_c1_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L1024_c1_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L2048_c1_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L2048_c1_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L256_c1_cache-on_r2",
+  "slm-qwen35-x86-q4_main_L256_c1_cache-on_r2",
+  "slm-qwen35-x86-q4_main_L1024_c1_cache-on_r2",
+  "llamacpp-qwen35-x86_main_L1024_c1_cache-on_r2",
+  "llamacpp-qwen35-x86_main_L2048_c1_cache-on_r2",
+  "slm-qwen35-x86-q4_main_L2048_c1_cache-on_r2",
+  "slm-qwen35-x86-q4_main_L256_c1_cache-on_r3",
+  "llamacpp-qwen35-x86_main_L256_c1_cache-on_r3",
+  "llamacpp-qwen35-x86_main_L1024_c1_cache-on_r3",
+  "slm-qwen35-x86-q4_main_L1024_c1_cache-on_r3",
+  "slm-qwen35-x86-q4_main_L2048_c1_cache-on_r3",
+  "llamacpp-qwen35-x86_main_L2048_c1_cache-on_r3",
+  "slm-qwen35-x86_main_L256_c1_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L256_c2_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L256_c2_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L256_c4_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L256_c4_cache-on_r1",
+  "slm-qwen35-x86_main_L1024_c1_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L1024_c2_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L1024_c2_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L1024_c4_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L1024_c4_cache-on_r1",
+  "slm-qwen35-x86_main_L2048_c1_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L2048_c2_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L2048_c2_cache-on_r1",
+  "slm-qwen35-x86-q4_main_L2048_c4_cache-on_r1",
+  "llamacpp-qwen35-x86_main_L2048_c4_cache-on_r1"
+ ]
+}
