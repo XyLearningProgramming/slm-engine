@@ -1,0 +1,159 @@
+{
+ "id": "llamacpp-qwen35-x86_main_L1024_c4_cache-on_r1",
+ "t_start": 1798870232.8623774,
+ "server": "llamacpp-qwen35-x86",
+ "framework": "llamacpp",
+ "model": "Qwen3.5-0.8B-Q4_K_M.gguf",
+ "chat_template_kwargs": {
+  "enable_thinking": false
+ },
+ "image": "slm-bench/llama.cpp:b13880-avx2",
+ "flags": [
+  "-m",
+  "/models/Qwen3.5-0.8B-Q4_K_M.gguf",
+  "--host",
+  "0.0.0.0",
+  "--port",
+  "8082",
+  "-t",
+  "2",
+  "-tb",
+  "2",
+  "-b",
+  "512",
+  "-ub",
+  "512",
+  "-np",
+  "4",
+  "-c",
+  "1536",
+  "--kv-unified",
+  "--cache-ram",
+  "128",
+  "--load-mode",
+  "mmap+mlock",
+  "--no-repack",
+  "--metrics",
+  "--cache-type-k",
+  "q8_0",
+  "--cache-type-v",
+  "q8_0"
+ ],
+ "ctx": 1536,
+ "env": {},
+ "kind": "main",
+ "length": 1024,
+ "conc": 4,
+ "cache": true,
+ "kv": "q8_0",
+ "dtype": null,
+ "k": null,
+ "rep": 1,
+ "max_tokens": 64,
+ "limits": {
+  "cpu_max": "200000 100000",
+  "memory_max": 1073741824,
+  "memory_peak": 743604224,
+  "memory_current": 743604224,
+  "cpuset": "2,4",
+  "swap_max": 0,
+  "ggml_backends": [
+   "libggml-cpu-haswell.so"
+  ]
+ },
+ "cpus_limit": 2,
+ "oom_killed": true,
+ "load_s": null,
+ "n_requests": 4,
+ "errors": 0,
+ "waves": [
+  {
+   "wave": 1,
+   "n": 4,
+   "errors": 0,
+   "prompt_tokens": 1133.0,
+   "out_tokens": 256.0,
+   "prompt_seconds": 7.05132,
+   "out_seconds": 24.3507
+  }
+ ],
+ "counters": {
+  "prompt_tokens": 1133.0,
+  "out_tokens": 256.0,
+  "prompt_seconds": 7.05132,
+  "out_seconds": 24.3507
+ },
+ "prompt_tokens_total": 4232,
+ "prompt_evaluated_total": 1133,
+ "prompt_evaluated_source": "timings.prompt_n",
+ "cache_hit_tokens": null,
+ "cache_query_tokens": null,
+ "output_tokens_total": 256,
+ "reused_tokens": 3099,
+ "requests": {
+  "cold": {
+   "ttft_ms": {
+    "n": 4,
+    "mean": 7063.028701500002,
+    "median": 7063.062971000022,
+    "p90": 7064.709543300023,
+    "p99": 7064.817297330019,
+    "min": 7061.159593999946,
+    "max": 7064.829270000018
+   },
+   "tpot_ms": {
+    "n": 4,
+    "mean": 96.63994184523881,
+    "median": 96.64041064285725,
+    "p90": 96.6447308968262,
+    "p99": 96.64609291825529,
+    "min": 96.63270184127113,
+    "max": 96.64624425396964
+   },
+   "e2el_ms": {
+    "n": 4,
+    "mean": 13151.345037750047,
+    "median": 13151.340702500078,
+    "p90": 13152.78488060003,
+    "p99": 13152.821675660001,
+    "min": 13149.872982000034,
+    "max": 13152.825764
+   },
+   "itl_ms": {
+    "n": 252,
+    "mean": 96.62981785317375,
+    "median": 93.36255900007018,
+    "p90": 116.397114900019,
+    "p99": 137.41647709991867,
+    "min": 80.55083800013563,
+    "max": 137.7146789998278
+   },
+   "prompt_tokens": {
+    "n": 4,
+    "mean": 1058.0,
+    "median": 1058.0,
+    "p90": 1058.0,
+    "p99": 1058.0,
+    "min": 1058.0,
+    "max": 1058.0
+   },
+   "output_tokens": 256
+  }
+ },
+ "cpu_seconds": null,
+ "wall_seconds": null,
+ "cores_used": null,
+ "memory": {
+  "after_load": null,
+  "peak_sampled": null,
+  "peak_cgroup": null,
+  "anon_end": null,
+  "file_end": null,
+  "samples": 0
+ },
+ "out_tokens_per_s_total": null,
+ "cpu_seconds_per_out_token": null,
+ "memory_limit": "1g",
+ "error": "[Errno 111] Connection refused",
+ "partial": true
+}

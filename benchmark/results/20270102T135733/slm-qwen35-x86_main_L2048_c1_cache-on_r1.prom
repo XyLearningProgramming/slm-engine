@@ -1,0 +1,24 @@
+# HELP slm_bench_requests_total Requests the adapter admitted.
+# TYPE slm_bench_requests_total counter
+slm_bench_requests_total 3
+# HELP slm_bench_prompt_tokens_total Prompt tokens of admitted requests.
+# TYPE slm_bench_prompt_tokens_total counter
+slm_bench_prompt_tokens_total 6246
+# HELP slm_bench_cached_tokens_total Prompt tokens a prefix cache hit spared.
+# TYPE slm_bench_cached_tokens_total counter
+slm_bench_cached_tokens_total 3712
+# HELP slm_bench_output_tokens_total Tokens generated.
+# TYPE slm_bench_output_tokens_total counter
+slm_bench_output_tokens_total 192
+# HELP slm_bench_model_bytes Model weights as the engine accounts them.
+# TYPE slm_bench_model_bytes gauge
+slm_bench_model_bytes 521555200
+# HELP slm_bench_cache_bytes Cache pool as the engine accounts it.
+# TYPE slm_bench_cache_bytes gauge
+slm_bench_cache_bytes 329515008
+# HELP slm_bench_step_bytes Step buffers as the engine accounts them.
+# TYPE slm_bench_step_bytes gauge
+slm_bench_step_bytes 48049280
+# HELP slm_bench_kernels_info The kernel implementation selected at runtime.
+# TYPE slm_bench_kernels_info gauge
+slm_bench_kernels_info{name="avx2"} 1

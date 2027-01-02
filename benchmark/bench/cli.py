@@ -16,7 +16,6 @@ from . import prompts
 from .runner import DockerRunner, copy_into_volume, docker, drop_page_cache, sh
 from .run import CAPACITY_KS, Run, kv_sweep, matrix, quick, sha256, ubatch_sweep
 from .scenario import Scenario, measure
-from .mlflow_log import index
 from .plot import plot
 from .report import write_summary
 from .servers import Server, servers
@@ -172,6 +171,12 @@ async def run_scenarios(args, scenarios: list[Scenario], run: Run):
             print(f"  load {r['load_s']:.1f}s ttft {ttft} tpot {tpot} mem after load {r['memory']['after_load'] / 2**20:.0f} MiB peak {r['memory']['peak_sampled'] / 2**20:.0f} MiB cores {r['cores_used']:.2f} evaluated {r['prompt_evaluated_total']} of {r['prompt_tokens_total']} took {time.perf_counter() - t:.0f}s", flush=True)
 
 
+def mlflow(args):
+    from .mlflow_log import index
+
+    print(f"{index(Path(args.run_dir))} server starts indexed")
+
+
 def main():
     p = argparse.ArgumentParser(prog="slm-bench")
     p.add_argument("--cpus", type=int, default=2)
@@ -201,7 +206,7 @@ def main():
 
     s = sub.add_parser("mlflow")
     s.add_argument("run_dir")
-    s.set_defaults(fn=lambda a: print(f"{index(Path(a.run_dir))} server starts indexed"))
+    s.set_defaults(fn=mlflow)
 
     s = sub.add_parser("build")
     s.set_defaults(fn=build)

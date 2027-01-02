@@ -1,0 +1,2 @@
+slm-bench-server: kernels avx2, KV Q4
+slm-bench-server: weights 497 MiB, cache pool 314 MiB (5351 blocks of 61440 B), step buffers 47 MiB; max_model_len 1152, max_num_seqs 2, step budget 424 tokens, 2 threads

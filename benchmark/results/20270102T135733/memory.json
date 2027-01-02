@@ -1,0 +1,73 @@
+{
+  "workload": "slm-qwen35-x86-q4_main_L1024_c1_cache-on_r1",
+  "unit": "bytes",
+  "limits": {
+    "cpu_max": "200000 100000",
+    "memory_max": 1073741824,
+    "memory_peak": 988340224,
+    "memory_current": 988225536,
+    "cpuset": "2,4",
+    "swap_max": 0,
+    "ggml_backends": []
+  },
+  "budget": {
+    "model": 521555200,
+    "cache": 329625600,
+    "step": 48049280
+  },
+  "step_tokens": 425,
+  "step_buffers": {
+    "Delta net": 17462400,
+    "Attention": 12185600,
+    "Feed-forward": 12185600,
+    "Hidden states": 5222400,
+    "Logits": 993280
+  },
+  "snapshots": [
+    {
+      "stage": "Ready",
+      "rss": 610816000,
+      "gguf": 532520960,
+      "pool": 4096,
+      "pool_mapping_bytes": 329629696,
+      "heap": 68816896,
+      "other": 9474048
+    },
+    {
+      "stage": "After 1",
+      "prompt_tokens": 1058,
+      "prompt_cached": 0,
+      "output_tokens": 64,
+      "rss": 834433024,
+      "gguf": 532520960,
+      "pool": 172449792,
+      "pool_mapping_bytes": 329629696,
+      "heap": 68825088,
+      "other": 60637184
+    },
+    {
+      "stage": "After 2",
+      "prompt_tokens": 1058,
+      "prompt_cached": 832,
+      "output_tokens": 64,
+      "rss": 982749184,
+      "gguf": 532520960,
+      "pool": 320692224,
+      "pool_mapping_bytes": 329629696,
+      "heap": 68825088,
+      "other": 60710912
+    },
+    {
+      "stage": "After 3",
+      "prompt_tokens": 1058,
+      "prompt_cached": 1024,
+      "output_tokens": 64,
+      "rss": 991703040,
+      "gguf": 532520960,
+      "pool": 329617408,
+      "pool_mapping_bytes": 329629696,
+      "heap": 68825088,
+      "other": 60739584
+    }
+  ]
+}
