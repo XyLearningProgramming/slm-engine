@@ -281,7 +281,7 @@ impl Scheduler {
                 index
             };
             let seq = &mut sequences[index];
-            let count = self.chunk_size(
+            let mut count = self.chunk_size(
                 seq,
                 cache,
                 seq.num_computed_tokens,
@@ -289,6 +289,14 @@ impl Scheduler {
                 budget,
                 !self.running.is_empty(),
             );
+            // Only a cold request admitted alone may need an earlier stop.
+            // Leave overlapping prompts to the exact shared-prefix probe.
+            if self.is_idle()
+                && seq.status == SequenceStatus::Waiting
+                && let Some(boundary) = cache.prefill_checkpoint(seq)
+            {
+                count = count.min(boundary);
+            }
             self.running.push(index);
             seq.status = SequenceStatus::Running;
             output.num_scheduled_tokens.push((index, count));

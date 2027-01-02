@@ -47,6 +47,10 @@ impl KVCacheManager {
         self.coordinator.shared_prefix_checkpoint()
     }
 
+    pub(super) fn prefill_checkpoint(&self, sequence: &Sequence) -> Option<usize> {
+        self.coordinator.prefill_checkpoint(sequence)
+    }
+
     pub fn num_state_groups(&self) -> usize {
         self.coordinator.num_state_groups()
     }

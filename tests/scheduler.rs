@@ -460,6 +460,42 @@ fn lookahead_only_reuses_a_confirmed_boundary_and_replays_the_final_block() {
 }
 
 #[test]
+fn early_checkpoint_needs_a_useful_prefix_a_private_tail_and_spare_state() {
+    // 290 tokens need 73 KV blocks and four live state blocks. Retaining
+    // the earlier state needs another two when a live page is overwritten.
+    for (length, blocks, enabled, expected) in [
+        (255, 100, true, 252),
+        (256, 100, true, 128),
+        (290, 79, true, 160),
+        (290, 78, true, 288),
+        (290, 100, false, 288),
+    ] {
+        let mut scheduler = new_scheduler(425, 1);
+        let mut cache = new_hybrid_cache(blocks, enabled);
+        let mut sequences = [sequence(0, length)];
+        scheduler.add(0);
+        let first = scheduler
+            .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+            .unwrap();
+        assert_eq!(scheduled(&first), [(0, expected)]);
+    }
+}
+
+#[test]
+fn a_known_overlapping_prefix_takes_priority_over_an_early_checkpoint() {
+    let mut sequences = [sequence(0, 290), sequence(1, 257)];
+    let mut scheduler = new_scheduler(425, 2);
+    let mut cache = new_hybrid_cache(200, true);
+    scheduler.add(0);
+    scheduler.add(1);
+    let first = scheduler
+        .schedule(&mut sequences, &mut cache, true, &mut *NOOP.lock().unwrap())
+        .unwrap();
+    assert_eq!(scheduled(&first), [(0, 256)]);
+    assert_eq!(sequences[0].shared_prefix_boundary, 256);
+}
+
+#[test]
 fn short_or_disabled_prefixes_and_submitted_chunks_are_left_alone() {
     for (length, enabled) in [(128, true), (196, false)] {
         let mut sequences = [sequence(0, length), sequence(1, length)];
