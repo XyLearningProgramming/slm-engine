@@ -59,7 +59,12 @@ class Accounting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["prompt_evaluated_source"], "timings.prompt_n")
 
     def test_kv_profiles_and_three_distinct_waves(self):
-        for profile, dtype in [("slm-qwen35-x86", "f16"), ("slm-qwen35-x86-q4", "q4")]:
+        for profile, dtype in [
+            ("slm-qwen35-x86", "f16"),
+            ("slm-qwen35-x86-q4", "q4"),
+            ("slm-qwen35-x86-default", "q4"),
+            ("slm-qwen35-scalar", "q4"),
+        ]:
             records = [
                 dict(record(i), prompt_cached=hit, prompt_evaluated=1054 - hit, ttft_ms=ms, e2el_ms=ms+10)
                 for i, (hit, ms) in enumerate([(0, 17000), (832, 3900), (1024, 500)], 1)

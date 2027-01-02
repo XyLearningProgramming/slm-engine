@@ -605,7 +605,11 @@ fn qwen35_reuses_disk_state_with_the_ram_prefix_cache_off() {
     let warm = engine.generate_all(prompt, greedy(3)).unwrap();
     assert_eq!(warm.num_cached_tokens, 16);
     assert_eq!(tokens(&warm), tokens(&cold));
-    assert_eq!(engine.memory().connector_bytes, 6 << 20);
+    assert_eq!(
+        engine.config().cache.kv_cache_dtype,
+        slm_engine::kernels::CacheFormat::Q4
+    );
+    assert_eq!(engine.memory().connector_bytes, 2 * 16 * 61_440);
     assert!(engine.memory().total_bytes() < 1 << 30);
 }
 

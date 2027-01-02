@@ -8,7 +8,27 @@ pub enum CacheFormat {
     Q4,
 }
 
+impl std::str::FromStr for CacheFormat {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "q4" => Ok(Self::Q4),
+            "f16" => Ok(Self::F16),
+            _ => Err("expected q4 or f16"),
+        }
+    }
+}
+
 impl CacheFormat {
+    pub(crate) fn for_head_dim(head_dim: usize) -> Self {
+        if Self::Q4.checked_head_bytes(head_dim).is_some() {
+            Self::Q4
+        } else {
+            Self::F16
+        }
+    }
+
     fn checked_head_bytes(self, head_dim: usize) -> Option<usize> {
         match self {
             Self::F16 => head_dim.checked_mul(size_of::<u16>()),

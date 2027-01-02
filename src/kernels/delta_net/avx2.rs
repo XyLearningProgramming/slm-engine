@@ -1,5 +1,6 @@
 use super::preamble::Gates;
 use super::preamble::preamble;
+use super::preamble::save_history;
 use super::state::DeltaNetLayer;
 use super::state::DeltaNetRead;
 use super::state::PageView;
@@ -45,6 +46,12 @@ pub(super) unsafe fn delta_net(
         }
         let (read, write) = pages.sequence(seq);
         let previous = DeltaNetRead::new(read, hd);
+        save_history(
+            &layer,
+            &previous,
+            write,
+            &mixed_qkv[first * width..last * width],
+        );
         let mut views = worker_views(write, heads, hd);
         for i in first..last {
             // SAFETY: this runs only with avx2, fma and f16c, as the root's `Isa::Avx2` arm checked.
@@ -54,7 +61,7 @@ pub(super) unsafe fn delta_net(
                     &mut views,
                     &previous,
                     i == first,
-                    &mixed_qkv[i * width..][..width],
+                    &mixed_qkv[first * width..(i + 1) * width],
                     &b[i * heads..][..heads],
                     &a[i * heads..][..heads],
                     &mut core_attn_out[i * value_dim..][..value_dim],
@@ -66,9 +73,8 @@ pub(super) unsafe fn delta_net(
     }
 }
 
-/// One sequence's write page as the kernel's threads take it: one view over whole rows per
-/// thread piece, split the way `for_pieces` splits the token's rows, and the history tail as
-/// its own view. Built once per sequence: the pieces, once split, are not reassembled.
+/// Split matrix rows once per sequence just as `for_pieces` splits the work.
+/// The last worker leaves the saved history after its rows untouched.
 fn worker_views<'a>(
     write: &mut [&'a mut [f32]],
     n_heads: usize,
@@ -76,10 +82,9 @@ fn worker_views<'a>(
 ) -> Vec<PageView<'a>> {
     let rows = n_heads * head_dim;
     let chunk = rows.div_ceil(pieces(rows, 1).max(1));
-    let mut cuts: Vec<usize> = (1..rows.div_ceil(chunk))
+    let cuts: Vec<usize> = (1..rows.div_ceil(chunk))
         .map(|c| c * chunk * head_dim)
         .collect();
-    cuts.push(rows * head_dim);
     split_views(write, &cuts, head_dim)
 }
 
@@ -99,23 +104,13 @@ unsafe fn token(
     gates: &mut [Gates],
     scale: f32,
 ) {
-    let (history, workers) = views.split_last_mut().expect("the history view");
-    preamble(
-        layer,
-        history,
-        previous,
-        starts_the_step,
-        qkv,
-        betas,
-        alphas,
-        gates,
-    );
+    preamble(layer, previous, qkv, betas, alphas, gates);
     let hd = layer.head_dim;
     let key_dim = layer.n_k_heads * hd;
     let rows = layer.n_heads * hd;
     let conv = &*layer.conv;
     let gates = &*gates;
-    let jobs: Vec<Option<&mut PageView<'_>>> = workers.iter_mut().map(Some).collect();
+    let jobs: Vec<Option<&mut PageView<'_>>> = views.iter_mut().map(Some).collect();
     let jobs = Mutex::new(jobs);
     for_pieces(pieces(rows, 1), rows, 1, o, |c, start, end, out| {
         let worker = jobs.lock().unwrap()[c].take().expect("one job per piece");
@@ -485,10 +480,21 @@ mod tests {
         if !avx2() {
             return;
         }
-        let shape = fixtures::real();
+        check_model_shape(fixtures::real(), 2);
+        let mut shape = fixtures::real();
+        // Q4 splits the convolution history across the final two blocks.
+        let len = shape.state_floats();
+        shape.pieces = (0..len)
+            .step_by(15_360)
+            .map(|at| (len - at).min(15_360))
+            .collect();
+        check_model_shape(shape, 5);
+    }
+
+    fn check_model_shape(shape: fixtures::Shape, tokens: usize) {
         let mut seed = 5;
         let read = fixtures::random_vec(&mut seed, shape.state_floats());
-        let (qkv, b, a) = fixtures::rows(&shape, &mut seed, 2);
+        let (qkv, b, a) = fixtures::rows(&shape, &mut seed, tokens);
         let (dt_bias, ssm_a, conv_weight) = fixtures::weights(&shape, 7);
         let sequences = [(&read[..], &qkv[..], &b[..], &a[..])];
         let (want_out, want_pages) = fixtures::run(

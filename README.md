@@ -6,6 +6,12 @@ CPU-only Rust inference library for small language models, structured like vLLM 
 - **CPU**: AMD EPYC-Genoa, 2 cores in the pod, 256-bit AVX2 + FMA; no AVX-512 or VNNI.
 - **Details**: see [AGENTS.md](AGENTS.md).
 
+## Attention cache precision
+
+Q4 is the default for Qwen3.5. Each group of 16 keys or values uses 10 bytes. This increases the number of tokens the cache pool can hold within the same memory budget. The model weights and recurrent state keep their own formats.
+
+Q4 can change token choices. For the higher-precision reference, set `Config::kv_cache_dtype` to `Some(slm_engine::kernels::CacheFormat::F16)` or pass `--kv-cache-dtype f16` to `slm generate`. A custom model whose attention head width is not divisible by 16 defaults to F16 and rejects an explicit Q4 request.
+
 ## Local SSD prefix cache
 
 For long conversations that lose their prefix under RAM pressure, set `Config::local_ssd` to keep a second copy on a local disk. The default engine does no disk offloading.
@@ -29,4 +35,4 @@ The engine checks RAM first. On a normal finish (length, EOS or stop token), it 
 
 Disk reads and writes run on separate threads. Once a forward drains, a save only holds the full KV blocks and checkpoint until staging completes. A load holds its reserved destinations until completion, even on abort. These holds can delay admission in a small pool. Unrelated requests can run while those transfers are in flight. The store evicts idle blocks in least recently used order, skips saves that cannot fit, and falls back to computation on read errors. Invalid settings or an unusable directory fail engine construction.
 
-The disk tier cannot extend the context that fits in RAM. The engine reserves up to 16 transfer buffers per direction, targeting at most 4 MiB each way with room for at least one block. With the default Qwen3.5-0.8B layout the buffers take 6 MiB total, reported by `AsyncLLM::memory().connector_bytes`. Allow headroom for the index and the OS file cache. On a drive shared with model weights, measure time to first token and memory pressure before enabling it in production.
+The disk tier cannot extend the context that fits in RAM. The engine reserves up to 16 transfer buffers per direction, targeting at most 4 MiB each way with room for at least one block. With Qwen3.5-0.8B at block size 16 the buffers take 1.875 MiB in Q4 or 6 MiB in F16, reported by `AsyncLLM::memory().connector_bytes`. Allow headroom for the index and the OS file cache. On a drive shared with model weights, measure time to first token and memory pressure before enabling it in production.

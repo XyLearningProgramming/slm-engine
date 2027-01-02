@@ -244,6 +244,22 @@ impl Scheduler {
                         continue;
                     }
                 }
+                if external == 0
+                    && cache.shared_prefix_checkpoint()
+                    && cache.num_state_groups() > 0
+                    && sequences[index].status == SequenceStatus::Waiting
+                    && !sequences[index].load_failed
+                    && let Some(returned) = self.wait_for_shared_prefill(
+                        sequences,
+                        index,
+                        local,
+                        &mut output.num_scheduled_tokens,
+                    )
+                {
+                    budget += returned;
+                    deferred += 1;
+                    continue;
+                }
                 let seq = &mut sequences[index];
                 if !cache.admit(seq, hits, external) {
                     break;
@@ -336,6 +352,69 @@ impl Scheduler {
             }
         }
         drained
+    }
+
+    /// If a running prompt can supply a shared checkpoint, leave the sibling
+    /// unreserved until a normal cache probe finds it. Return any budget saved
+    /// by ending this batch at the junction. Submitted batches cannot change.
+    fn wait_for_shared_prefill(
+        &self,
+        sequences: &mut [Sequence],
+        index: usize,
+        local: usize,
+        scheduled: &mut [(usize, usize)],
+    ) -> Option<usize> {
+        const MIN_SAVING: usize = 128;
+        let waiting = &sequences[index];
+        let block = waiting.block_size;
+        // The last token must still run for its logits.
+        let usable = (waiting.num_prompt_tokens() - 1) / block;
+        if usable * block < MIN_SAVING || usable * block <= local {
+            return None;
+        }
+        for &leader in &self.running {
+            let active = &sequences[leader];
+            if active.loading_from.is_some()
+                || active.num_computed_tokens >= active.num_prompt_tokens()
+            {
+                continue;
+            }
+            let row = scheduled.iter_mut().find(|(i, _)| *i == leader);
+            if row.is_none() && active.in_flight == 0 {
+                continue;
+            }
+            let start = active.num_computed_tokens + active.tokens_ahead;
+            let known = active.shared_prefix_boundary;
+            let shared = active
+                .block_hashes()
+                .iter()
+                .zip(waiting.block_hashes())
+                .take(usable.min(active.num_prompt_tokens() / block))
+                .take_while(|(a, b)| a == b)
+                .count()
+                * block;
+            let boundary = if known == 0 { shared } else { known };
+            if boundary > shared || boundary <= local.max(active.num_computed_tokens) {
+                continue;
+            }
+            // A planned stop can still be in flight after the next step starts.
+            if known >= MIN_SAVING && start >= known {
+                return Some(0);
+            }
+            if start > boundary || boundary - local < MIN_SAVING {
+                continue;
+            }
+            let mut returned = 0;
+            if start < boundary
+                && let Some((_, count)) = row
+            {
+                returned = (*count).saturating_sub(boundary - start);
+                *count -= returned;
+            }
+            sequences[leader].shared_prefix_boundary = boundary;
+            return Some(returned);
+        }
+        None
     }
 
     fn chunk_size(

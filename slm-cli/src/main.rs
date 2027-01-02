@@ -7,6 +7,7 @@ use slm_engine::engine::AsyncLLM;
 use slm_engine::error::Result;
 use slm_engine::gguf::Gguf;
 use slm_engine::hub;
+use slm_engine::kernels::CacheFormat;
 use slm_engine::logging;
 use slm_engine::models;
 use slm_engine::sampling::SamplingParams;
@@ -39,6 +40,9 @@ enum Command {
         max_tokens: u32,
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        /// Attention cache format. Defaults to q4 for supported head widths.
+        #[arg(long, value_name = "q4|f16")]
+        kv_cache_dtype: Option<CacheFormat>,
         /// Generates past the end-of-text token
         #[arg(long)]
         ignore_eos: bool,
@@ -54,6 +58,7 @@ fn main() -> ExitCode {
         max_tokens,
         temperature,
         ignore_eos,
+        kv_cache_dtype,
     } = command;
     let params = SamplingParams {
         temperature,
@@ -61,7 +66,7 @@ fn main() -> ExitCode {
         ignore_eos,
         ..SamplingParams::default()
     };
-    match generate(&model, &prompt, &params, log_level) {
+    match generate(&model, &prompt, &params, log_level, kv_cache_dtype) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -78,6 +83,7 @@ fn generate(
     prompt: &str,
     params: &SamplingParams,
     log_level: LevelFilter,
+    kv_cache_dtype: Option<CacheFormat>,
 ) -> Result<String> {
     let path = hub::model_path(model)?;
     let gguf = Gguf::open(&path)?;
@@ -89,6 +95,7 @@ fn generate(
     let config = Config {
         memory_limit_bytes: cgroup_memory_limit().or(Some(MEMORY_LIMIT_BYTES)),
         log_level: Some(log_level),
+        kv_cache_dtype,
         ..Config::default()
     };
     let mut engine = AsyncLLM::new(model, tokenizer, &config)?;

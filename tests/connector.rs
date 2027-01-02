@@ -293,6 +293,34 @@ fn long_prompt(prefix: usize, tail: usize, marker: u32) -> Vec<u32> {
 }
 
 #[test]
+fn overlapping_prompts_reuse_only_completed_state_even_if_the_first_request_aborts() {
+    let prompt = long_prompt(257, 21, 21);
+    let mut alone = long_prompt_core(256, false);
+    alone.add_request(request(1, prompt.clone())).unwrap();
+    let expected = to_the_end(&mut alone, 1).0;
+
+    for abort in [false, true] {
+        let settings = Config {
+            max_num_batched_tokens: Some(130),
+            max_num_seqs: Some(2),
+            ..shared_config(256, true)
+        };
+        let config = settings.resolve(&MockModel).unwrap();
+        let mut core = EngineCore::new(Box::new(MockModel), config).unwrap();
+        core.add_request(request(0, long_prompt(257, 21, 20)))
+            .unwrap();
+        core.add_request(request(1, prompt.clone())).unwrap();
+        assert!(core.step().unwrap().outputs.is_empty());
+        if abort {
+            core.abort_requests(&[0]);
+        }
+        let (tokens, cached) = to_the_end(&mut core, 1);
+        assert_eq!(cached, if abort { 128 } else { 256 });
+        assert_eq!(tokens, expected);
+    }
+}
+
+#[test]
 fn a_cold_prompt_leaves_one_earlier_boundary_then_the_sibling_learns_the_junction() {
     for (prefix, tail, fallback) in [(512, 30, 384), (493, 40, 384), (430, 26, 256)] {
         let mut core = long_prompt_core(512, true);

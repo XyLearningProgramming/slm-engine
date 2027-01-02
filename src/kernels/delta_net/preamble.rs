@@ -1,8 +1,5 @@
 use super::state::DeltaNetLayer;
 use super::state::DeltaNetRead;
-use super::state::DeltaNetState;
-#[cfg(target_arch = "x86_64")]
-use super::state::PageView;
 use crate::kernels;
 
 /// One head's gates for a token: how much the state decays before the token writes into it,
@@ -13,44 +10,48 @@ pub(super) struct Gates {
     pub decay: f32,
 }
 
-/// The state page's history as the token's shared step reads and writes it; the offsets are
-/// into the whole page.
-pub(super) trait History {
-    fn read(&self, offset: usize) -> f32;
-    fn write(&mut self, offset: usize, value: f32);
-}
-
-impl History for DeltaNetState<'_, '_> {
-    fn read(&self, offset: usize) -> f32 {
-        self.at(offset)
+/// Save just the last kernel - 1 input rows. A short step also needs the end
+/// of the previous history. The write page can span several pool blocks.
+pub(super) fn save_history(
+    layer: &DeltaNetLayer<'_>,
+    previous: &DeltaNetRead<'_>,
+    write: &mut [&mut [f32]],
+    rows: &[f32],
+) {
+    let matrix = layer.n_heads * layer.head_dim * layer.head_dim;
+    let len = (layer.conv_kernel - 1) * layer.conv.len();
+    let old = len.saturating_sub(rows.len());
+    let tail = &rows[rows.len().saturating_sub(len)..];
+    let mut skip = matrix;
+    let mut copied = 0;
+    for piece in write {
+        if skip >= piece.len() {
+            skip -= piece.len();
+            continue;
+        }
+        let dst = &mut piece[skip..];
+        skip = 0;
+        let n = dst.len().min(len - copied);
+        let retained = old.saturating_sub(copied).min(n);
+        for value in &mut dst[..retained] {
+            *value = previous.at(matrix + rows.len() + copied);
+            copied += 1;
+        }
+        if n > retained {
+            dst[retained..n].copy_from_slice(&tail[copied - old..][..n - retained]);
+            copied += n - retained;
+        }
     }
-
-    fn write(&mut self, offset: usize, value: f32) {
-        self.set(offset, value)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl History for PageView<'_> {
-    fn read(&self, offset: usize) -> f32 {
-        self.at(offset)
-    }
-
-    fn write(&mut self, offset: usize, value: f32) {
-        self.set(offset, value)
-    }
+    assert_eq!(copied, len);
 }
 
 /// The part of a token's step that both variants share: the short causal convolution over
-/// the history rows and the token's row, the history shift, the L2-normalized q and k heads,
+/// the history rows and the token's row, the L2-normalized q and k heads,
 /// and the per-head gates. Fills the layer's working row — q, then k, then v, each head
 /// `head_dim` wide — and `gates`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preamble<H: History>(
+pub(super) fn preamble(
     layer: &mut DeltaNetLayer<'_>,
-    history: &mut H,
     previous: &DeltaNetRead<'_>,
-    starts_the_step: bool,
     qkv: &[f32],
     betas: &[f32],
     alphas: &[f32],
@@ -61,42 +62,45 @@ pub(super) fn preamble<H: History>(
     let width = layer.conv.len();
     let kernel = layer.conv_kernel;
     let matrix = layer.n_heads * hd * hd;
-    let conv_len = (kernel - 1) * width;
     let conv = &mut layer.conv[..];
-    for (c, ((out, x), weights)) in conv
-        .iter_mut()
-        .zip(qkv)
-        .zip(layer.conv_weight.chunks_exact(kernel))
-        .enumerate()
-    {
-        let mut acc = 0.0f32;
-        for (j, &weight) in weights.iter().enumerate() {
-            let input = if j + 1 < kernel {
-                let at = matrix + j * width + c;
-                if starts_the_step {
-                    previous.at(at)
-                } else {
-                    history.read(at)
-                }
-            } else {
-                *x
-            };
-            acc += weight * input;
+    // qkv ends at the current token. Once the window fits, all inputs are adjacent.
+    let window = &qkv[qkv.len().saturating_sub(kernel * width)..];
+    let missing = kernel * width - window.len();
+    if kernel == 4 && missing == 0 {
+        let (a, rest) = window.split_at(width);
+        let (b, rest) = rest.split_at(width);
+        let (c, d) = rest.split_at(width);
+        for (i, (out, w)) in conv
+            .iter_mut()
+            .zip(layer.conv_weight.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let mut sum = 0.0;
+            sum += w[0] * a[i];
+            sum += w[1] * b[i];
+            sum += w[2] * c[i];
+            sum += w[3] * d[i];
+            *out = kernels::silu(sum);
         }
-        *out = kernels::silu(acc);
+    } else {
+        for (c, (out, weights)) in conv
+            .iter_mut()
+            .zip(layer.conv_weight.chunks_exact(kernel))
+            .enumerate()
+        {
+            let mut acc = 0.0;
+            for (j, &weight) in weights.iter().enumerate() {
+                let at = j * width + c;
+                let input = if at < missing {
+                    previous.at(matrix + qkv.len() - width + at)
+                } else {
+                    window[at - missing]
+                };
+                acc += weight * input;
+            }
+            *out = kernels::silu(acc);
+        }
     }
-    for at in matrix..matrix + conv_len - width {
-        let value = if starts_the_step {
-            previous.at(at + width)
-        } else {
-            history.read(at + width)
-        };
-        history.write(at, value);
-    }
-    for (c, &x) in qkv.iter().enumerate() {
-        history.write(matrix + conv_len - width + c, x);
-    }
-
     for h in 0..layer.n_k_heads {
         kernels::l2_norm(&mut conv[h * hd..][..hd], layer.eps);
     }
