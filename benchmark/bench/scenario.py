@@ -20,7 +20,7 @@ import numpy as np
 
 from .prompts import suffix
 from .runner import drop_page_cache
-from .workload import chat, counters, scrape
+from .workload import CHAT_TEMPLATE_KWARGS, chat, counters, scrape
 
 
 @dataclass
@@ -172,6 +172,7 @@ def summarize(scenario: Scenario, requests: list[dict], waves: list[dict], sampl
         "server": server.key,
         "framework": server.framework,
         "model": server.model,
+        "chat_template_kwargs": CHAT_TEMPLATE_KWARGS,
         "image": server.image,
         "flags": server.command(scenario.conc, cache=scenario.cache, ctx=scenario.ctx),
         "ctx": scenario.ctx,
@@ -266,6 +267,7 @@ async def measure(runner, scenario: Scenario, prefixes: dict, cpus: int, http_ti
         partial = summarize(scenario, requests, waves, samples, limits, {}, None, t_start, cpus, oom) if requests else {}
         record = {**partial, "id": scenario.id, "t_start": t_start, "server": server.key, "framework": server.framework,
                   "kind": scenario.kind, "length": scenario.length, "conc": scenario.conc, "cache": scenario.cache,
+                  "chat_template_kwargs": CHAT_TEMPLATE_KWARGS,
                   "model": server.model, "flags": server.command(scenario.conc, cache=scenario.cache, ctx=scenario.ctx), "ctx": scenario.ctx, "memory_limit": server.memory,
                   "cpus_limit": cpus, "oom_killed": oom, "error": str(e)[:2000], "n_requests": len(requests),
                   "errors": sum("error" in r for r in requests), "partial": True}

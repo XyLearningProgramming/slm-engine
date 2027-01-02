@@ -41,6 +41,17 @@ class Accounting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["prompt_evaluated_total"], 30)
         self.assertEqual(result["reused_tokens"], 1024)
 
+    async def test_model_template_uses_the_same_thinking_setting_across_servers(self):
+        def response(request):
+            body = json.loads(request.content)
+            self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(body["messages"], [{"role": "user", "content": "hi"}])
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n')
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            for framework in ("slm", "llamacpp", "vllm"):
+                await chat(client, "http://test", "bench", framework, "hi", cache_prompt=True, max_tokens=1)
+
     def test_fallback_requires_complete_counters(self):
         records = [dict(record(1), prompt_evaluated=1054), record(2)]
         cold = dict(prompt_tokens=1054, hits=0)
@@ -71,6 +82,7 @@ class Accounting(unittest.IsolatedAsyncioTestCase):
             ]
             scenario = summary(records, [], profile)
             self.assertEqual(scenario["kv"], dtype)
+            self.assertEqual(scenario["chat_template_kwargs"], {"enable_thinking": False})
             flags = scenario["flags"]
             self.assertEqual(flags[flags.index("--kv-cache-dtype") + 1], dtype)
             tagged = [dict(r, scenario=scenario["id"]) for r in records]
@@ -78,6 +90,9 @@ class Accounting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([w["cached_tokens"] for w in row["prompt_waves"]], [0, 832, 1024])
             report = markdown_tables([scenario], tagged)
             self.assertIn("| 2 | 1 | 3.900 | 832.0 |", report)
+            self.assertIn("enable_thinking=false", report)
+            scenario.pop("chat_template_kwargs")
+            self.assertNotIn("enable_thinking=false", markdown_tables([scenario], tagged))
             self.assertIn("| 3 | 1 | 0.500 | 1024.0 |", report)
 
     def test_wave_counters_cover_all_repetitions_or_stay_unknown(self):

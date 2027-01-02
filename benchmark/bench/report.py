@@ -152,7 +152,10 @@ def rows_main(scenarios, requests) -> list[dict]:
 
 def markdown_tables(scenarios, requests) -> str:
     rows = rows_main(scenarios, requests)
-    lines = ["### Time to first token, time per token, end to end (medians over the starts of a cell)", "",
+    lines = []
+    if scenarios and all(s.get("chat_template_kwargs") == {"enable_thinking": False} for s in scenarios):
+        lines += ["Requests use the server's model template and set `enable_thinking=false`.", ""]
+    lines += ["### Time to first token, time per token, end to end (medians over the starts of a cell)", "",
              "| Server | Prompt | Slots | Starts | TTFT cold (s) | TTFT warm (s) | Reused (warm) | TPOT cold (ms) | TPOT warm (ms) | E2E cold (s) | E2E warm (s) | Out tok/s per request (warm) | Total out tok/s | Cores used |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
